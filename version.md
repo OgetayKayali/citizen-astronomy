@@ -2,11 +2,19 @@
 
 Version history for Citizen Astronomy (CAst), newest first. Installer releases and delta updates are published on the [Releases](https://github.com/OgetayKayali/citizen-astronomy/releases) page.
 
-Current app version: **0.1.1-alpha.21**
+Current app version: **0.1.1-alpha.22**
 
 This log also tracks finished fixes and features staged for the next published update. Group notes by mode (or App/Display). Prefer one short bullet per change—not intermediate debugging steps.
 
-## Pending for next release (after 0.1.1-alpha.21)
+## Pending for next release (after 0.1.1-alpha.22)
+
+## 0.1.1-alpha.22
+
+### Sky Atlas
+
+- Explore a diffuse Milky Way above a continuous meadow horizon. Sunlight and moonlight change the sky, terrain, and visibility of faint stars. The atmosphere controls include a Bortle scale and an observed Sun with a spotless fallback.
+- Faint stars load during zoom and show a hover ring. Select a target and press **Space** to center and track it, then pan to release it. Its info card shows altitude through the night and when it reaches its highest point.
+- Step through observing dates, run time forward or backward, read labeled sky grids, and choose an observing site on a dark map with offline coverage for saved areas.
 
 ## 0.1.1-alpha.21
 
