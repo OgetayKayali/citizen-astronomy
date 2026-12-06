@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from photometry_app.ui.sky_view_star_renderer import (
     StarAppearanceSample,
@@ -53,6 +55,17 @@ class StarRendererModelTests(unittest.TestCase):
         self.assertTrue(below.visible and above.visible)
         self.assertLess(abs(below.compact_radius_px - above.compact_radius_px), 0.15)
         self.assertLess(abs(below.compact_intensity - above.compact_intensity) / max(below.compact_intensity, 1e-6), 0.12)
+
+    def test_static_draw_includes_fading_and_selected_stars(self) -> None:
+        stars = [StarCatalogInput(0.0, 0.0, mag, "#ffffff", i) for i, mag in enumerate((1.0, 5.8, 7.0, 11.0), 1)]
+        self.renderer.set_static_catalog(stars)
+        projection = SimpleNamespace(visible_magnitude_limit=5.0, selected_star_id=0, selected_magnitude=None)
+        count, halos = self.renderer._static_draw_counts(projection)
+        self.assertEqual(count, 2)
+        self.assertLessEqual(halos, count)
+        projection.selected_star_id = 4
+        projection.selected_magnitude = 11.0
+        self.assertEqual(self.renderer._static_draw_counts(projection)[0], 4)
 
     def test_medium_magnitude_stars_remain_visible_on_textured_sky(self) -> None:
         wide = StarRendererSettings(
@@ -124,10 +137,24 @@ class StarRendererModelTests(unittest.TestCase):
         self.assertGreater(bright.halo_radius_px, bright.compact_radius_px)
         self.assertEqual(faint.halo_intensity, 0.0)
         self.assertGreater(bright.compact_intensity, faint.compact_intensity)
-        self.assertIn("float outer_aura = 0.055", StarRenderer._HALO_FRAGMENT_SHADER)
-        self.assertIn("vec3 halo_color = mix", StarRenderer._HALO_FRAGMENT_SHADER)
-        self.assertIn(") * edge_fade * edge_fade;", StarRenderer._HALO_FRAGMENT_SHADER)
-        self.assertIn(") * edge_fade * edge_fade;", StarRenderer._COMPACT_FRAGMENT_SHADER)
+        threshold = self.settings.halo_threshold_magnitude
+        middle = self.renderer.appearance_for_magnitude(threshold - 1.2)
+        edge = self.renderer.appearance_for_magnitude(threshold - 0.02)
+        self.assertGreater(bright.halo_intensity, middle.halo_intensity)
+        self.assertGreater(middle.halo_intensity, edge.halo_intensity)
+        self.assertLess(edge.halo_intensity, 0.001)
+        self.assertAlmostEqual(self.renderer.appearance_for_magnitude(threshold).halo_intensity, 0.0)
+
+    def test_zoom_only_computes_cpu_appearances_on_demand(self) -> None:
+        with patch.object(self.renderer, "_compute_appearance", wraps=self.renderer._compute_appearance) as compute:
+            self.renderer.apply_settings(field_width_deg=22.0)
+            self.assertEqual(compute.call_count, 0)
+            first = self.renderer.appearance_for_magnitude(5.32)
+            self.assertEqual(self.renderer.appearance_for_magnitude(5.32), first)
+            self.assertEqual(compute.call_count, 2)
+            self.renderer.apply_settings(field_width_deg=110.0)
+            self.assertEqual(compute.call_count, 2)
+            self.assertLess(self.renderer.appearance_for_magnitude(5.32).compact_radius_px, first.compact_radius_px)
 
     def test_pack_instances_reuses_buffer_and_counts_halos(self) -> None:
         stars = [

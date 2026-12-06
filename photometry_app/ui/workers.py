@@ -3524,12 +3524,14 @@ class SkyAtlasCatalogLoadWorker(QThread):
         enabled_deep_sky_catalogs: frozenset[str] | set[str] | tuple[str, ...],
         parent: object | None = None,
         loader=None,
+        use_cached_fields: bool = False,
     ) -> None:
         super().__init__(parent)
         self._cache_dir = Path(cache_dir)
         self._maximum_scientific_magnitude = float(maximum_scientific_magnitude)
         self._enabled_deep_sky_catalogs = frozenset(enabled_deep_sky_catalogs)
         self._loader = loader
+        self._use_cached_fields = use_cached_fields
         self._cancel = Event()
         self._last_progress_emit = 0.0
 
@@ -3594,6 +3596,13 @@ class SkyAtlasCatalogLoadWorker(QThread):
                 )
                 return
             achieved: list[float] = []
+            if self._use_cached_fields:
+                from photometry_app.core.sky_atlas_star_field import cached_star_field_covers_limit
+
+                if cached_star_field_covers_limit(self._cache_dir, self._maximum_scientific_magnitude):
+                    self._check_cancel()
+                    self.load_completed.emit(startup_objects, self._maximum_scientific_magnitude, self._enabled_deep_sky_catalogs)
+                    return
             objects = loader(
                 self._cache_dir,
                 download_if_missing=True,

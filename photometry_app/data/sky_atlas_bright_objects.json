@@ -4,7 +4,7 @@
     {"name": "Sirius", "type": "Star", "catalog": "Bright Star", "aliases": ["Alpha Canis Majoris", "Dog Star"], "ra_deg": 101.2872, "dec_deg": -16.7161, "magnitude": -1.46, "color": "#c9ddff", "constellation": "Canis Major", "description": "Brightest night-sky star."},
     {"name": "Canopus", "type": "Star", "catalog": "Bright Star", "aliases": ["Alpha Carinae"], "ra_deg": 95.9879, "dec_deg": -52.6957, "magnitude": -0.74, "color": "#fff2d2", "constellation": "Carina"},
     {"name": "Arcturus", "type": "Star", "catalog": "Bright Star", "aliases": ["Alpha Boötis"], "ra_deg": 213.9153, "dec_deg": 19.1824, "magnitude": -0.05, "color": "#ffd39a", "constellation": "Boötes"},
-    {"name": "Vega", "type": "Star", "catalog": "Bright Star", "aliases": ["Alpha Lyrae"], "ra_deg": 279.2347, "dec_deg": 38.7837, "magnitude": 0.03, "color": "#d7e6ff", "constellation": "Lyra"},
+    {"name": "Vega", "type": "Star", "catalog": "Bright Star", "aliases": ["Alpha Lyrae", "HD 172167", "HIP 91262"], "ra_deg": 279.2347, "dec_deg": 38.7837, "magnitude": 0.03, "color": "#d7e6ff", "constellation": "Lyra"},
     {"name": "Capella", "type": "Star", "catalog": "Bright Star", "aliases": ["Alpha Aurigae"], "ra_deg": 79.1723, "dec_deg": 45.9980, "magnitude": 0.08, "color": "#fff0c4", "constellation": "Auriga"},
     {"name": "Rigel", "type": "Star", "catalog": "Bright Star", "aliases": ["Beta Orionis"], "ra_deg": 78.6345, "dec_deg": -8.2016, "magnitude": 0.13, "color": "#bfd5ff", "constellation": "Orion"},
     {"name": "Procyon", "type": "Star", "catalog": "Bright Star", "aliases": ["Alpha Canis Minoris"], "ra_deg": 114.8255, "dec_deg": 5.2250, "magnitude": 0.34, "color": "#f4f7ff", "constellation": "Canis Minor"},

@@ -1,0 +1,18 @@
+Sky Atlas Location map
+
+OpenFreeMap: https://openfreemap.org/
+© OpenMapTiles: https://openmaptiles.org/
+Map data © OpenStreetMap contributors. https://www.openstreetmap.org/copyright
+The OpenStreetMap data in this collection is available under the Open Database License 1.0:
+https://opendatacommons.org/licenses/odbl/1-0/
+
+location_map.mbtiles contains OpenMapTiles-format vector tiles from the OpenFreeMap
+20261122_124456_pt planet snapshot. The 85 tiles at zooms 0 through 3 cover the
+world. Each zoom from 4 through 14 includes the 3 by 3 tile neighborhood around
+31.9583 N, 111.5986 W (Kitt Peak, Arizona). The tiles use standard MBTiles TMS
+row numbers. They remain available directly from this SQLite archive.
+The bundled extract retains the displayed geometry, local and English names,
+road references, and styling attributes. Other source attributes are omitted.
+
+Source index: https://tiles.openfreemap.org/planet
+Source tiles: https://tiles.openfreemap.org/planet/20261122_124456_pt/{z}/{x}/{y}.pbf

@@ -11,10 +11,12 @@ requires-python = ">=3.11"
 dependencies = [
     "astropy>=6.1",
     "astroquery>=0.4.10",
+    "ijson>=3.3,<4",
     "imageio>=2.37",
     "imageio-ffmpeg>=0.6",
     "keyring>=25.0",
     "matplotlib>=3.10",
+    "mapbox-vector-tile>=2.2,<3",
     "numpy>=2.0",
     "pandas>=2.2",
     "Pillow>=10.4",
@@ -43,4 +45,4 @@ citizen-photometry = "photometry_app.main:main"
 include = ["photometry_app*"]
 
 [tool.setuptools.package-data]
-photometry_app = ["data/*.json", "data/earth_blue_marble.jpg", "data/earth_blue_marble.txt", "native/cast_stellar_lab.dll", "native/libcast_stellar_lab.so", "native/libcast_stellar_lab.dylib"]
+photometry_app = ["data/*.json", "data/location_map.mbtiles", "data/location_map.txt", "data/earth_blue_marble.jpg", "data/earth_blue_marble.txt", "data/milky_way_diffuse.png", "data/horizon_meadow.webp", "native/cast_stellar_lab.dll", "native/libcast_stellar_lab.so", "native/libcast_stellar_lab.dylib"]

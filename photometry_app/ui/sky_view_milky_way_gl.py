@@ -549,6 +549,16 @@ vec4 sample_source_color(out vec2 sampled_uv) {
     }
     float dec_deg;
     compute_global_texture_uv(sampled_uv, dec_deg);
+    if (u_texture_mode < -0.5) {
+        // The diffuse map is filtered in angular space. A tiny sky pixel can
+        // cross the longitude wrap or span half the map at a pole. Limit its
+        // mip footprint to the angular pixel scale of this equidistant view.
+        vec2 map_coord = sampled_uv * vec2(2.0, 1.0); // units of map height
+        float uv_pixel = max(length(dFdx(map_coord)), length(dFdy(map_coord)));
+        vec2 sky_pixel = (2.0 / PI) * vec2(u_half_horizontal_fov_rad, u_half_vertical_fov_rad) / u_viewport_size_px;
+        float bias = min(0.0, log2(max(sky_pixel.x, sky_pixel.y) / max(uv_pixel, 1.0e-8)));
+        return texture2D(u_texture, sampled_uv, bias);
+    }
     return texture2D(u_texture, clamp_sample_uv(sampled_uv));
 }
 
@@ -1469,7 +1479,7 @@ void main() {
 
             functions.glEnable(self._GL_TEXTURE_2D)
 
-            texture = self._texture
+            texture = self._texture if self._texture_cache_key == texture_cache_key else None
 
             if texture is None:
 
@@ -1762,7 +1772,8 @@ void main() {
 
                 texture_bound = True
 
-                self._set_texture_mode(functions, local_uv=False)
+                is_diffuse = texture_cache_key is not None and texture_cache_key[:1] == ("diffuse",)
+                functions.glUniform1f(self._uniform_locations["u_texture_mode"], -1.0 if is_diffuse else 0.0)
 
                 self._draw_fullscreen_triangle(functions)
 
@@ -2030,13 +2041,15 @@ void main() {
 
             return
 
-        ready_image = self._harvest_base_upload_future(texture_cache_key)
-
-        if ready_image is None:
-
-            self._schedule_base_upload_prepare(source_image, texture_cache_key)
-
-            return
+        if texture_cache_key[:1] == ("diffuse",):
+            # The baked RGB map is north-up (v=0) and uses the shader's mask.
+            self._cancel_base_upload_future()
+            ready_image = source_image
+        else:
+            ready_image = self._harvest_base_upload_future(texture_cache_key)
+            if ready_image is None:
+                self._schedule_base_upload_prepare(source_image, texture_cache_key)
+                return
 
         benchmark_recorder = get_benchmark_recorder() if BENCHMARK_ENABLED else None
 
@@ -2085,9 +2098,7 @@ void main() {
         prepare_start = perf_counter()
 
         upload_image, _status = OpenGLMilkyWayLayer._prepare_milky_way_upload_image(source_image)
-
         if not upload_image.isNull():
-
             upload_image = upload_image.mirrored(False, True)
 
         return _SkyViewMilkyWayBaseUploadFutureResult(

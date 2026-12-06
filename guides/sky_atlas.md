@@ -8,7 +8,7 @@
 
 ![Sky Atlas centered on the Lagoon and Trifid nebulae, with a custom survey overlay, Messier labels, and the Milky Way background](images/sky_atlas.jpg)
 
-Some controls still use the older name **Sky View** (for example the **Sky View options** tooltip). In the launcher and the **Mode** menu the mode is called **Sky Atlas**.
+Open **Sky Atlas** from the launcher or the **Mode** menu.
 
 ### What you can do with this mode
 
@@ -31,65 +31,69 @@ A star chart is most useful when it matches your situation: your site, your nigh
 
 Click **Sky Atlas** on the mode launcher ("Explore the sky and objects with an interactive all-sky map."), or choose **Mode > Sky Atlas**.
 
-On first use, the atlas opens on a 60° field centered on Orion and shows stars down to about magnitude 5. Fainter catalog stars fade in gradually as you zoom in, up to the **Limiting magnitude** set in **Sky Atlas Settings**, and the already-visible stars brighten so the step between magnitudes stays even. All-sky views keep stars small. The first paint uses the bright star subset and the existing Milky Way preview, so the atlas appears quickly; deeper catalogs are loaded only when you ask for them in **Sky Atlas Settings**, or when no Hipparcos stars are on disk yet.
+On first use, the atlas opens on a 60° field toward Orion and shows stars down to about magnitude 5. When Orion is low or below the horizon, the camera looks 12° above the horizon in the same direction. Fainter catalog stars fade in gradually as you zoom in, up to the **Limiting magnitude** set in **Sky Atlas Settings**, and the already-visible stars brighten so the step between magnitudes stays even. All-sky views keep stars small. The atlas opens with the bright star subset and a bundled diffuse Milky Way map. Deeper catalogs load when you request them in **Sky Atlas Settings**, or when the local Hipparcos catalog is missing.
 
 ### Step 2: Find the controls
 
-The atlas fills the window. The controls sit in a dock at the bottom centre that slides in when you move the pointer near the bottom edge and slides away when you move it up again. It stays visible while one of its popups is open. From left to right the dock buttons are (hover to see each tooltip):
+Move the pointer to the bottom edge of the atlas to reveal the dock, or use **Tab** to reach its controls. Press **Space** to activate the focused button. The dock stays open while you use the keyboard or one of its popups. On narrower windows the controls wrap into two rows. A cyan underline marks an enabled toggle.
 
-| Tooltip | What it does |
+| Dock button | What it does |
 |---------|--------------|
-| **Search the sky** | Opens the search window |
-| **Date and time** | Opens the UTC time popup |
-| **Pause time** / **Play time** | Stops or resumes the simulation clock |
-| **Observer location** | Opens the **Observer Location** dialog |
-| **Toggle equatorial grid** | Shows or hides the RA/Dec grid |
-| **Toggle alt-az grid** | Shows or hides the altitude/azimuth grid |
-| **Toggle constellations** | Shows or hides constellation lines and names |
-| **Toggle ground and horizon** | Shows or hides the ground and horizon |
-| **Custom sky map overlays** | Opens the **Custom Sky Map** popup |
-| **Sky Atlas settings** | Opens **Sky Atlas Settings** (stars and deep-sky catalogs) |
-| **Sky View options** | Opens the Milky Way, constellation, and reset popup |
-| **Toggle full screen** | Switches the window in and out of full screen |
+| **Search** | Opens the search window |
+| **« · Play/Pause · »** | The arrows adjust the clock rate. The middle button pauses or resumes at the displayed rate. |
+| **Date / time** | Opens the UTC time popup |
+| **Location** | Sets the observing site from a world map, saved site, or coordinates |
+| **RA/Dec grid** | Draws the blue equatorial grid. Edge labels show right ascension in hours and declination in degrees. |
+| **Alt/Az grid** | Draws the green horizontal grid for the observing site and time. Edge labels show azimuth and altitude in degrees. |
+| **Constellations** | Shows or hides constellation lines and names |
+| **Horizon** | Shows or hides the Spruce Basin landscape and compass markers. The same landscape represents every observing site. |
+| **Atmosphere** | Controls daylight, twilight, night skyglow, and the Sun’s surface. Choose a Bortle class from 1 (dark sky) to 9 (inner city). The default is class 3 (rural sky). |
+| **Surveys** | Opens the **Custom Sky Map** popup |
+| **Catalogs** | Opens star visibility, star appearance, and deep-sky catalogs |
+| **Appearance** | Opens the Milky Way, constellation, and reset popup |
+| **Full screen** / **Exit full screen** | Switches the window in and out of full screen |
 
-The grids, constellations, and ground start switched off. The clock starts running.
+Horizon starts on and works offline. Its landscape stays fixed to the compass as the sky moves. Switch it off to inspect objects behind the scenery. The overnight chart uses the geometric horizon at 0° for rise and set times. The grids and constellations start switched off, and the clock starts running.
 
-The footer at the bottom of the atlas shows the observer site name (or **Not set** if no site is configured), the field of view, the RA/Dec of the view centre, and the Alt/Az of the view centre.
+Spruce Basin is a fictional 360° alpine meadow created from generated landscape imagery. A small lake lies just west of north, with spruce woods across the meadow and mountain ridges beyond.
+
+Search for **Sun** to center it. At landscape zoom, the bright disk casts a glow into the surrounding sky. Zoom in closely and the exposure gradually lowers to reveal the solar limb and any observed sunspots. The atlas calculates the Sun’s position and angular size offline for the observing site and simulation time. Direct sunlight brightens the meadow as the Sun rises. With Atmosphere enabled, scattered sunlight colors the sky and adds diffuse light to the ground. Twilight fades into the selected Bortle sky, and faint objects return as their contrast increases.
+
+Under **Atmosphere → Sun surface**, **Observed sunspots** uses a timestamped white-light continuum image from NASA’s Solar Dynamics Observatory. The popup shows the observation time in UTC. The atlas uses a limb-darkened, spotless disk while loading, after a failed request, or when the current observation falls outside the 24-hour window for the simulated time. Choose **Spotless Sun** to use that disk offline at any time. [NASA SDO image archive](https://sdo.gsfc.nasa.gov/data/dataaccess.php)
+
+Sky brightness is a clear-sky approximation. It uses the Preetham daylight zenith luminance, the measured V-band twilight curve at Paranal, and representative night brightnesses for the qualitative Bortle classes. Local weather and directional city light domes can change an actual observing site's appearance. [Daylight model](https://doi.org/10.1145/311535.311545) · [Paranal twilight measurements](https://www.eso.org/~fpatat/science/skybright/twilight.pdf)
+
+The bottom-left readout shows the observing site, simulated UTC date and time, field of view, and the centre of the view in RA/Dec and Alt/Az. Both coordinate pairs are in degrees to two decimal places.
 
 ### Step 3: Search for a target
 
-Click **Search the sky**. A centered window titled **Search the sky** opens with the note `Every catalog is included, even layers you have turned off.`
+Click **Search** to open **Search the sky**. The search includes hidden catalog layers.
 
 1. Type a name, catalog ID, or alias in the box (`Type a name, catalog ID, or alias…`).
 2. The status line shows **Searching…** while catalogs are scanned, then the number of matches, `most relevant first`.
-3. Each result row starts with the object type, for example `Galaxy  Andromeda Galaxy`. A second line shows the catalog, the magnitude, and the constellation when known.
+3. Each result shows the target name on the left and its object type on the right. The second line lists the catalog, magnitude, and constellation when known.
 4. Click a result, or press **Enter** to go to the highlighted one. Use the **Up**/**Down** arrow keys to move from the box into the list. Press **Esc** to close.
 
 Choosing a result centers the atlas on the object, selects it, and pins its details in the object panel. If the object belongs to a catalog you have hidden, Sky Atlas still pins it so you can inspect it.
 
 ### Step 4: Set the time
 
-Click **Date and time**. The popup shows a **UTC** date/time editor (with a calendar popup) and five buttons:
+Open **Date / time**. Click the arrow above or below the year, month, day, hour, minute, or second to change it immediately. Hold an arrow to keep stepping. All six fields use UTC. **Keyboard / calendar** lets you enter a distant date directly, and **Set to now** returns to the current UTC time.
 
-- **-1 d**
-- **-1 h**
-- **Now**
-- **+1 h**
-- **+1 d**
-
-Click **Pause time** in the dock to freeze the sky at the current moment; the same button then reads **Play time**. While the clock runs, stars and objects move smoothly with the sky.
+The playback control beside **Search** shows how much simulated time passes in one real second. Click **»** to step from **1 s/s** (real time) through **10 s/s**, **1 min/s**, **10 min/s**, **1 h/s**, and **1 day/s**. Use **«** to slow down and continue into reverse. Negative rates run the clock backward. The middle button pauses or resumes. While paused, the arrows choose the speed for the next playback.
 
 ### Step 5: Set the observer location
 
-Click **Observer location**. The **Observer Location** dialog opens with a world map on the left and a **Saved Site** card on the right.
+Open **Location** to choose the site used for the local sky. The dark map includes a worldwide overview and a detailed offline map of Kitt Peak, Arizona. Use **Offline maps** to visit a stored area, then click the map to place the pin.
 
-1. Drag the map to pan. Scroll, or use the **-** and **+** buttons, to zoom. **Center on marker** returns to the selected point.
-2. Click the map to place the marker, or type **Latitude**, **Longitude**, and **Elevation**.
-3. **Name** fills in automatically from the clicked coordinates (`Auto-filled from clicked coordinates.`). Type your own name to override it; clear the field to turn auto-fill back on.
-4. Leave **Keep this site in quick-switch presets** checked to keep the site in the **Saved Sites** list.
-5. Click **Save Location**.
+For another site, place the pin or enter its coordinates while connected and choose **Save offline area**. The app downloads streets, trails, building outlines, and named landmarks from OpenFreeMap. The most detailed coverage spans a three-by-three block of street-level tiles around the pin, roughly 6 km across at Kitt Peak. Wider surrounding views are saved at lower detail. Once the download finishes, **Street view** opens that area and it stays available offline after restarting. Map detail varies with local OpenStreetMap coverage.
 
-To reuse a site, pick it from **Saved Sites** and click **Load**, then **Save Location**. **Remove** deletes the selected saved site.
+1. Click the map to place your site. Drag to pan, scroll to zoom, and choose **Center on site** to bring the marker back into view.
+2. Use **Latitude**, **Longitude**, and **Elevation** for precise entry. Use negative coordinates for south and west.
+3. Enter an optional site name. **Look up name** sends the selected coordinates to OpenStreetMap for an online place-name lookup.
+4. Select **Keep in saved sites** to add this location to your list. Choose **Use location** to apply it.
+
+To reuse a location, select it from **Choose a saved site** and click **Use location**. **Remove** takes the selected entry out of the list. **Cancel** discards edits to the site and list.
 
 The location is saved as CAst's observing site, so the same site is used the next time you open Sky Atlas. It changes:
 
@@ -97,19 +101,17 @@ The location is saved as CAst's observing site, so the same site is used the nex
 - the horizon and ground
 - the live Moon position
 
-The map tiles come from CARTO, and the place label from OpenStreetMap Nominatim, so the map and the auto-filled name need an internet connection.
-
 ### Step 6: Turn layers on and off
 
 Use the dock toggles:
 
-- **Toggle equatorial grid**
-- **Toggle alt-az grid**
-- **Toggle constellations**
-- **Toggle ground and horizon**
-- **Custom sky map overlays**
+- **RA/Dec grid**
+- **Alt/Az grid**
+- **Constellations**
+- **Horizon**
+- **Surveys**
 
-Then open **Sky Atlas settings** for stars and deep-sky catalogs, and **Sky View options** for the Milky Way and constellation styling.
+Then open **Catalogs** for stars and deep-sky catalogs, and **Appearance** for the Milky Way and constellation styling.
 
 ---
 
@@ -120,6 +122,7 @@ Then open **Sky Atlas settings** for stars and deep-sky catalogs, and **Sky View
 - **Drag** with the left mouse button to pan.
 - **Scroll** to zoom. The field of view glides continuously between 2° and 360°. When the Moon is selected or centered, you can zoom in to about 0.24°.
 - **Hover** over an object to highlight it and show its label.
+- With an object selected, press **Space** on the sky or choose **Track** in its card to center it and follow it as time changes. Zooming keeps it centered. Pan the sky to release tracking while keeping the object selected.
 - **Click** a star or object to select it and pin its details.
 - **Double-click** an object to center the view on it and pin it.
 
@@ -127,15 +130,11 @@ The atlas has no keyboard shortcuts of its own. In the search window, **Enter**,
 
 ### Pinned object panel
 
-The object panel appears at the top left when you select something and hides again when nothing is selected. It shows:
+Select an object to open its card at the top left. Four amber crosshair marks rotate around the target and move gently inward and outward, even with the clock paused. A named star shows its Bayer designation in parentheses when available, with catalog identifiers underneath. Hover over the identifiers to read the full list. The card also shows the object type, constellation, magnitude and coordinates.
 
-- the object name and magnitude (`mag`)
-- up to four alternate names, or the catalog name
-- the object type
-- literature links: **SIMBAD**, **ADS**, **VizieR**, and **HASH** when the object is a HASH PN
-- **RA**, **Dec**, **Alt**, **Az**, and **Constellation**
+Set an observing site in **Location** to see altitude, azimuth and the **Overnight altitude** chart. The chart spans local noon to the following noon in your observation time zone. The gold point marks the highest altitude during that interval, with its height and local time printed above the plot. Hover anywhere in the plot to read the curve at that time. The curve turns gray below the geometric horizon (0°). Background shading distinguishes daylight, twilight and night, and the dashed line marks the atlas time. Rise and set estimates appear below the chart when the object crosses the horizon.
 
-The links open in your browser. SIMBAD opens the object record, ADS searches papers sorted by citation count, and VizieR searches by the identifier. The **HASH** link opens the object's row in VizieR catalogue V/163. Alt and Az update as the clock runs or when you change the site.
+The reference links open in your browser. **SIMBAD** opens the object record, **ADS** searches papers sorted by citation count, and **VizieR** searches by identifier. For HASH planetary nebulae, **HASH** opens the object's row in VizieR catalogue V/163.
 
 ### What can be searched
 
@@ -190,21 +189,19 @@ Object names, constellation names, and deep-sky marker circles are drawn on the 
 
 Search for **Moon**, **Luna**, or **Earth's Moon** to get a live topocentric Moon object computed from the current observer location and simulation time. Its listed magnitude is estimated from the illuminated fraction. Selecting the Moon lets you zoom in much closer than other targets.
 
+Moonlight brightens the meadow according to the Moon’s phase and height above the horizon. With **Atmosphere** enabled, scattered light brightens the sky most strongly near the Moon and reduces the contrast of faint objects. At close zoom, the glare fades so you can inspect the lunar surface.
+
 ---
 
 ## Settings
 
-Click **Sky Atlas settings** in the dock. The **Sky Atlas Settings** dialog opens with the intro:
-
-`Adjust what stars and deep-sky objects appear in Sky Atlas.`
-
-The left list switches between the **Stars** and **Deep-Sky Objects** pages. Changes preview on the atlas as you move the controls. **OK** saves them, **Cancel** reverts to the saved values, and **Restore Defaults** resets every control in the dialog.
+Click **Catalogs** in the dock to open the **Stars** tab. Adjust the limiting magnitude under **Star visibility**, then brightness, size, magnitude size contrast, and twinkling under **Star appearance**. Switch to **Deep-sky objects** for object catalogs and label limits. Changes preview on the atlas as you move the controls. **OK** saves them, **Cancel** reverts to the saved values, and **Restore Defaults** resets every control in the dialog.
 
 ### Stars page
 
 | Control | Range | Default | Description |
 |---------|-------|---------|-------------|
-| **Limiting magnitude** | 3.0–15.0 | 8.7 | Fainter stars fade out beyond this value |
+| **Limiting magnitude** | 3.0–15.0 | 9.5 | Fainter stars fade out beyond this value |
 | **Star brightness** | 0.35x–2.00x | 1.00x | Overall glow intensity |
 | **Star size** | 0.40x–2.50x | 1.00x | Base disc size for all stars |
 | **Magnitude size contrast** | 0.00x–2.00x | 1.00x | How strongly fainter stars shrink relative to bright ones |
@@ -229,26 +226,24 @@ Use these to keep the atlas clean for outreach or make it denser for checking a 
 
 ## Rendering and Visual Controls
 
-Click **Sky View options** in the dock. The popup has three groups and a **Reset View** button.
-
-**Max mag** at the top shows the current star limiting magnitude. Change the limit in **Sky Atlas Settings**.
+Open **Appearance** for the **Milky Way** and **Constellations** tabs. The Milky Way tab groups the background controls above **Tone and color**. Choose **Star settings…** to open the Stars tab in Catalogs. **Reset View** is available from either tab.
 
 ### Milky Way
 
-The background is the previous all-sky Milky Way texture (ESA Gaia Sky 2020), not the later starless Gaia glow.
+The default **Diffuse Milky Way** shows the broad galactic clouds and dust lanes. Compact light sources are suppressed in the bundled sky map so catalog stars stand out. The background fades smoothly from 35° to 5° as you zoom in. The Basic and tiled modes retain the original imagery. The diffuse map is derived from [NASA SVS Deep Star Maps 2020](https://svs.gsfc.nasa.gov/4851/).
 
 | Control | Options or range | Default |
 |---------|------------------|---------|
-| **Milky Way** checkbox | on/off | On |
-| Resolution (next to the checkbox) | **Off**, **Low** (4k), **Medium** (8k), **High** (32k tiles) | High |
-| **Mode** | **Basic Milky Way**, **Advanced Milky Way (16k)**, **High Detail Milky Way (32k)**, **Fully Milky Way** | Fully Milky Way |
-| **Opacity** | 0–80% | 65% |
-| **Exposure** | 0.35x–1.80x | 1.30x |
-| **Preset** | **Atlas**, **Dark sky**, **Source-like**, **Custom** | Atlas |
-| **Contrast** | 0.60x–2.20x | 1.35x |
-| **Saturation** | 0.00x–2.40x | 2.00x |
-| **Black point** | 0.00–0.25 | 0.00 |
-| **Gamma** | 0.60x–1.80x | 1.05x |
+| **Show Milky Way** checkbox | on/off | On |
+| **Resolution** | **Off**, **Low** (4k), **Medium** (8k), **High** (32k tiles) | High |
+| **Mode** | **Basic Milky Way**, **Advanced Milky Way (16k)**, **High Detail Milky Way (32k)**, **Diffuse Milky Way** | Diffuse Milky Way |
+| **Opacity** | 0–80% | 70% |
+| **Exposure** | 0.35x–1.80x | 1.37x |
+| **Preset** | **Atlas**, **Dark sky**, **Source-like**, **Custom** | Custom |
+| **Contrast** | 0.60x–2.20x | 1.41x |
+| **Saturation** | 0.00x–2.40x | 1.01x |
+| **Black point** | 0.00–0.25 | 0.01 |
+| **Gamma** | 0.60x–1.80x | 1.05 |
 | **Flip texture** | on/off | Off |
 
 Choosing a **Preset** sets **Exposure**, **Contrast**, **Saturation**, **Black point**, and **Gamma** together. Moving any of those sliders yourself switches the preset display to **Custom** when the values no longer match a preset. Setting the resolution to **Off** hides the Milky Way.
@@ -257,7 +252,7 @@ Choosing a **Preset** sets **Exposure**, **Contrast**, **Saturation**, **Black p
 
 | Control | Options or range | Default |
 |---------|------------------|---------|
-| **Constellations** | on/off (same as **Toggle constellations**) | Off |
+| **Constellations** | on/off (same as **Constellations**) | Off |
 | **Lines** | on/off | On |
 | **Labels** | on/off | On |
 | **Color** | **Blue-white**, **Gray-white**, **Soft cyan**, **Warm amber** | Blue-white |
@@ -268,9 +263,9 @@ Choosing a **Preset** sets **Exposure**, **Contrast**, **Saturation**, **Black p
 
 ### Reset View
 
-**Reset View** animates the camera back to the opening 60° Orion field.
+**Reset View** returns to the 60° field toward Orion. With Horizon on, the camera centers at least 12° above the horizon.
 
-The **Sky View options** settings and the dock toggles are not saved between sessions; they return to their defaults when you restart CAst. **Sky Atlas Settings**, the observer location, and the custom overlay settings are saved.
+The **Appearance** settings and the dock toggles are not saved between sessions; they return to their defaults when you restart CAst. **Sky Atlas Settings**, the observer location, and the custom overlay settings are saved.
 
 ---
 
@@ -278,7 +273,7 @@ The **Sky View options** settings and the dock toggles are not saved between ses
 
 ### What custom surveys are
 
-Click **Custom sky map overlays** in the dock to open the **Custom Sky Map** popup. A custom survey is a named group of your own sky-registered images, for example one survey per filter. Sky Atlas draws the images of the selected survey on the atlas at their sky positions.
+Click **Surveys** in the dock to open the **Custom Sky Map** popup. A custom survey is a named group of your own sky-registered images, for example one survey per filter. Sky Atlas draws the images of the selected survey on the atlas at their sky positions.
 
 ### Supported input formats
 
@@ -293,7 +288,7 @@ Other file types are rejected with:
 
 ### How to create a survey
 
-1. Click **Custom sky map overlays**, then **Edit Surveys**.
+1. Click **Surveys**, then **Edit Surveys**.
 2. In the **Custom Sky Map Surveys** dialog, click **New Survey**. It appears in the **Surveys** list as `Survey 1`, `Survey 2`, and so on.
 3. Type a **Name** and, optionally, choose or type a **Filter** (the list offers Luminance, Clear, R, G, B, Ha, OIII, and SII).
 4. Click **Add Image...** and choose one image. Repeat for each image you want in the survey.
@@ -309,7 +304,7 @@ Other survey actions:
 
 ### How to show a survey
 
-1. Click **Custom sky map overlays**.
+1. Click **Surveys**.
 2. Pick the survey from the **Survey** dropdown. Picking a survey also turns on **Show custom sky overlays**. Use the checkbox to hide or show the overlays later.
 3. Tune the display:
 
@@ -339,9 +334,9 @@ Cached images are downscaled to a long edge of 2048 pixels by default. Survey fo
 
 ### Location workflow
 
-- Open **Observer location**, click the map or type coordinates, and click **Save Location**.
-- Keep **Keep this site in quick-switch presets** checked to add the site to **Saved Sites**.
-- Switch sites later with **Saved Sites**, **Load**, and **Save Location**.
+- Open **Location**, click the map or type coordinates, and click **Use location**.
+- Select **Keep in saved sites** to store the site for later.
+- Switch sites using **Choose a saved site**, then **Use location**.
 
 ### Time workflow
 
@@ -361,13 +356,13 @@ This is useful for:
 ## Suggested Workflow
 
 1. Open **Sky Atlas**.
-2. Click **Observer location** and save your observing site.
-3. Click **Date and time** and set the night you care about.
-4. Click **Search the sky** and look up a named star, a Messier target, or the Moon.
-5. Turn on constellations, grids, or the ground and horizon from the dock.
-6. Open **Sky Atlas settings** and choose a limiting magnitude and the deep-sky catalogs that match your goal.
+2. Click **Location** and save your observing site.
+3. Click **Date / time** and set the night you care about.
+4. Click **Search** and look up a named star, a Messier target, or the Moon.
+5. Use the dock to toggle constellations, grids, or the horizon.
+6. Open **Catalogs** and choose a limiting magnitude and the deep-sky catalogs that match your goal.
 7. If you have your own registered images, add them in **Custom Sky Map Surveys** and pick the survey in **Custom Sky Map**.
-8. Fine-tune the Milky Way and constellation styling in **Sky View options**.
+8. Fine-tune the Milky Way and constellation styling in **Appearance**.
 
 ---
 
@@ -393,11 +388,11 @@ This is useful for:
 ### Practical caveats
 
 - Deep star catalogs can be large, especially at Gaia DR3 depth. Downloads run in the background with a cancellable progress bar, and quitting keeps the last working magnitude.
-- Hipparcos, Tycho-2, Gaia DR3, and the deep-sky catalogs (except Messier) are downloaded on first use. The location map and place labels also need an internet connection.
+- Hipparcos, Tycho-2, Gaia DR3, and the deep-sky catalogs (except Messier) are downloaded on first use. The Location overview, downloaded map areas, coordinate entry, and saved sites work offline. **Save offline area** and the optional **Look up name** use an internet connection.
 - Search only covers catalogs already on disk and returns up to 60 results.
 - Custom overlays need a valid WCS or a successful plate solve.
 - Imported overlays are downscaled into the cache for display.
-- **Sky View options** and the dock toggles reset when CAst restarts.
+- **Appearance** and the dock toggles reset when CAst restarts.
 - If GPU star rendering is unavailable, the status bar reports that compatibility rendering is active, which may be slower.
 - Some controls still say **Sky View** even though the mode is **Sky Atlas**.
 

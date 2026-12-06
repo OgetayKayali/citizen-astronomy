@@ -5,7 +5,7 @@ import json
 import math
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from importlib import resources
 from pathlib import Path
@@ -45,7 +45,6 @@ SKY_ATLAS_STARTUP_STAR_MAGNITUDE = 6.5
 _STARTUP_CACHE_FALLBACK_SLACK_MAG = 1.0
 _SCIENTIFIC_CATALOG_CACHE_SCHEMA_VERSION = 1
 _DEEP_SKY_CATALOG_CACHE_SCHEMA_VERSION = 1
-_NAMED_OBJECT_DEDUPLICATION_RADIUS_DEG = 0.12
 _ALWAYS_VISIBLE_SKY_ATLAS_CATALOGS = frozenset({"Hipparcos", "Tycho-2", "Gaia DR3", "Bright Star", "Local", "Solar System"})
 SKY_ATLAS_DEEP_SKY_CATALOG_NAMES = (
     "Messier",
@@ -350,7 +349,7 @@ def _load_scientific_sky_atlas_star_objects(
             cancel_check=cancel_check,
         )
         merged.extend(hipparcos)
-        achieved_limit = max(achieved_limit, hip_achieved)
+        achieved_limit = min(hip_achieved, 9.5) if requested_limit > 9.5 else hip_achieved
     except SkyAtlasCatalogCancelled:
         raise
     except Exception:
@@ -369,11 +368,11 @@ def _load_scientific_sky_atlas_star_objects(
                 maximum_magnitude=tycho_limit,
                 download_if_missing=download_if_missing,
                 downloader=_download_tycho2_star_objects,
-                minimum_magnitude=9.4,
                 cancel_check=cancel_check,
             )
             merged = _merge_star_catalogs(merged, tycho)
-            achieved_limit = max(achieved_limit, tycho_achieved)
+            if tycho and achieved_limit >= 9.5:
+                achieved_limit = max(achieved_limit, tycho_achieved)
         except SkyAtlasCatalogCancelled:
             raise
         except Exception:
@@ -393,7 +392,8 @@ def _load_scientific_sky_atlas_star_objects(
                 cancel_check=cancel_check,
             )
             merged = _merge_star_catalogs(merged, gaia)
-            achieved_limit = max(achieved_limit, gaia_achieved)
+            if gaia and achieved_limit >= _TYCHO_PRACTICAL_MAGNITUDE_LIMIT:
+                achieved_limit = max(achieved_limit, min(requested_limit, gaia_achieved))
         except SkyAtlasCatalogCancelled:
             raise
         except Exception:
@@ -471,6 +471,8 @@ def _load_or_download_named_star_catalog(
         )
     )
     _raise_if_catalogue_cancelled(cancel_check)
+    if not downloaded:
+        return (), 0.0
     _store_cached_scientific_star_objects(
         cache_path,
         downloaded,
@@ -579,9 +581,11 @@ def _merge_star_catalogs(
 ) -> list[SkyAtlasObject]:
     merged = list(primary)
     known = {(round(item.ra_deg, 4), round(item.dec_deg, 4)) for item in merged}
+    hip_ids = {name for item in primary if item.catalog == "Hipparcos"
+               for name in (item.name, *item.aliases) if name.startswith("HIP ")}
     for star in secondary:
         key = (round(star.ra_deg, 4), round(star.dec_deg, 4))
-        if key in known:
+        if key in known or (star.catalog == "Tycho-2" and hip_ids.intersection((star.name, *star.aliases))):
             continue
         known.add(key)
         merged.append(star)
@@ -659,6 +663,10 @@ def load_sky_atlas_search_objects(
         for item in displayed_objects
         if item.object_type.casefold() != "star" or item.searchable or item.label_visible
     )
+    # Search and sky clicks should expose the same identifiers for a displayed star.
+    displayed_stars = {(item.name, item.ra_deg, item.dec_deg): item for item in searchable_displayed
+                       if item.object_type.casefold() == "star"}
+    merged = [displayed_stars.get((item.name, item.ra_deg, item.dec_deg), item) for item in merged]
     merged = _merge_sky_atlas_search_objects(merged, searchable_displayed)
     return tuple(sorted(merged, key=lambda item: (_magnitude_sort_key(item.magnitude), item.name.casefold())))
 
@@ -794,37 +802,37 @@ def _load_cached_scientific_star_objects(cache_path: Path, maximum_magnitude: fl
     if not raw_objects:
         cache_path.unlink(missing_ok=True)
         return None
-    objects: list[SkyAtlasObject] = []
-    for entry in raw_objects:
-        raw_name = str(entry.get("name", "")).strip()
-        base_aliases = tuple(str(alias).strip() for alias in entry.get("aliases", []) if str(alias).strip())
-        hip_number = _extract_hip_identifier(raw_name, base_aliases)
-        proper_names = () if hip_number is None else _load_packaged_star_name_aliases().get(hip_number, ())
-        display_name, resolved_aliases = _resolve_sky_atlas_name_and_aliases(
-            raw_name,
-            base_aliases,
-            object_type=str(entry.get("type", "Star")).strip() or "Star",
-            preferred_name_candidates=proper_names,
-        )
-        has_actual_name = any(_is_actual_name_candidate(name) for name in proper_names)
-        objects.append(
-            SkyAtlasObject(
-                name=display_name,
-                object_type=str(entry.get("type", "Star")).strip() or "Star",
-                ra_deg=_normalized_ra_deg(float(entry["ra_deg"])),
-                dec_deg=max(-90.0, min(90.0, float(entry["dec_deg"]))),
-                magnitude=_optional_float(entry.get("magnitude")),
-                catalog=str(entry.get("catalog", "Hipparcos")).strip() or "Hipparcos",
-                aliases=resolved_aliases,
-                color=str(entry.get("color", "#f8fbff")).strip() or "#f8fbff",
-                constellation=str(entry.get("constellation", "")).strip(),
-                description=str(entry.get("description", "")).strip(),
-                searchable=bool(entry.get("searchable", False)) or has_actual_name,
-                label_visible=bool(entry.get("label_visible", False)) or has_actual_name,
-                selectable=bool(entry.get("selectable", False)),
-            )
-        )
+    objects = (_cached_star_from_entry(entry) for entry in raw_objects)
     return tuple(sorted(objects, key=lambda item: (_magnitude_sort_key(item.magnitude), item.name.casefold())))
+
+
+def _cached_star_from_entry(entry: dict) -> SkyAtlasObject:
+    raw_name = str(entry.get("name", "")).strip()
+    base_aliases = tuple(str(alias).strip() for alias in entry.get("aliases", []) if str(alias).strip())
+    hip_number = _extract_hip_identifier(raw_name, base_aliases)
+    proper_names = () if hip_number is None else _load_packaged_star_name_aliases().get(hip_number, ())
+    display_name, resolved_aliases = _resolve_sky_atlas_name_and_aliases(
+        raw_name,
+        base_aliases,
+        object_type=str(entry.get("type", "Star")).strip() or "Star",
+        preferred_name_candidates=proper_names,
+    )
+    has_actual_name = any(_is_actual_name_candidate(name) for name in proper_names)
+    return SkyAtlasObject(
+        name=display_name,
+        object_type=str(entry.get("type", "Star")).strip() or "Star",
+        ra_deg=_normalized_ra_deg(float(entry["ra_deg"])),
+        dec_deg=max(-90.0, min(90.0, float(entry["dec_deg"]))),
+        magnitude=_optional_float(entry.get("magnitude")),
+        catalog=str(entry.get("catalog", "Hipparcos")).strip() or "Hipparcos",
+        aliases=resolved_aliases,
+        color=str(entry.get("color", "#f8fbff")).strip() or "#f8fbff",
+        constellation=str(entry.get("constellation", "")).strip(),
+        description=str(entry.get("description", "")).strip(),
+        searchable=bool(entry.get("searchable", False)) or has_actual_name,
+        label_visible=bool(entry.get("label_visible", False)) or has_actual_name,
+        selectable=bool(entry.get("selectable", False)),
+    )
 
 
 def _store_startup_star_catalog_cache(
@@ -895,7 +903,7 @@ def _store_cached_scientific_star_objects(
 
 
 def _download_tycho2_star_objects(maximum_magnitude: float) -> tuple[SkyAtlasObject, ...]:
-    vizier = Vizier(columns=["TYC1", "TYC2", "TYC3", "RA_ICRS", "DE_ICRS", "VTmag", "BTmag"], row_limit=-1)
+    vizier = Vizier(columns=["TYC1", "TYC2", "TYC3", "RAmdeg", "DEmdeg", "RA(ICRS)", "DE(ICRS)", "VTmag", "BTmag", "HIP"], row_limit=-1)
     vizier.ROW_LIMIT = -1
     vizier.TIMEOUT = _VIZIER_QUERY_TIMEOUT_SEC
     try:
@@ -911,8 +919,11 @@ def _download_tycho2_star_objects(maximum_magnitude: float) -> tuple[SkyAtlasObj
     colnames = set(getattr(table, "colnames", ()))
     objects: list[SkyAtlasObject] = []
     for row in table:
-        ra_deg = _optional_float(row["RA_ICRS"]) if "RA_ICRS" in colnames else None
-        dec_deg = _optional_float(row["DE_ICRS"]) if "DE_ICRS" in colnames else None
+        ra_deg = _optional_float(row["RAmdeg"]) if "RAmdeg" in colnames else None
+        dec_deg = _optional_float(row["DEmdeg"]) if "DEmdeg" in colnames else None
+        if ra_deg is None or dec_deg is None:
+            ra_deg = _optional_float(row["RA(ICRS)"]) if "RA(ICRS)" in colnames else None
+            dec_deg = _optional_float(row["DE(ICRS)"]) if "DE(ICRS)" in colnames else None
         magnitude = _optional_float(row["VTmag"]) if "VTmag" in colnames else None
         if ra_deg is None or dec_deg is None or magnitude is None:
             continue
@@ -926,6 +937,7 @@ def _download_tycho2_star_objects(maximum_magnitude: float) -> tuple[SkyAtlasObj
             if tyc1 is not None and tyc2 is not None and tyc3 is not None
             else f"TYC {len(objects) + 1}"
         )
+        hip = _optional_int(row["HIP"]) if "HIP" in colnames else None
         bt_mag = _optional_float(row["BTmag"]) if "BTmag" in colnames else None
         bv_index = None if bt_mag is None else bt_mag - magnitude
         objects.append(
@@ -936,7 +948,7 @@ def _download_tycho2_star_objects(maximum_magnitude: float) -> tuple[SkyAtlasObj
                 dec_deg=max(-90.0, min(90.0, dec_deg)),
                 magnitude=magnitude,
                 catalog="Tycho-2",
-                aliases=(name,),
+                aliases=(name,) if hip is None else (name, f"HIP {hip}"),
                 color=_color_from_bv_index(bv_index),
                 description="Tycho-2 star catalog",
                 searchable=False,
@@ -1315,18 +1327,23 @@ def _merge_packaged_targets_with_scientific_stars(
     scientific_stars: tuple[SkyAtlasObject, ...],
 ) -> list[SkyAtlasObject]:
     merged = list(packaged_objects)
-    named_objects = tuple(item for item in packaged_objects if item.searchable)
+    named_stars = {name.casefold(): index for index, item in enumerate(packaged_objects)
+                   if item.object_type.casefold() == "star" for name in (item.name, *item.aliases)}
+    star_positions = {(round(item.ra_deg, 4), round(item.dec_deg, 4)): index
+                      for index, item in enumerate(packaged_objects) if item.object_type.casefold() == "star"}
     known_coordinates = {(round(item.ra_deg, 4), round(item.dec_deg, 4)) for item in packaged_objects}
     for star in scientific_stars:
         coordinate_key = (round(star.ra_deg, 4), round(star.dec_deg, 4))
-        if coordinate_key in known_coordinates:
+        match = star_positions.get(coordinate_key)
+        if match is None:
+            match = next((named_stars[name.casefold()] for name in (star.name, *star.aliases)
+                          if name.casefold() in named_stars), None)
+        if match is not None:
+            primary = merged[match]
+            aliases = _deduplicated_names((primary.name, *primary.aliases, star.name, *star.aliases))
+            merged[match] = replace(primary, aliases=aliases[1:])
             continue
-        if any(
-            item.object_type.casefold() == "star"
-            and _angular_separation_deg(item.ra_deg, item.dec_deg, star.ra_deg, star.dec_deg)
-            <= _NAMED_OBJECT_DEDUPLICATION_RADIUS_DEG
-            for item in named_objects
-        ):
+        if coordinate_key in known_coordinates:
             continue
         merged.append(star)
     return merged
@@ -2330,6 +2347,11 @@ def _optional_text(value: object) -> str:
 
 
 def _optional_int(value: object) -> int | None:
+    # Gaia source identifiers exceed the exact integer range of a double.
+    try:
+        return int(str(value))
+    except (ValueError, TypeError):
+        pass
     number = _optional_float(value)
     if number is None:
         return None

@@ -673,6 +673,18 @@ class MilkyWayAssetResolver:
 
         return self._resolve_with_manifest_paths(_DEFAULT_TILE_MANIFEST_PATHS, strict_manifest=strict_manifest)
 
+    def resolve_diffuse(self) -> MilkyWayAssetInfo | None:
+        if self._tile_manifest_override or self._global_texture_override or self._preview_texture_override:
+            return None
+        path = self._project_root / "photometry_app" / "data" / "milky_way_diffuse.png"
+        if not path.is_file():
+            return None
+        return MilkyWayAssetInfo(
+            asset_mode="diffuse", active_path=path, gl_suitable=True, cpu_suitable=True,
+            runtime_single_texture_mode="diffuse", runtime_single_texture_path=path,
+            active_source_level="global", asset=MilkyWayGlobalAsset(path=path, mode="diffuse"),
+        )
+
     def resolve_high_detail(self, *, strict_manifest: bool = False) -> MilkyWayAssetInfo:
 
         return self._resolve_with_manifest_paths(_HIGH_DETAIL_TILE_MANIFEST_PATHS, strict_manifest=strict_manifest)
@@ -694,7 +706,7 @@ class MilkyWayAssetResolver:
         if global_candidate is not None and global_candidate.is_file():
             runtime_mode = "single_global"
             runtime_path = global_candidate
-        elif preview_candidate.is_file():
+        elif preview_candidate is not None and preview_candidate.is_file():
             runtime_mode = "preview_fallback"
             runtime_path = preview_candidate
 

@@ -37,7 +37,7 @@ from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QImage, QMous
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtTest import QTest
 
-from PySide6.QtWidgets import QApplication, QAbstractSpinBox, QCheckBox, QDialog, QFrame, QGroupBox, QHeaderView, QHBoxLayout, QLabel, QLayoutItem, QMenu, QMessageBox, QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QStyle, QStyleOptionSpinBox, QTableWidget, QTableWidgetItem, QTableWidgetSelectionRange, QToolButton, QVBoxLayout, QWidget, QWidgetAction
+from PySide6.QtWidgets import QApplication, QAbstractSpinBox, QCheckBox, QDialog, QFrame, QGroupBox, QHeaderView, QHBoxLayout, QLabel, QLayoutItem, QMenu, QMessageBox, QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QStyle, QTableWidget, QTableWidgetItem, QTableWidgetSelectionRange, QToolButton, QVBoxLayout, QWidget, QWidgetAction
 
 
 
@@ -17993,7 +17993,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         show_maximized.assert_called_once()
 
-        self.assertEqual(self.window._sky_view_full_screen_button.text(), "")
+        self.assertEqual(self.window._sky_view_full_screen_button.text(), "Full screen")
 
 
     def test_sky_atlas_restore_committed_magnitude_keeps_last_working_limit(self) -> None:
@@ -18018,7 +18018,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         self.window._restore_committed_sky_atlas_star_magnitude()
         self.assertAlmostEqual(self.window._settings.sky_atlas_star_magnitude_limit, 8.7)
         self.assertIsNone(self.window._sky_view_pending_star_magnitude_limit)
-        self.assertAlmostEqual(self.window._sky_view_magnitude_limit_spin.value(), 8.7)
+        self.assertIn("8.7", self.window._sky_view_star_settings_button.toolTip())
 
     def test_sky_atlas_catalog_complete_persists_requested_magnitude_when_sender_is_missing(self) -> None:
         packaged_objects = load_local_sky_atlas_objects()
@@ -18178,6 +18178,27 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         self.assertAlmostEqual(self.window._sky_view_canvas._center_dec_deg, selected_object.dec_deg, places=3)
 
 
+    def test_ephemeris_opens_selected_host_star_in_sky_atlas(self) -> None:
+        catalog = load_local_sky_atlas_objects()
+        with patch("photometry_app.ui.main_window.VariableEphemerisDialog") as dialog_class, \
+                patch("photometry_app.ui.main_window.load_sky_atlas_objects", return_value=catalog):
+            dialog = dialog_class.return_value
+            dialog.exec.return_value = QDialog.DialogCode.Accepted
+            target = SkyAtlasObject(name="HAT-P-12b", object_type="Star", ra_deg=209.389445,
+                                    dec_deg=43.493501, magnitude=12.84, catalog="ExoClock")
+            dialog.atlas_target = target
+            self.window._open_variable_ephemeris_dialog()
+
+        canvas = self.window._sky_view_canvas
+        selected = canvas.selected_object()
+        self.assertEqual(self.window._current_app_mode(), AppMode.SKY_VIEW)
+        self.assertEqual(selected.name, target.name)
+        self.assertAlmostEqual(canvas._center_ra_deg, target.ra_deg, places=3)
+        self.assertAlmostEqual(canvas._center_dec_deg, target.dec_deg, places=3)
+        self.window._apply_loaded_sky_atlas_catalog(catalog, achieved_star_limit=9.5, enabled_catalogs=frozenset())
+        self.assertEqual(canvas.selected_object(), selected)
+        self.assertIn(selected, canvas._objects_for_drawn_magnitude_cap(9.5))
+
     def test_sky_view_search_centers_live_moon_target(self) -> None:
 
         with patch("photometry_app.ui.main_window.load_sky_atlas_objects", return_value=load_local_sky_atlas_objects()):
@@ -18244,7 +18265,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         self.assertIs(self.window._sky_view_location_button.parent(), self.window._sky_view_overlay_menu_bar)
 
-        self.assertEqual(self.window._sky_view_location_button.text(), "")
+        self.assertEqual(self.window._sky_view_location_button.text(), "Location")
 
         self.assertFalse(self.window._sky_view_location_button.icon().isNull())
 
@@ -18257,18 +18278,56 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
             self.window._handle_app_mode_changed(AppMode.SKY_VIEW)
 
-        for button in (
-            self.window._sky_view_equatorial_grid_button,
-            self.window._sky_view_alt_az_grid_button,
-            self.window._sky_view_constellation_button,
+        for button, label in (
+            (self.window._sky_view_equatorial_grid_button, "RA/Dec grid"),
+            (self.window._sky_view_alt_az_grid_button, "Alt/Az grid"),
+            (self.window._sky_view_constellation_button, "Constellations"),
         ):
 
             self.assertIs(button.parent(), self.window._sky_view_overlay_menu_bar)
 
-            self.assertEqual(button.text(), "")
+            self.assertEqual(button.text(), label)
+            self.assertTrue(button.accessibleName())
 
             self.assertFalse(button.icon().isNull())
 
+
+    def test_sky_view_dock_preserves_commands_at_compact_width(self) -> None:
+        with patch("photometry_app.ui.main_window.load_sky_atlas_objects", return_value=load_local_sky_atlas_objects()):
+            self.window._handle_app_mode_changed(AppMode.SKY_VIEW)
+        self.window.show()
+        self._app.processEvents()
+
+        overlay = self.window._sky_view_overlay_container
+        dock = self.window._sky_view_overlay_menu_bar
+        buttons = dock.findChildren(QToolButton)
+        self.assertEqual(len(buttons), 15)
+        # Account for the application's current font and display scaling.
+        wide_width = sum(button.sizeHint().width() for button in buttons) + 150
+        for width in (520, wide_width, 520):
+            overlay.setFixedSize(width, 600)
+            overlay.reposition_overlays()
+            grid = dock.layout().itemAt(1).layout()
+            transport = self.window._sky_view_time_flow_button.parentWidget()
+            dock.layout().activate()
+            self.assertEqual(transport.geometry().top(), self.window._sky_view_search_button.geometry().top())
+            self.assertEqual(transport.geometry().bottom(), self.window._sky_view_search_button.geometry().bottom())
+            search_row, search_col, *_ = grid.getItemPosition(grid.indexOf(self.window._sky_view_search_button))
+            self.assertEqual(grid.getItemPosition(grid.indexOf(transport))[:2], (search_row, search_col + 1))
+            dock_items = [b for b in buttons if b.parentWidget() is dock] + [transport]
+            positions = [grid.getItemPosition(grid.indexOf(item))[:2] for item in dock_items]
+            self.assertEqual(len(set(positions)), len(dock_items))
+            row_count = len({row for row, _ in positions})
+            if width == wide_width:
+                self.assertEqual(row_count, 1)
+            else:
+                self.assertIn(row_count, (2, 3))
+            geometry = dock.size(), transport.geometry(), dock.sizeHint()
+            for rate in (-86400, -600, -1, 1, 600, 3600, 86400):
+                self.window._set_sky_view_time_rate(rate)
+                overlay.reposition_overlays()
+                self.assertEqual((dock.size(), transport.geometry(), dock.sizeHint()), geometry)
+            self.assertTrue(all(button.accessibleName() for button in buttons))
 
     def test_sync_sky_view_canvas_context_uses_toolbar_toggle_buttons(self) -> None:
 
@@ -18529,7 +18588,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         self.assertEqual(self.window._sky_view_date_time_edit.dateTime().toSecsSinceEpoch(), int(selected_time.timestamp()))
 
 
-    def test_sky_view_date_time_menu_keeps_step_area_clean(self) -> None:
+    def test_sky_view_date_time_buttons_step_each_field_and_roll_over(self) -> None:
 
         with patch("photometry_app.ui.main_window.load_sky_atlas_objects", return_value=load_local_sky_atlas_objects()):
 
@@ -18541,7 +18600,27 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         assert date_time_widget is not None
 
-        self.assertEqual([label.text() for label in date_time_widget.findChildren(QLabel)], ["UTC"])
+        buttons = {button.accessibleName(): button for button in date_time_widget.findChildren(QToolButton)}
+        self.window._set_sky_view_time_flow_enabled(False)
+        start = datetime(2024, 1, 31, 23, 59, 59, tzinfo=UTC)
+        for field, expected in (
+            ("year", start.replace(year=2025)),
+            ("month", start.replace(month=2, day=29)),
+            ("day", start + timedelta(days=1)),
+            ("hour", start + timedelta(hours=1)),
+            ("minute", start + timedelta(minutes=1)),
+            ("second", start + timedelta(seconds=1)),
+        ):
+            with self.subTest(field=field):
+                self.window._set_sky_view_observation_time(start)
+                buttons[f"Increase {field}"].click()
+                self.assertEqual(self.window._sky_view_canvas._observation_time_utc, expected)
+                buttons[f"Decrease {field}"].click()
+                restored = start.replace(day=29) if field == "month" else start
+                self.assertEqual(self.window._current_sky_view_observation_time(), restored)
+        self.assertEqual([v.text() for v in date_time_widget.findChildren(QLabel, "fieldValue")],
+                         ["2024", "01", "31", "23", "59", "59"])
+        self.assertEqual(self.window._sky_view_date_time_edit.accessibleName(), "Observation time (UTC)")
 
         self.assertFalse(hasattr(self.window, "_sky_view_date_time_local_label"))
 
@@ -18549,6 +18628,30 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         self.assertFalse(hasattr(self.window, "_sky_view_date_time_note_label"))
 
+
+    def test_sky_view_date_time_editor_holds_input_in_fullscreen(self) -> None:
+        with patch.object(self.window, "_start_sky_atlas_catalog_worker"):
+            self.window._handle_mode_launcher_selection(AppMode.SKY_VIEW)
+        self.window.showFullScreen()
+        self.window.activateWindow()
+        self._app.processEvents()
+        self.window._show_sky_view_date_time_popup()
+        self._app.processEvents()
+        self.assertTrue(self.window._sky_view_fullscreen_popup_overlay.isVisible())
+        self.assertTrue(self.window._sky_view_time_steps.isVisible())
+        self.window._sky_view_time_entry_toggle.click()
+        editor = self.window._sky_view_date_time_edit
+        editor.setFocus()
+        self.assertTrue(editor.hasFocus())
+        selected = editor.dateTime().toSecsSinceEpoch()
+        advanced = datetime.fromtimestamp(selected + 60, UTC)
+        with patch.object(self.window, "_current_sky_view_observation_time", return_value=advanced):
+            self.window._prepare_sky_view_date_time_menu()
+            self.assertEqual(editor.dateTime().toSecsSinceEpoch(), selected)
+            self.window._sky_view_date_time_now_button.setFocus()
+            self.window._prepare_sky_view_date_time_menu()
+            self.assertEqual(editor.dateTime().toSecsSinceEpoch(), selected + 60)
+        self.window._hide_sky_view_fullscreen_popup()
 
     def test_sync_sky_view_canvas_context_preserves_selected_observation_time(self) -> None:
 
@@ -18593,6 +18696,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         self.assertTrue(self.window._sky_view_time_flow_timer.isActive())
 
         self.assertEqual(self.window._sky_view_time_flow_button.toolTip(), "Pause time")
+        self.assertEqual(self.window._sky_view_time_flow_button.text(), "1 s/s")
 
         selected_time = datetime(2026, 5, 25, 22, 15, tzinfo=UTC)
 
@@ -18619,6 +18723,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         self.assertFalse(self.window._sky_view_time_flow_timer.isActive())
 
         self.assertEqual(self.window._sky_view_time_flow_button.toolTip(), "Play time")
+        self.assertEqual(self.window._sky_view_time_flow_button.text(), "2 s/s")
 
         paused_time = self.window._sky_view_canvas._observation_time_utc
 
@@ -18627,6 +18732,43 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         self.window._advance_sky_view_time_flow()
 
         self.assertEqual(self.window._sky_view_canvas._observation_time_utc, paused_time)
+
+        button = self.window._sky_view_time_flow_button
+        self.assertIsNone(button.menu())
+        forward = self.window._sky_view_forward_button
+        backward = self.window._sky_view_reverse_button
+        self.window._set_sky_view_time_rate(1)
+        QTest.mouseClick(forward, Qt.MouseButton.LeftButton)
+        self.assertEqual(button.text(), "10 s/s")
+        QTest.mouseDClick(forward, Qt.MouseButton.LeftButton)
+        QTest.mouseRelease(forward, Qt.MouseButton.LeftButton)
+        self.assertEqual(button.text(), "1 min/s")
+        self.assertFalse(self.window._sky_view_time_flow_enabled)
+        self.assertEqual(self.window._current_sky_view_observation_time(), paused_time)
+        button.click()
+        self.assertEqual(self.window._sky_view_canvas._sky_view_simulation_time_rate, 60)
+        for rate in (10, 1, -1, -10, -60):
+            backward.click()
+            self.assertEqual(self.window._sky_view_canvas._sky_view_simulation_time_rate, rate)
+        self.assertEqual(self.window._sky_view_canvas._sky_view_simulation_time_rate, -60)
+        start = datetime(2026, 5, 25, 0, 0, tzinfo=UTC)
+        self.window._set_sky_view_observation_time(start)
+        self.window._sky_view_simulation_clock._base_monotonic_seconds -= 1
+        self.window._advance_sky_view_time_flow()
+        self.assertLess(self.window._sky_view_canvas._observation_time_utc, start)
+        self.assertTrue(self.window._sky_view_canvas._sky_view_footer_segments(QRectF(0, 0, 800, 500))[1]
+                        .startswith("2026-05-24"))
+        button.click()
+        self.assertEqual(button.text(), "−1 min/s")
+        button.click()
+        self.assertEqual(self.window._sky_view_canvas._sky_view_simulation_time_rate, -60)
+        for label in ("−10 min/s", "−1 h/s", "−1 day/s", "−1 day/s"):
+            backward.click()
+            self.assertEqual(button.text(), label)
+        for _ in range(12):
+            forward.click()
+        self.assertEqual(self.window._sky_view_canvas._sky_view_simulation_time_rate, 86400)
+        self.assertEqual(button.text(), "1 day/s")
 
     def test_sky_view_fractional_time_updates_sidereal_rotation_smoothly(self) -> None:
 
@@ -18865,7 +19007,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         with patch("photometry_app.ui.main_window.load_sky_atlas_objects", return_value=load_local_sky_atlas_objects()):
 
-            self.window._handle_app_mode_changed(AppMode.SKY_VIEW)
+            self.window._handle_mode_launcher_selection(AppMode.SKY_VIEW)
 
         self.window.showFullScreen()
 
@@ -19000,11 +19142,12 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
             self.window._handle_app_mode_changed(AppMode.SKY_VIEW)
 
+        self.window._sky_view_canvas.set_observer_context(41, -74, 0, configured=True)
         self.window._perform_sky_view_search("sirius")
 
         self.assertFalse(self.window._sky_view_object_panel.isHidden())
 
-        self.assertEqual(self.window._sky_view_object_name_label.text(), "Sirius")
+        self.assertEqual(self.window._sky_view_object_name_label.text(), "Sirius (Alpha Canis Majoris)")
 
         self.assertEqual(self.window._sky_view_object_type_pill.text(), "Star")
 
@@ -19016,7 +19159,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         self.assertEqual(self.window._sky_view_ra_value_label.text(), "06h 45m 08.9s")
 
-        self.assertEqual(self.window._sky_view_dec_value_label.text(), "-16d 42m 58.0s")
+        self.assertEqual(self.window._sky_view_dec_value_label.text(), "-16° 42′ 58.0″")
 
         self.assertIn(self.window._sky_view_constellation_value_label.text(), {"CMa", "Canis Major"})
 
@@ -19041,13 +19184,14 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
             description="Red supergiant",
         )
 
+        self.window._sky_view_canvas.set_observer_context(41, -74, 0, configured=True)
         self.window._sync_sky_view_object_panel(sky_object)
 
         self.assertFalse(self.window._sky_view_object_panel.isHidden())
 
-        self.assertEqual(self.window._sky_view_object_name_label.text(), "Betelgeuse")
+        self.assertEqual(self.window._sky_view_object_name_label.text(), "Betelgeuse (Alpha Orionis)")
 
-        self.assertIn("Alpha Orionis", self.window._sky_view_object_catalog_label.text())
+        self.assertNotIn("Alpha Orionis", self.window._sky_view_object_catalog_label.text())
 
         self.assertIn("HR 2061", self.window._sky_view_object_catalog_label.text())
 
@@ -19068,6 +19212,11 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         self.assertIn("VizieR", self.window._sky_view_literature_label.text())
 
         self.assertFalse(self.window._sky_view_literature_label.isHidden())
+
+        self.window._sky_view_canvas.set_observer_context(None, None, None, configured=False)
+        self.window._sync_sky_view_object_panel(sky_object)
+        self.assertEqual(self.window._sky_view_altitude_value_label.text(), "-")
+        self.assertIn("Location", self.window._sky_view_night_panel.chart.accessibleDescription())
 
 
     def test_sky_view_object_panel_ignores_nonselected_info_signal_payload(self) -> None:
@@ -19104,8 +19253,8 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         self.window._handle_sky_view_canvas_object_info_changed(hovered_object)
 
-        self.assertEqual(self.window._sky_view_object_name_label.text(), "Rigel")
-        self.assertIn("Beta Orionis", self.window._sky_view_object_catalog_label.text())
+        self.assertEqual(self.window._sky_view_object_name_label.text(), "Rigel (Beta Orionis)")
+        self.assertNotIn("Beta Orionis", self.window._sky_view_object_catalog_label.text())
         self.assertEqual(self.window._sky_view_object_type_pill.text(), "Star")
 
 
@@ -19287,7 +19436,8 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         wide_alpha = widget._visibility_alpha(dim_star)
 
-        widget._field_width_deg = 20.0
+        # Magnitude seven begins its fade inside the default wide-field limit.
+        widget._field_width_deg = 10.0
 
         medium_alpha = widget._visibility_alpha(dim_star)
 
@@ -19977,8 +20127,8 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
             narrower_footer_segments = widget._sky_view_footer_segments(rect)
 
-        self.assertEqual(wide_footer_segments[1], "FOV 1.6°x0.8°")
-        self.assertEqual(narrower_footer_segments[1], "FOV 1.2°x0.6°")
+        self.assertEqual(wide_footer_segments[2], "FOV 1.6°x0.8°")
+        self.assertEqual(narrower_footer_segments[2], "FOV 1.2°x0.6°")
 
 
     def test_sky_view_fov_pair_tracks_viewport_aspect_ratio_after_resize(self) -> None:
@@ -20167,7 +20317,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         self.assertAlmostEqual(widget._default_field_width_deg, 60.0)
 
-    def test_sky_view_drawn_catalog_adds_fainter_stars_only_after_zoom(self) -> None:
+    def test_sky_view_zoom_reveals_fainter_stars_without_rebuilding_catalog(self) -> None:
 
         widget = _SkyAtlasViewWidget()
 
@@ -20210,21 +20360,20 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         widget.set_objects((bright, startup, faint, nebula))
 
-        wide_names = {item.name for item in widget._objects}
-
-        self.assertEqual(wide_names, {"HIP Bright", "HIP Startup", "M42"})
+        self.assertIn(nebula, widget._objects)
+        bins = widget._spatial_star_bins
+        generation = widget._star_renderer.static_catalog_generation
+        self.assertEqual(widget._visibility_alpha_for_magnitude(faint, faint.magnitude), 0.0)
 
         widget._set_camera_state(83.8, -5.0, 20.0)
 
-        mid_names = {item.name for item in widget._objects}
-
-        self.assertEqual(mid_names, {"HIP Bright", "HIP Startup", "M42"})
+        self.assertEqual(widget._visibility_alpha_for_magnitude(faint, faint.magnitude), 0.0)
 
         widget._set_camera_state(83.8, -5.0, 2.5)
 
-        narrow_names = {item.name for item in widget._objects}
-
-        self.assertEqual(narrow_names, {"HIP Bright", "HIP Startup", "TYC Faint", "M42"})
+        self.assertGreater(widget._visibility_alpha_for_magnitude(faint, faint.magnitude), 0.0)
+        self.assertIs(widget._spatial_star_bins, bins)
+        self.assertEqual(widget._star_renderer.static_catalog_generation, generation)
 
 
     def test_sky_view_bright_stars_are_stronger_than_faint_stars(self) -> None:
@@ -20858,9 +21007,8 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
             widget.set_observation_time(observation_time)
             moon_state = ephemeris.precise_state_at(observation_time, latitude_deg, longitude_deg, 0.0)
             moon_vector = widget._horizon_vector_from_az_alt(moon_state.azimuth_deg, moon_state.altitude_deg)
-            widget._camera_forward = widget._vector_normalize(moon_vector)
-            widget._camera_up = widget._camera_up_for_forward(widget._camera_forward)
-            widget._refresh_equatorial_center_from_camera()
+            widget._set_camera_orientation_state(moon_vector, widget._camera_up_for_forward(moon_vector),
+                                                 widget._field_width_deg)
             scene = widget._build_sky_view_render_scene(
                 QRectF(0.0, 0.0, 640.0, 420.0),
                 [],
@@ -20894,6 +21042,22 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         self.assertGreater(abs(((screen_north_angle(second_draw_state) - screen_north_angle(first_draw_state) + math.pi) % (2.0 * math.pi)) - math.pi), 0.05)
         self.assertNotAlmostEqual(first_state.libration_longitude_rad, second_state.libration_longitude_rad, places=2)
+
+        # Horizons airless alt/az for three distinct surface targets and the
+        # Moon center, 2026-12-23 23:15 UTC at 41 N, 74 W (site height 100 m).
+        # The 100 m difference in the widget fixture is subpixel here.
+        _, draw = draw_state_for(41., -74., datetime(2026, 12, 23, 23, 15, tzinfo=UTC))
+        matrix = cast(MoonDrawState, draw).view_to_moon_matrix
+        center_az, center_alt, radius_deg = 72.209490799, 21.131875067, 2022.022/7200.
+        for lon, lat, az, alt in ((-11.36, -43.31, 72.335333693, 20.993843861),
+                                  (59.10, 17., 72.276755466, 21.372654346),
+                                  (-20.08, 9.62, 72.089662912, 21.095238006)):
+            lon, lat = math.radians(lon), math.radians(lat)
+            feature = (math.cos(lat)*math.sin(lon), math.sin(lat), math.cos(lat)*math.cos(lon))
+            right, up, facing = widget._matrix_vector_multiply(widget._matrix_transpose(matrix), feature)
+            self.assertGreater(facing, 0.)
+            self.assertAlmostEqual(right, (az-center_az)*math.cos(math.radians(center_alt))/radius_deg, delta=.01)
+            self.assertAlmostEqual(up, (alt-center_alt)/radius_deg, delta=.01)
         ephemeris._cache.shutdown()
 
 
@@ -21372,7 +21536,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         albedo_image.fill(QColor("#909090"))
         texture_lod = MoonTextureLod("16w", 16, 8, albedo_image, ("albedo", 16))
         widget._moon_ephemeris.state_at = MagicMock(side_effect=AssertionError("paint path must not compute ephemeris"))  # type: ignore[method-assign]
-        widget._moon_ephemeris_sampler.state_at_nonblocking = MagicMock(return_value=moon_state)  # type: ignore[method-assign]
+        scene = replace(scene, moon_state=moon_state)
         widget._moon_cache.request_texture_lods = MagicMock(return_value=False)  # type: ignore[method-assign]
         widget._moon_cache.best_available_texture_lod = MagicMock(return_value=texture_lod)  # type: ignore[method-assign]
         widget._moon_cache.request_normal_texture_lods = MagicMock(return_value=True)  # type: ignore[method-assign]
@@ -21453,6 +21617,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
             label_visible=True,
             selectable=True,
         )
+        widget.set_objects([star])
         widget.set_selected_object(star)
         widget._field_width_deg = 0.3
         widget._sky_view_moon_last_draw_state = MoonDrawState(
@@ -21483,6 +21648,36 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         self.assertFalse(widget._sky_view_moon_marker_hidden_due_to_extended_body)
         self.assertEqual(widget._sky_view_moon_marker_center_px, (180.0, 160.0))
         self.assertIsNotNone(widget._sky_view_moon_disc_marker_offset_px)
+
+    def test_sky_view_selection_crosshair_rotates_and_pulses_while_paused(self) -> None:
+        widget = _SkyAtlasViewWidget()
+        widget.resize(100, 100)
+        for elapsed in (0.0, 1.0, 2.0):
+            image = QImage(100, 100, QImage.Format.Format_ARGB32_Premultiplied)
+            image.fill(0)
+            with QPainter(image) as painter, patch("photometry_app.ui.main_window.monotonic", return_value=elapsed):
+                widget._draw_selection_crosshair(painter, 50, 50, 8)
+            # Four orthogonal arms contract, expand while rotating, then contract again at 45°.
+            self.assertEqual(image.pixelColor(50, 50).alpha(), 0)
+            for quadrant in range(4):
+                angle = np.radians(90 * quadrant + 22.5 * elapsed)
+                distance = 19 if elapsed == 1.0 else 14
+                x, y = round(50 + distance * np.cos(angle)), round(50 + distance * np.sin(angle))
+                self.assertGreater(image.pixelColor(x, y).alpha(), 0)
+            if elapsed == 1.0:
+                self.assertEqual(image.pixelColor(64, 50).alpha(), 0)
+        widget._selected_object = self._sky_view_test_moon()
+        widget._sky_view_simulation_playing = False
+        with patch.object(widget, "isVisible", return_value=True), \
+             patch.object(widget, "_refresh_cached_star_field"), \
+             patch.object(widget, "_effective_star_twinkle_amount", return_value=0.0), \
+             patch.object(widget, "update") as update:
+            widget._handle_appearance_animation_timeout()
+            update.assert_called_once()
+            widget.set_selected_object(None)
+            update.reset_mock()
+            widget._handle_appearance_animation_timeout()
+            update.assert_not_called()
 
 
     def test_sky_view_gl_stars_default_uses_qpainter_fast_path(self) -> None:
@@ -21723,6 +21918,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
     def test_sky_view_gl_faint_stars_success_skips_qpainter_fallback(self) -> None:
 
         widget = _SkyAtlasViewWidget()
+        widget._sky_view_star_renderer_disabled_for_session = True
 
         widget.resize(640, 420)
 
@@ -21784,6 +21980,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
     def test_sky_view_gl_faint_stars_failure_falls_back_and_disables_session(self) -> None:
 
         widget = _SkyAtlasViewWidget()
+        widget._sky_view_star_renderer_disabled_for_session = True
 
         widget.resize(640, 420)
 
@@ -21965,10 +22162,25 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
                 grid_seconds=0.001,
                 fast_star_seconds=0.002,
                 non_star_seconds=0.001,
+                moon_seconds=0.0,
                 overlay_seconds=0.001,
+                label_seconds=0.0,
+                label_candidate_seconds=0.0,
+                label_measure_seconds=0.0,
+                label_layout_seconds=0.0,
+                label_draw_seconds=0.0,
+                star_overlay_seconds=0.0,
+                overlay_misc_seconds=0.0,
                 ground_seconds=0.001,
                 cardinal_seconds=0.0,
                 footer_seconds=0.001,
+                visible_object_count=42,
+                visible_star_count=42,
+                drawn_label_count=0,
+                viewport_width_px=640,
+                viewport_height_px=420,
+                device_pixel_ratio=1.0,
+                interaction_state="stable",
             )
 
         self.assertTrue(print_mock.called)
@@ -22418,6 +22630,11 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
                 ground_seconds=0.002,
                 cardinal_seconds=0.0,
                 footer_seconds=0.001,
+                moon_seconds=0, label_seconds=0, label_candidate_seconds=0,
+                label_measure_seconds=0, label_layout_seconds=0, label_draw_seconds=0,
+                star_overlay_seconds=0, overlay_misc_seconds=0, visible_object_count=0,
+                visible_star_count=0, drawn_label_count=0, viewport_width_px=640,
+                viewport_height_px=420, device_pixel_ratio=1, interaction_state="stable",
             )
 
         self.assertTrue(print_mock.called)
@@ -22723,6 +22940,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         widget._sky_view_gl_atmosphere_fallback_count = 1
 
         widget._sky_view_gl_atmosphere_last_failure = True
+        widget._sky_view_gl_atmosphere_disabled_for_session = True
 
         widget._sky_view_gl_atmosphere_last_draw_seconds = 0.0
 
@@ -22745,6 +22963,11 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
                 ground_seconds=0.002,
                 cardinal_seconds=0.0,
                 footer_seconds=0.001,
+                moon_seconds=0, label_seconds=0, label_candidate_seconds=0,
+                label_measure_seconds=0, label_layout_seconds=0, label_draw_seconds=0,
+                star_overlay_seconds=0, overlay_misc_seconds=0, visible_object_count=0,
+                visible_star_count=0, drawn_label_count=0, viewport_width_px=640,
+                viewport_height_px=420, device_pixel_ratio=1, interaction_state="stable",
             )
 
         self.assertTrue(print_mock.called)
@@ -23083,7 +23306,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         self.assertIs(widget._object_at_position(220.0, 170.0), galaxy)
 
 
-    def test_sky_view_fast_path_stars_are_clickable_and_show_selection_ring(self) -> None:
+    def test_sky_view_fast_path_stars_are_clickable_and_show_selection_crosshair(self) -> None:
 
         widget = _SkyAtlasViewWidget()
 
@@ -23112,6 +23335,8 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
             label_visible=True,
             selectable=True,
         )
+
+        widget.set_objects((faint_star, bright_star))
 
         rich_objects = [_SkyVisibleObject(bright_star, 180.0, 160.0, 1.0, 0.18, 45.0)]
 
@@ -23157,6 +23382,12 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         self.assertEqual([item.sky_object.name for item in partitioned_rich], ["Rigel", "HIP 123456"])
 
+        with QPainter(image) as painter, patch.object(widget, "_draw_selection_crosshair") as crosshair:
+            widget._draw_object_overlays(painter, partitioned_rich, QRectF(0, 0, 640, 420),
+                                         draw_star_sprites=False, ground_geometry=None)
+            crosshair.assert_called_once()
+            self.assertEqual(crosshair.call_args.args[1:3], (240.0, 200.0))
+
         self.assertIn("HIP 123456", widget._object_info_text(faint_star))
 
         self.assertIn("Mag 8.40", widget._object_info_text(faint_star))
@@ -23164,6 +23395,8 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
     def test_sky_view_static_gpu_faint_stars_are_picked_from_spatial_index(self) -> None:
 
         widget = _SkyAtlasViewWidget()
+        widget.set_observer_context(41.0, -74.0, 100.0, configured=True)
+        widget.set_observation_time(datetime(2026, 12, 6, 4, tzinfo=UTC))
 
         widget.resize(1024, 576)
 
@@ -23172,7 +23405,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
             object_type="Star",
             ra_deg=83.8,
             dec_deg=-5.0,
-            magnitude=5.0,
+            magnitude=8.4,
             catalog="Hipparcos",
             searchable=False,
             label_visible=False,
@@ -23185,7 +23418,8 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         widget._star_renderer._use_instancing = True
 
-        widget._set_camera_state(faint_star.ra_deg, faint_star.dec_deg, 95.0)
+        widget.set_atmosphere_enabled(False)
+        widget._set_camera_state(faint_star.ra_deg, faint_star.dec_deg, 4.0)
 
         projected = widget._project_to_rect(faint_star.ra_deg, faint_star.dec_deg, widget._view_rect())
 
@@ -23196,12 +23430,58 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         self.assertNotIn(faint_star, widget._cpu_overlay_objects)
 
         self.assertIs(widget._object_at_position(*projected), faint_star)
+        widget._set_hovered_object(widget._object_at_position(*projected))
+        visible = widget._collect_visible_objects(widget._view_rect())
+        _, rich, _ = widget._partition_visible_objects(visible)
+        self.assertEqual([obj.sky_object for obj in rich], [faint_star])
+        image = QImage(widget.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        with QPainter(image) as painter, patch.object(widget, "_try_draw_gpu_overlay", return_value=True) as overlay:
+            widget._draw_object_overlays(painter, rich, widget._view_rect(), draw_star_sprites=False,
+                                         ground_geometry=None, all_visible_objects=visible)
+            marker, = overlay.call_args.kwargs["markers"]
+            self.assertAlmostEqual(marker.x, projected[0])
+            self.assertAlmostEqual(marker.y, projected[1])
+        widget._set_hovered_object(None)
+        self.assertFalse(widget._partition_visible_objects(visible)[1])
 
         self.assertEqual(widget._static_gpu_star_id_for_object(faint_star), 1)
 
         widget.set_selected_object(faint_star)
 
         self.assertIs(widget.selected_object(), faint_star)
+
+    def test_sky_view_space_tracks_selected_object_until_camera_pan(self) -> None:
+        canvas = self.window._sky_view_canvas
+        star = SkyAtlasObject("Tracked star", "Star", 80, -5, 6, "Local")
+        canvas.set_objects((star,))
+        canvas.set_selected_object(star)
+        start = datetime(2026, 12, 6, 4, tzinfo=UTC)
+        canvas.set_observation_time(start)
+        QTest.keyClick(canvas, Qt.Key.Key_Space)
+        self.assertTrue(self.window._sky_view_track_button.isChecked())
+        canvas._target_field_width_deg = canvas._field_width_deg / 2
+        zoom = canvas._target_field_width_deg
+        for hours in (3, -2):
+            canvas.set_simulation_frame_time(start + timedelta(hours=hours), time_rate=600, playing=True)
+            self.assertAlmostEqual(canvas._center_ra_deg, star.ra_deg)
+            self.assertAlmostEqual(canvas._center_dec_deg, star.dec_deg)
+            self.assertEqual(canvas._target_field_width_deg, zoom)
+        canvas._apply_drag_rotation(24, 3, canvas._view_rect())
+        self.assertFalse(self.window._sky_view_track_button.isChecked())
+        self.assertIs(canvas.selected_object(), star)
+        forward = canvas._camera_forward
+        canvas.set_observation_time(start)
+        self.assertEqual(canvas._camera_forward, forward)
+        self.window._sky_view_track_button.click()
+        self.assertTrue(canvas._tracking_selected)
+        canvas.set_selected_object(canvas.solar_object())
+        self.assertFalse(canvas._tracking_selected)
+        QTest.keyClick(canvas, Qt.Key.Key_Space)
+        canvas.set_observation_time(start + timedelta(days=4))
+        self.assertAlmostEqual(canvas._center_ra_deg, canvas.solar_object().ra_deg)
+        self.assertAlmostEqual(canvas._center_dec_deg, canvas.solar_object().dec_deg)
+        canvas.set_selected_object(None)
+        self.assertFalse(self.window._sky_view_track_button.isChecked())
 
 
     def test_sky_view_projection_is_curved_even_before_full_sky(self) -> None:
@@ -23722,11 +24002,11 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
             dec_step = widget._grid_axis_step(field_height)
 
-            meridian_segments, parallel_segments = widget._equatorial_grid_segment_counts()
+            latitudes, bounds, pitch = widget._grid_sampling_window(rect, ra_deg, dec_deg)
 
             for grid_ra_deg in widget._equatorial_grid_ra_values(rect, ra_step):
 
-                coarse = tuple((grid_ra_deg, sample_dec_deg) for sample_dec_deg in widget._sample_range(-90.0, 90.0, meridian_segments))
+                coarse = tuple((grid_ra_deg, sample_dec_deg) for sample_dec_deg in latitudes)
 
                 fine = tuple((grid_ra_deg, sample_dec_deg) for sample_dec_deg in widget._sample_range(-90.0, 90.0, 144))
 
@@ -23740,7 +24020,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
                     continue
 
-                coarse = tuple((sample_ra_deg % 360.0, grid_dec_deg) for sample_ra_deg in widget._sample_range(0.0, 360.0, parallel_segments))
+                coarse = tuple((sample_ra_deg % 360.0, grid_dec_deg) for sample_ra_deg in widget._grid_parallel_samples(bounds, grid_dec_deg, pitch))
 
                 fine = tuple((sample_ra_deg % 360.0, grid_dec_deg) for sample_ra_deg in widget._sample_range(0.0, 360.0, 192))
 
@@ -24121,8 +24401,10 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         self.assertFalse(self.window._sky_view_canvas.show_alt_az_grid())
 
-        self.assertFalse(self.window._sky_view_ground_button.isChecked())
+        self.assertTrue(self.window._sky_view_ground_button.isChecked())
 
+        self.assertTrue(self.window._sky_view_canvas.show_ground())
+        self.window._sky_view_ground_button.setChecked(False)
         self.assertFalse(self.window._sky_view_canvas.show_ground())
 
         self.window._sky_view_equatorial_grid_button.setChecked(False)
@@ -24149,57 +24431,24 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         self.assertGreaterEqual(self.window._sky_view_options_menu.width(), options_widget.width())
 
-        self.assertGreaterEqual(self.window._sky_view_magnitude_limit_spin.width(), 112)
-
-        option_labels = {label.text() for label in options_widget.findChildren(QLabel)}
-
-        self.assertNotIn("Bloom", option_labels)
-
-        self.assertNotIn("Spikes", option_labels)
-
-        for spin_box, original_value, expected_step in (
-            (self.window._sky_view_magnitude_limit_spin, 9.5, 0.5),
-        ):
-
-            option = QStyleOptionSpinBox()
-
-            spin_box.initStyleOption(option)
-
-            up_rect = spin_box.style().subControlRect(
-                QStyle.ComplexControl.CC_SpinBox,
-                option,
-                QStyle.SubControl.SC_SpinBoxUp,
-                spin_box,
-            )
-
-            down_rect = spin_box.style().subControlRect(
-                QStyle.ComplexControl.CC_SpinBox,
-                option,
-                QStyle.SubControl.SC_SpinBoxDown,
-                spin_box,
-            )
-
-            self.assertGreater(up_rect.width(), 0)
-
-            self.assertGreater(down_rect.width(), 0)
-
-            QTest.mouseClick(spin_box, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, up_rect.center())
-
+        tabs = self.window._sky_view_appearance_tabs
+        self.assertEqual(tabs.tabText(tabs.currentIndex()), "Milky Way")
+        self.assertTrue(tabs.currentWidget().isAncestorOf(self.window._sky_view_milky_way_opacity_slider))
+        tabs.setCurrentIndex(1)
+        self.assertEqual(tabs.tabText(1), "Constellations")
+        self.assertTrue(tabs.currentWidget().isAncestorOf(self.window._sky_view_constellation_lines_checkbox))
+        with patch.object(self.window, "_show_sky_atlas_settings_dialog") as open_catalogs:
+            self.window._sky_view_star_settings_button.click()
             self._app.processEvents()
+            open_catalogs.assert_called_once_with()
+            self.assertFalse(self.window._sky_view_options_menu.isVisible())
 
-            self.assertAlmostEqual(spin_box.value(), original_value + expected_step, places=2)
-
-            QTest.mouseClick(spin_box, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, down_rect.center())
-
-            self._app.processEvents()
-
-            self.assertAlmostEqual(spin_box.value(), original_value, places=2)
 
     def test_sky_view_options_popup_uses_overlay_host_in_full_screen(self) -> None:
 
         with patch("photometry_app.ui.main_window.load_sky_atlas_objects", return_value=load_local_sky_atlas_objects()):
 
-            self.window._handle_app_mode_changed(AppMode.SKY_VIEW)
+            self.window._handle_mode_launcher_selection(AppMode.SKY_VIEW)
 
         self.window.showFullScreen()
 
@@ -24265,13 +24514,14 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         self.assertFalse(self.window.statusBar().isHidden())
 
 
-    def test_sky_view_footer_segments_use_fixed_labels_and_compact_angles(self) -> None:
+    def test_sky_view_footer_segments_show_simulated_utc_and_fixed_coordinate_precision(self) -> None:
 
         widget = _SkyAtlasViewWidget()
 
         widget._field_width_deg = 50.0
 
-        widget._center_ra_deg = 174.5
+        widget.set_observation_time(datetime(2026, 12, 5, 3, 4, 5, tzinfo=UTC))
+        widget._center_ra_deg = 100.0
 
         widget._center_dec_deg = -32.2
 
@@ -24293,9 +24543,10 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
             footer_segments,
             (
                 "Starfront Observatories",
+                "2026-12-05 03:04:05 UTC",
                 "FOV 50°x80°",
-                "RA/Dec 174.5°/-32.2°",
-                "Alt/Az 12.5°/23.4°",
+                "RA/Dec 100.00°/-32.20°",
+                "Alt/Az 12.50°/23.40°",
             ),
         )
 
@@ -25158,6 +25409,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
     def test_sky_view_horizon_atmosphere_uses_smooth_altitude_falloff(self) -> None:
 
         widget = _SkyAtlasViewWidget()
+        widget.set_observation_time(datetime(2026, 3, 20, 0, tzinfo=UTC))
 
         widget.resize(900, 520)
 
@@ -25183,7 +25435,34 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         self.assertGreater(max(visible_alpha_values), 30)
 
-        self.assertLess(min(visible_alpha_values), 10)
+        # The new airglow extends above the old 32-degree cutoff.
+        self.assertGreater(max(visible_alpha_values) - min(visible_alpha_values), 20)
+
+    def test_sky_view_bortle_brightens_zenith_and_horizon_independently_of_ground(self) -> None:
+        widget = _SkyAtlasViewWidget()
+        widget.set_observation_time(datetime(2026, 3, 20, 0, tzinfo=UTC))
+        rect = QRectF(0, 0, 640, 400)
+        widget.set_show_ground(False)
+
+        def glow(altitude):
+            direction = widget._horizon_vector_from_az_alt(90.0, altitude)
+            widget._set_camera_orientation_state(direction, widget._camera_up_for_forward(direction), 20.0)
+            image = widget._horizon_atmosphere_image(rect)
+            color = image.pixelColor(image.width() // 2, image.height() // 2)
+            return color.greenF() * color.alphaF()
+
+        zenith = []
+        horizon = []
+        for bortle in range(1, 10):
+            widget.set_bortle_class(bortle)
+            horizon.append(glow(5.0))
+            zenith.append(glow(85.0))
+        self.assertTrue(all(lo > hi for lo, hi in zip(horizon, zenith)))
+        self.assertTrue(all(a < b for a, b in zip(zenith, zenith[1:])))
+        self.assertTrue(all(a < b for a, b in zip(horizon, horizon[1:])))
+        self.assertEqual(glow(-25.0), 0.0)
+        widget.set_atmosphere_enabled(False)
+        self.assertEqual(glow(5.0), 0.0)
 
 
     def test_sky_view_ground_mask_preserves_split_edge_ground_when_horizon_center_is_offscreen(self) -> None:
@@ -61918,10 +62197,26 @@ class SkyViewMilkyWayTextureTest(unittest.TestCase):
         self.assertEqual(_SkyAtlasViewWidget._normalize_milky_way_render_mode("Basic Milky Way"), "basic")
         self.assertEqual(_SkyAtlasViewWidget._normalize_milky_way_render_mode("single-texture"), "basic")
         self.assertEqual(_SkyAtlasViewWidget._normalize_milky_way_render_mode("Fully Milky Way"), "full")
+        self.assertEqual(_SkyAtlasViewWidget._normalize_milky_way_render_mode("Diffuse Milky Way"), "full")
         self.assertEqual(_SkyAtlasViewWidget._normalize_milky_way_render_mode("full_texture"), "full")
         self.assertEqual(_SkyAtlasViewWidget._normalize_milky_way_render_mode("High Detail Milky Way"), "advanced_high_detail")
         self.assertEqual(_SkyAtlasViewWidget._normalize_milky_way_render_mode("advanced-32k"), "advanced_high_detail")
         self.assertEqual(_SkyAtlasViewWidget._normalize_milky_way_render_mode("unexpected"), "advanced")
+
+    def test_diffuse_milky_way_uses_one_bundled_texture_and_fades_with_zoom(self) -> None:
+        widget = _SkyAtlasViewWidget()
+        widget.set_milky_way_renderer_mode("opengl")
+        for width, fade in ((90.0, 1.0), (35.0, 1.0), (20.0, 0.5), (5.0, 0.0), (2.0, 0.0)):
+            widget._set_camera_state(305.0, 40.0, width)
+            scene = widget._build_sky_view_render_scene(QRectF(widget.rect()), [], {}, [], [], timing_enabled=False)
+            self.assertAlmostEqual(scene.milky_way_opacity, widget.milky_way_opacity() * fade)
+            if fade:
+                mode, image, key, tiles = widget._milky_way_gl_runtime_inputs(scene)
+                self.assertEqual(mode, "diffuse")
+                self.assertEqual((image.width(), image.height()), (2048, 1024))
+                self.assertEqual(key[0], "diffuse")
+                self.assertEqual(tiles, ())
+        widget.close()
 
     def test_milky_way_runtime_asset_info_routes_high_detail_to_32k(self) -> None:
 
@@ -63439,11 +63734,28 @@ class SkyViewMilkyWayTextureTest(unittest.TestCase):
                     self.assertTrue(hasattr(window, "_sky_view_milky_way_saturation_slider"))
                     self.assertTrue(hasattr(window, "_sky_view_milky_way_black_point_slider"))
                     self.assertTrue(hasattr(window, "_sky_view_milky_way_gamma_slider"))
-                    self.assertEqual(window._sky_view_milky_way_opacity_slider.value(), 65)
-                    self.assertEqual(window._sky_view_milky_way_brightness_slider.value(), 130)
-                    self.assertEqual(window._sky_view_milky_way_contrast_slider.value(), 135)
-                    self.assertEqual(window._sky_view_milky_way_saturation_slider.value(), 200)
-                    self.assertAlmostEqual(window._sky_view_canvas.milky_way_opacity(), 0.65)
+                    with patch.object(window, "_start_sky_atlas_catalog_worker"):
+                        window._handle_app_mode_changed(AppMode.SKY_VIEW)
+                    canvas = window._sky_view_canvas
+                    self.assertIn("9.5", window._sky_view_star_settings_button.toolTip())
+                    self.assertEqual(canvas._star_magnitude_limit, 9.5)
+                    self.assertTrue(window._sky_view_milky_way_enabled_checkbox.isChecked())
+                    self.assertEqual(window._sky_view_milky_way_resolution_combo.currentData(), "high")
+                    self.assertEqual(window._sky_view_milky_way_tone_preset_combo.currentData(), "custom")
+                    self.assertEqual(canvas.milky_way_tone_preset(), "custom")
+                    self.assertFalse(window._sky_view_milky_way_flip_checkbox.isChecked())
+                    for control, value, label in (
+                        ("opacity", 70, "70%"),
+                        ("brightness", 137, "1.37x"),
+                        ("contrast", 141, "1.41x"),
+                        ("saturation", 101, "1.01x"),
+                        ("black_point", 1, "0.01"),
+                        ("gamma", 105, "1.05"),
+                    ):
+                        with self.subTest(control=control):
+                            self.assertEqual(getattr(window, f"_sky_view_milky_way_{control}_slider").value(), value)
+                            self.assertEqual(getattr(window, f"_sky_view_milky_way_{control}_value_label").text(), label)
+                            self.assertAlmostEqual(getattr(canvas, f"milky_way_{control}")(), value / 100)
                     self.assertEqual(
                         window._sky_view_milky_way_render_mode_combo.currentData(),
                         "full",

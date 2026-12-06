@@ -45,6 +45,27 @@ def _manifest_payload() -> dict[str, object]:
     }
 
 
+class DiffuseMilkyWayTest(unittest.TestCase):
+    def test_bundled_polar_caps_have_no_radial_spokes(self) -> None:
+        asset = Path(__file__).resolve().parents[1] / "photometry_app/data/milky_way_diffuse.png"
+        with Image.open(asset) as image:
+            sky = np.asarray(image.convert("L"), dtype=float)
+        height, width = sky.shape
+        self.assertEqual(width, 2 * height)
+        for pole, hemisphere in (("north", sky), ("south", sky[::-1])):
+            for distance_deg in (4, 8, 16):
+                with self.subTest(pole=pole, distance_deg=distance_deg):
+                    row = int(distance_deg * height / 180)
+                    band = hemisphere[row:row + 5]
+                    # Compare brightness changes over one angular pixel, along
+                    # and across meridians. Spokes exaggerate the latter.
+                    longitude_step = round(1 / np.sin((row + 0.5) * np.pi / height))
+                    across = np.abs(band - np.roll(band, longitude_step, axis=1)).mean()
+                    along = np.abs(band - hemisphere[row + 1:row + 6]).mean()
+                    self.assertGreater(along, 0.0)
+                    self.assertLess(across, 1.6 * along)
+
+
 class MilkyWayManifestTest(unittest.TestCase):
     def test_manifest_parses_valid_payload(self) -> None:
         manifest = parse_milky_way_manifest(_manifest_payload())

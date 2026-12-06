@@ -63,6 +63,7 @@ def resolve_astrostack_parallel_workers(settings: AppSettings | None) -> int:
     return resolve_shared_parallel_workers(settings)
 
 
+DEFAULT_SKY_ATLAS_STAR_MAGNITUDE_LIMIT = 9.5
 DEFAULT_ASTROMETRY_TIMEOUT_SECONDS = 300
 MIN_ASTROMETRY_TIMEOUT_SECONDS = 30
 MAX_ASTROMETRY_TIMEOUT_SECONDS = 3600
@@ -839,7 +840,10 @@ class AppSettings:
 
     sky_atlas_custom_overlay_active_survey_id: str | None = None
 
-    sky_atlas_star_magnitude_limit: float = 8.7
+    sky_atlas_atmosphere_enabled: bool = True
+    sky_atlas_observed_sun: bool = True
+    sky_atlas_bortle_class: int = 3
+    sky_atlas_star_magnitude_limit: float = DEFAULT_SKY_ATLAS_STAR_MAGNITUDE_LIMIT
 
     sky_atlas_star_brightness: float = 1.0
 
@@ -1408,7 +1412,8 @@ def _settings_from_payload(payload: dict[str, object], config_path: Path, use_la
     )
 
     sky_atlas_star_magnitude_limit = (
-        _coerce_optional_float(payload.get("sky_atlas_star_magnitude_limit"), minimum=3.0, maximum=15.0) or 8.7
+        _coerce_optional_float(payload.get("sky_atlas_star_magnitude_limit"), minimum=3.0, maximum=15.0)
+        or DEFAULT_SKY_ATLAS_STAR_MAGNITUDE_LIMIT
     )
 
     sky_atlas_star_brightness = (
@@ -2321,6 +2326,9 @@ def _settings_from_payload(payload: dict[str, object], config_path: Path, use_la
 
         sky_atlas_custom_overlay_active_survey_id=sky_atlas_custom_overlay_active_survey_id,
 
+        sky_atlas_atmosphere_enabled=bool(payload.get("sky_atlas_atmosphere_enabled", True)),
+        sky_atlas_observed_sun=bool(payload.get("sky_atlas_observed_sun", True)),
+        sky_atlas_bortle_class=int(_coerce_optional_float(payload.get("sky_atlas_bortle_class"), minimum=1, maximum=9) or 3),
         sky_atlas_star_magnitude_limit=sky_atlas_star_magnitude_limit,
 
         sky_atlas_star_brightness=sky_atlas_star_brightness,
@@ -3082,6 +3090,9 @@ def _settings_payload(settings: AppSettings, config_base_path: Path) -> dict[str
         "sky_atlas_custom_overlay_active_survey_id": _coerce_metadata_text(
             settings.sky_atlas_custom_overlay_active_survey_id
         ),
+        "sky_atlas_atmosphere_enabled": bool(settings.sky_atlas_atmosphere_enabled),
+        "sky_atlas_observed_sun": bool(settings.sky_atlas_observed_sun),
+        "sky_atlas_bortle_class": max(1, min(9, int(settings.sky_atlas_bortle_class))),
         "sky_atlas_star_magnitude_limit": max(3.0, min(15.0, float(settings.sky_atlas_star_magnitude_limit))),
         "sky_atlas_star_brightness": max(0.35, min(2.0, float(settings.sky_atlas_star_brightness))),
         "sky_atlas_star_size": max(0.4, min(2.5, float(settings.sky_atlas_star_size))),

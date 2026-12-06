@@ -88,6 +88,16 @@ class MoonVisualSmokeReportTest(unittest.TestCase):
                 max_level=1,
             )
 
+            # A level-zero pair of 16px tiles cannot replace this 64px map.
+            coarse_report = build_moon_phase5j_runtime_transition_report(root, output_dir=output_dir)
+            zoomed = coarse_report["views"][-1]
+            self.assertTrue(coarse_report["transition_safe"])
+            self.assertEqual(zoomed["active_source_mode"], "global")
+            self.assertEqual(zoomed["fallback_reason"], "global_map_has_higher_resolution")
+            self.assertFalse(zoomed["bound_tile_keys"])
+
+            build_moon_tile_tree(root, albedo_source=albedo_source, displacement_source=displacement_source,
+                                 output_dir=output_dir, tile_size=32, max_level=0, overwrite=True)
             report = build_moon_phase5j_runtime_transition_report(root, output_dir=output_dir)
 
             self.assertTrue(report["transition_safe"])
@@ -114,8 +124,8 @@ class MoonVisualSmokeReportTest(unittest.TestCase):
                 albedo_source=albedo_source,
                 displacement_source=displacement_source,
                 output_dir=output_dir,
-                tile_size=16,
-                max_level=1,
+                tile_size=32,
+                max_level=0,
             )
 
             report = build_moon_phase5k_normal_continuity_report(root, output_dir=output_dir)

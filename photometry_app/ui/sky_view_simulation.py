@@ -5,6 +5,18 @@ from time import monotonic
 from typing import Callable
 
 
+PLAYBACK_RATES = (-86400, -3600, -600, -60, -10, -1, 1, 10, 60, 600, 3600, 86400)
+
+
+def format_playback_rate(rate: float) -> str:
+    """Format simulated time elapsed per real second."""
+    magnitude = abs(rate)
+    for seconds, unit in ((86400, "day"), (3600, "h"), (60, "min"), (1, "s")):
+        if magnitude >= seconds or seconds == 1:
+            break
+    return f"{'−' if rate < 0 else ''}{magnitude / seconds:g} {unit}/s"
+
+
 class SkyViewSimulationClock:
     """Continuous simulation time anchored to a monotonic real-time clock."""
 

@@ -429,6 +429,7 @@ def _moon_renderer_uniform_names() -> tuple[str, ...]:
         "u_earthshine_strength",
         "u_earthshine_floor",
         "u_atmosphere_extinction",
+        "u_landscape_exposure",
         "u_atmosphere_tint_rgb",
         "u_debug_render_mode",
         "u_disable_tone_mapping",
@@ -923,6 +924,38 @@ class MoonSystemTest(unittest.TestCase):
             self.assertTrue(-math.pi / 2.0 <= state.libration_latitude_rad <= math.pi / 2.0, case.label)
 
         ephemeris._cache.shutdown()
+
+    def test_topocentric_libration_and_subsolar_point_match_jpl_horizons(self) -> None:
+        # Horizons observer quantities 14 and 15, site 74 W, 41 N, 100 m.
+        cases = ((5, 4.938263, 6.941829, 219.573034, -1.451865),
+                 (16, 352.173016, -2.696997, 85.562951, -1.340593),
+                 (23, .113541, -4.611486, .604053, -1.193393))
+        ephemeris = MoonEphemeris(orientation_provider=LunarOrientationApprox())
+        self.addCleanup(ephemeris._cache.shutdown)
+        for day, longitude, latitude, sun_longitude, sun_latitude in cases:
+            with self.subTest(day=day):
+                state = ephemeris.state_at(datetime(2026, 12, day, 23, 15, tzinfo=UTC), 41., -74., 100.)
+                # Inspect the interpolated rotation actually passed to the disk.
+                center = tuple(row[2] for row in state.view_to_moon_matrix)
+                for vector, lon, lat in ((center, longitude, latitude),
+                                         (state.sun_dir_moon_local, sun_longitude, sun_latitude)):
+                    angle = math.degrees(math.atan2(vector[0], vector[2]))
+                    self.assertLess(abs((angle - lon + 180.) % 360. - 180.), .1)
+                    self.assertAlmostEqual(math.degrees(math.asin(vector[1])), lat, delta=.1)
+
+    def test_spice_body_axes_map_to_renderer_axes(self) -> None:
+        self.assertEqual(LunarOrientationSpiceProvider._spice_matrix_to_matrix3(IDENTITY_MATRIX_3),
+                         ((0., 0., 1.), (1., 0., 0.), (0., 1., 0.)))
+
+    def test_first_map_row_reaches_shader_at_zero_v(self) -> None:
+        tile = _texture_tile("albedo", 0, 0, 0)
+        tile.image.setPixelColor(0, 0, QColor("red"))
+        tile.image.setPixelColor(0, 7, QColor("blue"))
+        with patch("photometry_app.ui.moon_system.QOpenGLTexture") as texture:
+            MoonRendererGL()._ensure_texture(tile, cache_budget_bytes=4096)
+            uploaded = texture.call_args.args[0]
+            self.assertEqual(uploaded.pixelColor(0, 0), QColor("red"))
+            self.assertEqual(uploaded.pixelColor(0, 7), QColor("blue"))
 
     def test_moon_ephemeris_validation_compares_cached_state_to_astropy_direct(self) -> None:
 

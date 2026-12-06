@@ -6,6 +6,12 @@ a = Analysis(
     pathex=['c:\\Users\\Kay\\Desktop\\Projects\\Photometry'],
     binaries=[],
     datas=[
+        ('photometry_app/data/location_map.mbtiles', 'photometry_app/data'),
+        ('photometry_app/data/location_map.txt', 'photometry_app/data'),
+        ('photometry_app/data/earth_blue_marble.jpg', 'photometry_app/data'),
+        ('photometry_app/data/earth_blue_marble.txt', 'photometry_app/data'),
+        ('photometry_app/data/milky_way_diffuse.png', 'photometry_app/data'),
+        ('photometry_app/data/horizon_meadow.webp', 'photometry_app/data'),
         ('c:\\Users\\Kay\\Desktop\\Projects\\Photometry\\README.md', '.'),
         ('c:\\Users\\Kay\\Desktop\\Projects\\Photometry\\guides\\hr_diagram.md', 'guides'),
         ('c:\\Users\\Kay\\Desktop\\Projects\\Photometry\\guides\\differential_photometry.md', 'guides'),

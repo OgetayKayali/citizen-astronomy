@@ -32,12 +32,8 @@ Wide-field size: compact radius is multiplied by a FOV scale that is 1.0 at
 
 Visibility fade multiplies intensity only (not compact footprint) near the limit.
 
-Compact analytic PSF (fragment):
-    core   = exp(-18 * r2)
-    middle = 0.22 * exp(-5 * r2)
-    wing   = 0.025 * exp(-1.3 * r2)
-    mask   = smoothstep(1, 0.72, r2)
-    psf    = (core + middle*mid_weight + wing*wing_weight) * mask
+The compact PSF uses a Moffat-shaped core with a faint colored wing.
+Bright stars have a broader halo which fades continuously with magnitude.
 
 Blending: additive linear light (GL_ONE, GL_ONE). Stars accumulate into an
 RGBA16F offscreen buffer, then a tone-map pass composites:
@@ -65,6 +61,8 @@ silent, substantially slower expanded-quad backend.
 
 from __future__ import annotations
 
+from bisect import bisect_right
+
 import logging
 import math
 from dataclasses import dataclass, replace
@@ -84,6 +82,8 @@ from PySide6.QtOpenGL import (
     QOpenGLTexture,
 )
 
+from photometry_app.core.settings import DEFAULT_SKY_ATLAS_STAR_MAGNITUDE_LIMIT
+
 _LOGGER = logging.getLogger(__name__)
 
 # Instance layout uploaded to the GPU (float32, tightly packed):
@@ -92,7 +92,7 @@ _LOGGER = logging.getLogger(__name__)
 _INSTANCE_FLOATS = 10
 _INSTANCE_STRIDE = _INSTANCE_FLOATS * 4
 _INSTANCE_BYTES = _INSTANCE_STRIDE
-_CATALOG_FLOATS = 9
+_CATALOG_FLOATS = 10
 _CATALOG_STRIDE = _CATALOG_FLOATS * 4
 _EMPTY_INSTANCES = np.zeros((0, _INSTANCE_FLOATS), dtype=np.float32)
 
@@ -122,6 +122,7 @@ _GL_ARRAY_BUFFER = 0x8892
 _GL_ARRAY_BUFFER_BINDING = 0x8894
 _GL_FLOAT = 0x1406
 _GL_TRIANGLES = 0x0004
+_GL_TRIANGLE_STRIP = 0x0005
 _GL_TRUE = 1
 _GL_FALSE = 0
 
@@ -132,6 +133,7 @@ _BV_TABLE_SIZE = 128
 _MAG_LUT_STEP = 0.05
 _MAG_LUT_MIN = -2.0
 _MAG_LUT_MAX = 16.0
+_MAG_LUT_LAST = round((_MAG_LUT_MAX - _MAG_LUT_MIN) / _MAG_LUT_STEP)
 
 BACKEND_INSTANCED = "instanced"
 BACKEND_LEGACY = "legacy"
@@ -160,14 +162,14 @@ class StarRendererSettings:
     star_brightness: float = 1.0
     star_size: float = 1.0
     magnitude_size_contrast: float = 1.0
-    limiting_magnitude: float = 8.7
+    limiting_magnitude: float = DEFAULT_SKY_ATLAS_STAR_MAGNITUDE_LIMIT
     visible_magnitude_limit: float = 5.0
     twinkle_amount: float = 0.5
     device_pixel_ratio: float = 1.0
-    halo_threshold_magnitude: float = 1.8
-    halo_intensity: float = 0.42
-    halo_radius_scale: float = 5.0
-    color_saturation: float = 0.55
+    halo_threshold_magnitude: float = 2.7
+    halo_intensity: float = 0.36
+    halo_radius_scale: float = 3.8
+    color_saturation: float = 0.88
     hdr_exposure: float = 1.15
     faint_min_radius_px: float = 2.35
     faint_omit_radius_px: float = 0.45
@@ -263,6 +265,7 @@ class StarCatalogInput:
     magnitude: float
     color: str
     star_id: int
+    arrival_offset: float = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,11 +286,25 @@ class StarCatalogProjection:
     selected_star_id: int = 0
     moon_focus_zoom: float = 0.0
     moon_focus_extreme_zoom: float = 0.0
+    selected_magnitude: float | None = None
+    arrival_progress: float = 1.0
+    atmosphere_enabled: bool = True
 
 
 class StarRenderer:
     """Owns star shaders, buffers, magnitude/B−V LUTs, and HDR tonemap."""
 
+    _SCINTILLATION = """
+float scintillation(float seed, float altitude_sin, float intensity) {
+    if (u_twinkle_enabled < 0.5 || u_twinkle_amount < 1.0e-6 || intensity < 0.08)
+        return 1.0;
+    float phase = seed * 6.2831853;
+    float wave = 0.68 * sin(u_time * (2.1 + seed) + phase)
+               + 0.32 * sin(u_time * (4.3 - seed) - phase);
+    float air_mass_weight = 1.0 - 0.86 * clamp(altitude_sin, 0.0, 1.0);
+    return 1.0 + 0.055 * u_twinkle_amount * air_mass_weight * wave;
+}
+"""
     _COMPACT_VERTEX_SHADER = """
 #version 120
 attribute vec2 a_corner;
@@ -309,9 +326,7 @@ varying vec3 v_rgb;
 varying float v_intensity;
 varying float v_brightness_weight;
 
-float hash11(float n) {
-    return fract(sin(n) * 43758.5453123);
-}
+""" + _SCINTILLATION + """
 
 void main() {
     float radius = max(a_radius, 0.35);
@@ -324,17 +339,9 @@ void main() {
 
     v_local = a_corner;
     float alt_sin = sin(clamp(a_altitude, -5.0, 90.0) * 0.01745329252);
-    float horizon_weight = clamp(1.0 - 0.9 * max(alt_sin, 0.0), 0.1, 1.0);
-    float twinkle = 1.0;
-    if (u_twinkle_enabled > 0.5 && u_twinkle_amount > 1.0e-6 && a_intensity > 0.08) {
-        float phase = a_seed * 6.2831853 + u_time * (1.7 + fract(a_seed * 13.0) * 1.3);
-        float noise = 0.5 + 0.5 * sin(phase) * (0.65 + 0.35 * hash11(a_seed * 47.0 + floor(u_time * 8.0)));
-        float amp = (0.06 + 0.04 * clamp(a_intensity * 2.0, 0.0, 1.0)) * u_twinkle_amount * 1.6 * horizon_weight;
-        twinkle = clamp(1.0 - amp * (1.0 - noise), 0.88, 1.0);
-    }
-    v_intensity = a_intensity * twinkle;
+    v_intensity = a_intensity * scintillation(a_seed, alt_sin, a_intensity);
     v_rgb = a_color;
-    v_brightness_weight = clamp(a_intensity * 1.8, 0.0, 1.0);
+    v_brightness_weight = a_intensity / (a_intensity + 1.8);
 }
 """
 
@@ -346,6 +353,8 @@ attribute float a_magnitude;
 attribute vec3 a_catalog_color;
 attribute float a_seed;
 attribute float a_star_id;
+attribute float a_arrival_offset;
+uniform float u_arrival_progress;
 
 uniform vec4 u_viewport_rect;
 uniform float u_dpr;
@@ -361,6 +370,7 @@ uniform vec3 u_camera_right;
 uniform float u_half_width_rad;
 uniform float u_half_height_rad;
 uniform float u_projection_margin;
+uniform float u_min_view_cosine;
 uniform float u_visible_magnitude_limit;
 uniform float u_limiting_magnitude;
 uniform float u_star_brightness;
@@ -376,6 +386,7 @@ uniform float u_halo_intensity;
 uniform float u_halo_radius_scale;
 uniform float u_halo_pass;
 uniform float u_ground_enabled;
+uniform float u_atmosphere_enabled;
 uniform float u_selected_star_id;
 uniform float u_moon_dim;
 uniform float u_moon_focus_zoom;
@@ -391,16 +402,14 @@ float smooth_curve(float value) {
     return resolved * resolved * (3.0 - 2.0 * resolved);
 }
 
-float hash11(float n) {
-    return fract(sin(n) * 43758.5453123);
-}
+""" + _SCINTILLATION + """
 
 float extinction_for_altitude(float altitude_deg) {
-    if (u_ground_enabled < 0.5) {
+    if (u_atmosphere_enabled < 0.5) {
         return 1.0;
     }
     if (altitude_deg <= -4.0) {
-        return 0.0;
+        return u_ground_enabled > 0.5 ? 0.0 : 0.16;
     }
     float altitude = clamp(altitude_deg, 0.2, 89.9);
     float secz = 1.0 / (
@@ -425,6 +434,11 @@ void main() {
         dot(u_equatorial_to_horizon_row1, a_equatorial),
         dot(u_equatorial_to_horizon_row2, a_equatorial)
     );
+    float cos_distance = clamp(dot(u_camera_forward, horizon), -1.0, 1.0);
+    if (cos_distance < u_min_view_cosine || cos_distance <= -0.999999) {
+        hide_star();
+        return;
+    }
     float altitude_deg = degrees(asin(clamp(horizon.z, -1.0, 1.0)));
     bool selected = u_selected_star_id > 0.5 && abs(a_star_id - u_selected_star_id) < 0.25;
     if (u_ground_enabled > 0.5 && altitude_deg < -0.9 && !selected) {
@@ -437,6 +451,7 @@ void main() {
     float layer_offset = 0.35 * magnitude_layer * (1.0 - 0.6 * magnitude_release);
     float effective_limit = u_visible_magnitude_limit - layer_offset;
     float visibility = smooth_curve((effective_limit + 1.15 - a_magnitude) / 2.3);
+    visibility *= smooth_curve(a_arrival_offset + u_arrival_progress);
     if (selected) {
         visibility = 1.0;
     } else if (u_moon_focus_zoom > 0.0) {
@@ -452,11 +467,6 @@ void main() {
         return;
     }
 
-    float cos_distance = clamp(dot(u_camera_forward, horizon), -1.0, 1.0);
-    if (cos_distance <= -0.999999) {
-        hide_star();
-        return;
-    }
     float angular_distance = acos(cos_distance);
     float sin_distance = sin(angular_distance);
     float projection_scale = abs(sin_distance) > 1.0e-7
@@ -521,7 +531,7 @@ void main() {
         radius *= u_halo_radius_scale;
         intensity = u_halo_intensity
             * pow(max(luminosity / 5.0, 1.0e-9), 0.35)
-            * intensity_scale;
+            * intensity_scale * smooth_curve((u_halo_threshold_magnitude - a_magnitude) / 2.4);
     }
     if (selected && intensity <= 1.0e-6) {
         intensity = 0.12;
@@ -539,18 +549,9 @@ void main() {
     vec2 corner_clip = vec2(a_corner.x * radius_clip.x, -a_corner.y * radius_clip.y);
     gl_Position = vec4(vec2(x_normalized, y_normalized) + corner_clip, 0.0, 1.0);
     v_local = a_corner;
-    float alt_sin = sin(clamp(altitude_deg, -5.0, 90.0) * 0.01745329252);
-    float horizon_weight = clamp(1.0 - 0.9 * max(alt_sin, 0.0), 0.1, 1.0);
-    float twinkle = 1.0;
-    if (u_twinkle_enabled > 0.5 && u_twinkle_amount > 1.0e-6 && intensity > 0.08) {
-        float phase = a_seed * 6.2831853 + u_time * (1.7 + fract(a_seed * 13.0) * 1.3);
-        float noise = 0.5 + 0.5 * sin(phase) * (0.65 + 0.35 * hash11(a_seed * 47.0 + floor(u_time * 8.0)));
-        float amp = (0.06 + 0.04 * clamp(intensity * 2.0, 0.0, 1.0)) * u_twinkle_amount * 1.6 * horizon_weight;
-        twinkle = clamp(1.0 - amp * (1.0 - noise), 0.88, 1.0);
-    }
-    v_intensity = intensity * twinkle;
+    v_intensity = intensity * scintillation(a_seed, horizon.z, intensity);
     v_rgb = mix(vec3(0.96, 0.97, 1.0), a_catalog_color, clamp(u_color_saturation, 0.0, 1.5));
-    v_brightness_weight = clamp(intensity * 1.8, 0.0, 1.0);
+    v_brightness_weight = intensity / (intensity + 1.8);
 }
 """
 
@@ -566,19 +567,12 @@ void main() {
     if (r2 > 1.0) {
         discard;
     }
-    float core = exp(-9.0 * r2);
-    float middle = 0.34 * exp(-3.2 * r2);
-    float wing = 0.07 * exp(-0.9 * r2);
-    float mid_weight = mix(0.48, 1.0, v_brightness_weight);
-    float wing_weight = mix(0.28, 0.9, v_brightness_weight * v_brightness_weight);
-    float edge_fade = max(0.0, 1.0 - r2);
-    float psf = (
-        core + middle * mid_weight + wing * wing_weight
-    ) * edge_fade * edge_fade;
-    if (psf < 0.0001) {
-        discard;
-    }
-    vec3 rgb = v_rgb * (v_intensity * psf);
+    float profile = 1.0 / (1.0 + mix(3.6, 6.8, v_brightness_weight) * r2);
+    float core = profile * profile * profile;
+    float edge = 1.0 - r2;
+    float psf = (1.35 * core + 0.13 * profile * v_brightness_weight) * edge * edge;
+    vec3 core_color = mix(v_rgb, vec3(1.0), 0.22 * core * v_brightness_weight);
+    vec3 rgb = core_color * (v_intensity * psf);
     gl_FragColor = vec4(rgb, 1.0);
 }
 """
@@ -595,19 +589,10 @@ void main() {
     if (r2 > 1.0) {
         discard;
     }
-    float inner_glow = 0.52 * exp(-10.0 * r2);
-    float middle_glow = 0.26 * exp(-2.6 * r2);
-    float outer_aura = 0.055 * exp(-0.75 * r2);
-    float edge_fade = max(0.0, 1.0 - r2);
-    float falloff = (
-        inner_glow + middle_glow + outer_aura
-    ) * edge_fade * edge_fade;
-    if (falloff < 0.00001) {
-        discard;
-    }
-    float white_core = clamp(inner_glow * 0.8, 0.0, 0.42);
-    vec3 halo_color = mix(v_rgb, vec3(1.0), white_core);
-    vec3 rgb = halo_color * (v_intensity * falloff);
+    float wing = 1.0 / (1.0 + 5.0 * r2);
+    float edge = 1.0 - r2;
+    float falloff = wing * wing * edge * edge;
+    vec3 rgb = v_rgb * (v_intensity * falloff);
     gl_FragColor = vec4(rgb, 1.0);
 }
 """
@@ -657,8 +642,7 @@ void main() {
         self._cpu_instances = np.zeros((0, _INSTANCE_FLOATS), dtype=np.float32)
         self._cpu_halo_instances = np.zeros((0, _INSTANCE_FLOATS), dtype=np.float32)
         self._settings = StarRendererSettings()
-        self._mag_lut: tuple[StarAppearanceSample, ...] = ()
-        self._mag_lut_key: tuple[object, ...] | None = None
+        self._mag_lut: dict[int, StarAppearanceSample] = {}
         self._bv_table = self._build_bv_color_table()
         self._use_instancing = False
         self._gl_vao_id: int = 0
@@ -703,39 +687,38 @@ void main() {
 
     def set_static_catalog(self, stars: Sequence[StarCatalogInput]) -> None:
         """Pack immutable celestial star data once; upload on the next GL draw."""
-        ordered_stars = tuple(sorted(stars, key=lambda star: (float(star.magnitude), int(star.star_id))))
-        data = np.zeros((len(ordered_stars), _CATALOG_FLOATS), dtype=np.float32)
-        color_cache: dict[str, np.ndarray] = {}
-        for index, star in enumerate(ordered_stars):
-            ra_rad = math.radians(float(star.ra_deg) % 360.0)
-            dec_rad = math.radians(max(-90.0, min(90.0, float(star.dec_deg))))
-            cos_dec = math.cos(dec_rad)
-            data[index, 0] = cos_dec * math.cos(ra_rad)
-            data[index, 1] = cos_dec * math.sin(ra_rad)
-            data[index, 2] = math.sin(dec_rad)
-            data[index, 3] = float(star.magnitude)
-            color_key = str(star.color or "#f8fbff")
-            rgb = color_cache.get(color_key)
-            if rgb is None:
-                rgb = _srgb_hex_to_linear(color_key)
-                color_cache[color_key] = rgb
-            data[index, 4:7] = rgb
-            data[index, 7] = float((int(star.star_id) * 2654435761) & 0xFFFFFFFF) / 4294967295.0
-            data[index, 8] = float(star.star_id)
+        ordered = sorted(stars, key=lambda star: (star.magnitude, star.star_id))
+        count = len(ordered)
+        data = np.empty((count, _CATALOG_FLOATS), dtype=np.float32)
+        if count:
+            ra = np.radians(np.remainder([star.ra_deg for star in ordered], 360.0))
+            dec = np.radians(np.clip([star.dec_deg for star in ordered], -90.0, 90.0))
+            cos_dec = np.cos(dec)
+            data[:, 0] = cos_dec * np.cos(ra)
+            data[:, 1] = cos_dec * np.sin(ra)
+            data[:, 2] = np.sin(dec)
+            data[:, 3] = [star.magnitude for star in ordered]
+            colors = [star.color or "#f8fbff" for star in ordered]
+            palette_indices = {color: index for index, color in enumerate(dict.fromkeys(colors))}
+            palette = np.array([_srgb_hex_to_linear(color) for color in palette_indices])
+            data[:, 4:7] = palette[np.fromiter(map(palette_indices.__getitem__, colors), dtype=np.intp, count=count)]
+            data[:, 7] = np.fromiter(
+                ((int(star.star_id) * 2654435761) & 0xFFFFFFFF for star in ordered), dtype=np.uint32, count=count
+            ) / 4294967295.0
+            data[:, 8] = [star.star_id for star in ordered]
+            data[:, 9] = [star.arrival_offset for star in ordered]
         self._catalog_cpu_data = data
         self._catalog_generation += 1
         self._catalog_gpu_generation = -1
 
-    def _static_halo_count(self) -> int:
-        if not self.has_static_catalog:
-            return 0
-        return int(
-            np.searchsorted(
-                self._catalog_cpu_data[:, 3],
-                float(self._settings.halo_threshold_magnitude),
-                side="right",
-            )
-        )
+    def _static_draw_counts(self, projection: StarCatalogProjection) -> tuple[int, int]:
+        magnitudes = self._catalog_cpu_data[:, 3]
+        cutoff = projection.visible_magnitude_limit + STAR_VISIBILITY_FADE_WINDOW_MAG
+        if projection.selected_star_id:
+            cutoff = max(cutoff, projection.selected_magnitude if projection.selected_magnitude is not None else math.inf)
+        count = bisect_right(magnitudes, cutoff + 1e-5)
+        halos = bisect_right(magnitudes, self._settings.halo_threshold_magnitude, hi=count)
+        return count, halos
 
     @property
     def backend_name(self) -> str:
@@ -819,7 +802,6 @@ void main() {
                 self._glsl_version,
                 self._gl_vao_id,
             )
-            self._rebuild_magnitude_lut(self._settings)
             self._available = True
             self._disabled_reason = ""
             return True
@@ -832,7 +814,7 @@ void main() {
             return False
 
     def resize(self, width_px: int, height_px: int, device_pixel_ratio: float) -> None:
-        self._settings.device_pixel_ratio = max(1.0e-6, float(device_pixel_ratio))
+        self.apply_settings(device_pixel_ratio=max(1.0e-6, float(device_pixel_ratio)))
         width = max(1, int(width_px))
         height = max(1, int(height_px))
         if self._hdr_fbo is not None and self._hdr_fbo.width() == width and self._hdr_fbo.height() == height:
@@ -964,14 +946,14 @@ void main() {
                 current = getattr(self._settings, key)
                 if current != value:
                     setattr(self._settings, key, value)  # type: ignore[misc]
+                    if key == "color_saturation":
+                        self._linear_rgb_cache.clear()
                     if key in geometry_keys:
                         touched_geometry = True
         if touched_geometry:
-            self._rebuild_magnitude_lut(self._settings)
+            self._mag_lut.clear()
             self._last_uploaded_compact_key = None
             self._last_uploaded_halo_key = None
-            if "color_saturation" in kwargs:
-                self._linear_rgb_cache.clear()
 
     def appearance_for_magnitude(self, magnitude: float, *, visibility: float = 1.0) -> StarAppearanceSample:
         sample = self._sample_magnitude_lut(float(magnitude))
@@ -1093,7 +1075,7 @@ void main() {
         draw_static_catalog = catalog_projection is not None and self.has_static_catalog
         metrics.candidate_count = self.static_catalog_count if draw_static_catalog else int(compact_instances.shape[0])
         metrics.static_catalog_active = draw_static_catalog
-        self._settings.device_pixel_ratio = max(1.0e-6, float(device_pixel_ratio))
+        self.apply_settings(device_pixel_ratio=max(1.0e-6, float(device_pixel_ratio)))
         dpr = self._settings.device_pixel_ratio
         physical_w = max(1, int(math.ceil(viewport_rect.width() * dpr)))
         physical_h = max(1, int(math.ceil(viewport_rect.height() * dpr)))
@@ -1180,8 +1162,7 @@ void main() {
 
             if draw_static_catalog:
                 assert catalog_projection is not None
-                catalog_count = self.static_catalog_count
-                halo_count = self._static_halo_count()
+                catalog_count, halo_count = self._static_draw_counts(catalog_projection)
                 metrics.visible_star_count = catalog_count
                 metrics.halo_star_count = halo_count
                 if self._catalog_gpu_generation == self._catalog_generation:
@@ -1376,41 +1357,21 @@ void main() {
 
     # --- magnitude / color model -------------------------------------------------
 
-    def _rebuild_magnitude_lut(self, settings: StarRendererSettings) -> None:
-        key = (
-            round(settings.field_width_deg, 4),
-            round(settings.star_brightness, 4),
-            round(settings.star_size, 4),
-            round(settings.magnitude_size_contrast, 4),
-            round(settings.limiting_magnitude, 4),
-            round(settings.visible_magnitude_limit, 4),
-            round(settings.device_pixel_ratio, 4),
-            round(settings.halo_threshold_magnitude, 4),
-            round(settings.halo_intensity, 4),
-            round(settings.halo_radius_scale, 4),
-            round(settings.faint_min_radius_px, 4),
-            round(settings.faint_omit_radius_px, 4),
-            round(settings.bright_compress_radius_px, 4),
-        )
-        if key == self._mag_lut_key and self._mag_lut:
-            return
-        samples: list[StarAppearanceSample] = []
-        magnitude = _MAG_LUT_MIN
-        while magnitude <= _MAG_LUT_MAX + 1.0e-9:
-            samples.append(self._compute_appearance(magnitude, settings))
-            magnitude += _MAG_LUT_STEP
-        self._mag_lut = tuple(samples)
-        self._mag_lut_key = key
+    def _magnitude_lut_entry(self, index: int) -> StarAppearanceSample:
+        sample = self._mag_lut.get(index)
+        if sample is None:
+            sample = self._compute_appearance(_MAG_LUT_MIN + index * _MAG_LUT_STEP, self._settings)
+            self._mag_lut[index] = sample
+        return sample
 
     def _sample_magnitude_lut(self, magnitude: float) -> StarAppearanceSample:
-        if not self._mag_lut:
-            self._rebuild_magnitude_lut(self._settings)
+        # The static GPU catalog computes its own appearances. Only populate bins
+        # when CPU overlays or projected instances actually request a magnitude.
         position = (float(magnitude) - _MAG_LUT_MIN) / _MAG_LUT_STEP
-        index0 = int(math.floor(position))
-        index0 = max(0, min(len(self._mag_lut) - 1, index0))
-        index1 = max(0, min(len(self._mag_lut) - 1, index0 + 1))
-        sample0 = self._mag_lut[index0]
-        sample1 = self._mag_lut[index1]
+        index0 = max(0, min(_MAG_LUT_LAST, math.floor(position)))
+        index1 = min(_MAG_LUT_LAST, index0 + 1)
+        sample0 = self._magnitude_lut_entry(index0)
+        sample1 = self._magnitude_lut_entry(index1)
         if index0 == index1:
             return sample0
         frac = max(0.0, min(1.0, position - index0))
@@ -1487,7 +1448,8 @@ void main() {
         halo_radius_physical = 0.0
         halo_radius_logical = 0.0
         if magnitude <= settings.halo_threshold_magnitude:
-            halo_intensity = float(settings.halo_intensity) * math.pow(max(luminosity / 5.0, 1.0e-9), 0.35)
+            fade = min(1.0, (settings.halo_threshold_magnitude - magnitude) / 2.4)
+            halo_intensity = settings.halo_intensity * (luminosity / 5.0) ** 0.35 * fade * fade * (3.0 - 2.0 * fade)
             halo_radius_physical = radius_physical * float(settings.halo_radius_scale)
             halo_radius_logical = halo_radius_physical / dpr
         return StarAppearanceSample(
@@ -1580,6 +1542,8 @@ void main() {
                 "a_catalog_color",
                 "a_seed",
                 "a_star_id",
+                "a_arrival_offset",
+                "u_arrival_progress",
                 "u_viewport_rect",
                 "u_dpr",
                 "u_time",
@@ -1594,6 +1558,7 @@ void main() {
                 "u_half_width_rad",
                 "u_half_height_rad",
                 "u_projection_margin",
+                "u_min_view_cosine",
                 "u_visible_magnitude_limit",
                 "u_limiting_magnitude",
                 "u_star_brightness",
@@ -1609,6 +1574,7 @@ void main() {
                 "u_halo_radius_scale",
                 "u_halo_pass",
                 "u_ground_enabled",
+                "u_atmosphere_enabled",
                 "u_selected_star_id",
                 "u_moon_dim",
                 "u_moon_focus_zoom",
@@ -1638,8 +1604,6 @@ void main() {
                 (-1.0, -1.0),
                 (1.0, -1.0),
                 (-1.0, 1.0),
-                (-1.0, 1.0),
-                (1.0, -1.0),
                 (1.0, 1.0),
             ),
             dtype=np.float32,
@@ -1867,10 +1831,15 @@ void main() {
                 float(vector[2]),
             )
         scalar_uniforms = {
+            # Equidistant projection: the farthest possible sprite center is a corner.
+            "u_min_view_cosine": math.cos(min(math.pi, projection.projection_margin * math.hypot(
+                projection.half_width_rad, projection.half_height_rad
+            ))) - 1e-6,
             "u_half_width_rad": projection.half_width_rad,
             "u_half_height_rad": projection.half_height_rad,
             "u_projection_margin": projection.projection_margin,
             "u_visible_magnitude_limit": projection.visible_magnitude_limit,
+            "u_arrival_progress": projection.arrival_progress,
             "u_limiting_magnitude": self._settings.limiting_magnitude,
             "u_star_brightness": self._settings.star_brightness,
             "u_star_size": self._settings.star_size,
@@ -1885,6 +1854,7 @@ void main() {
             "u_halo_radius_scale": self._settings.halo_radius_scale,
             "u_halo_pass": 1.0 if halo_pass else 0.0,
             "u_ground_enabled": 1.0 if projection.ground_enabled else 0.0,
+            "u_atmosphere_enabled": 1.0 if projection.atmosphere_enabled else 0.0,
             "u_selected_star_id": float(projection.selected_star_id),
             "u_moon_dim": max(0.05, min(1.0, float(self._settings.moon_focus_dim))),
             "u_moon_focus_zoom": max(0.0, min(1.0, float(projection.moon_focus_zoom))),
@@ -1911,13 +1881,14 @@ void main() {
                 ("a_catalog_color", 3, 16),
                 ("a_seed", 1, 28),
                 ("a_star_id", 1, 32),
+                ("a_arrival_offset", 1, 36),
             ):
                 location = locations[name]
                 program.enableAttributeArray(location)
                 program.setAttributeBuffer(location, _GL_FLOAT, offset, size, _CATALOG_STRIDE)
                 gl.glVertexAttribDivisor(int(location), 1)
-            gl.glDrawArraysInstanced(_GL_TRIANGLES, 0, 6, count)
-            for name in ("a_equatorial", "a_magnitude", "a_catalog_color", "a_seed", "a_star_id"):
+            gl.glDrawArraysInstanced(_GL_TRIANGLE_STRIP, 0, 4, count)
+            for name in ("a_equatorial", "a_magnitude", "a_catalog_color", "a_seed", "a_star_id", "a_arrival_offset"):
                 location = locations[name]
                 program.disableAttributeArray(location)
                 gl.glVertexAttribDivisor(int(location), 0)
@@ -2035,7 +2006,7 @@ void main() {
 
             instance_buffer.bind()
             self._bind_instance_attributes(program, locations, gl, divisor=1)
-            gl.glDrawArraysInstanced(_GL_TRIANGLES, 0, 6, count)
+            gl.glDrawArraysInstanced(_GL_TRIANGLE_STRIP, 0, 4, count)
             self._disable_instance_attributes(program, locations, gl)
             program.disableAttributeArray(corner_loc)
             gl.glVertexAttribDivisor(int(corner_loc), 0)
@@ -2187,7 +2158,8 @@ def metadata_does_not_affect_psf(
 ) -> StarAppearanceSample:
     """Public helper used by tests: metadata flags must not change compact PSF params."""
     renderer = StarRenderer()
-    renderer._rebuild_magnitude_lut(settings or StarRendererSettings())
+    if settings is not None:
+        renderer.apply_settings(**{name: getattr(settings, name) for name in settings.__dataclass_fields__})
     base = renderer.appearance_for_magnitude(magnitude)
     # Color/search flags intentionally unused — same magnitude ⇒ same sample.
     _ = (color, searchable, selectable, label_visible)

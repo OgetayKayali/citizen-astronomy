@@ -426,20 +426,31 @@ def _sample_tonight_schedule(
     *,
     ra_deg: float | None = None,
     dec_deg: float | None = None,
+    body: str | None = None,
+    sample_count: int = _SCHEDULE_SAMPLE_COUNT,
+    include_moon: bool = True,
 ) -> tuple[TonightScheduleSample, ...]:
     duration_seconds = max(60.0, (end_local - start_local).total_seconds())
     offsets = [
-        start_local + timedelta(seconds=duration_seconds * index / (_SCHEDULE_SAMPLE_COUNT - 1))
-        for index in range(_SCHEDULE_SAMPLE_COUNT)
+        start_local + timedelta(seconds=duration_seconds * index / (sample_count - 1))
+        for index in range(sample_count)
     ]
     try:
         obstime = Time([_as_utc(moment) for moment in offsets], scale="utc")
         with iers.conf.set_temp("auto_max_age", None):
             frame = AltAz(obstime=obstime, location=location)
             sun_alts = np.asarray(get_sun(obstime).transform_to(frame).alt.deg, dtype=float)
-            moon_alts = np.asarray(get_body("moon", obstime, location).transform_to(frame).alt.deg, dtype=float)
+            moon_alts = None
+            if include_moon or body == "moon":
+                moon_alts = np.asarray(get_body("moon", obstime, location).transform_to(frame).alt.deg, dtype=float)
             star_alts = None
-            if ra_deg is not None and dec_deg is not None:
+            if body == "moon":
+                star_alts = moon_alts
+            elif body == "sun":
+                star_alts = sun_alts
+            elif body:
+                star_alts = np.asarray(get_body(body, obstime, location).transform_to(frame).alt.deg, dtype=float)
+            elif ra_deg is not None and dec_deg is not None:
                 coord = SkyCoord(float(ra_deg) * u.deg, float(dec_deg) * u.deg, frame="icrs")
                 star_alts = np.asarray(coord.transform_to(frame).alt.deg, dtype=float)
     except Exception:
@@ -449,7 +460,7 @@ def _sample_tonight_schedule(
         sun_alt = float(sun_alts[index])
         if not np.isfinite(sun_alt):
             continue
-        moon_alt = float(moon_alts[index]) if np.isfinite(moon_alts[index]) else None
+        moon_alt = float(moon_alts[index]) if moon_alts is not None and np.isfinite(moon_alts[index]) else None
         star_alt = None
         if star_alts is not None:
             value = float(star_alts[index])

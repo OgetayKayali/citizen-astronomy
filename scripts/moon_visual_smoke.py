@@ -580,6 +580,7 @@ def build_moon_phase5g_real_tile_assets_report(project_root: Path, *, output_dir
     cache = MoonCache(
         resolved_root,
         color_texture_path=registered_global_path if registered_global_path is not None and registered_global_path.is_file() else None,
+        tile_settings=MoonTileSettings(render_path_budget_seconds=float("inf")),
         executor=_ImmediateExecutor(),  # type: ignore[arg-type]
         albedo_tile_root=resolved_output_dir / "albedo",
         normal_tile_root=resolved_output_dir / "normal",
@@ -588,7 +589,9 @@ def build_moon_phase5g_real_tile_assets_report(project_root: Path, *, output_dir
         case = next(case for case in DEFAULT_MOON_VISUAL_SMOKE_CASES if case.expected_phase == "high-zoom-first-quarter")
         ephemeris = MoonEphemeris(cache)
         state = ephemeris.state_at(case.observation_time_utc, case.latitude_deg, case.longitude_deg, 0.0)
-        draw_state = _smoke_moon_draw_state(state, case.field_width_deg)
+        # This probe explicitly exercises the tile shader, even for a tile
+        # pyramid built from the same source as a higher-resolution global map.
+        draw_state = replace(_smoke_moon_draw_state(state, case.field_width_deg), force_tiled_texture_only=True)
         cache.request_texture_lods()
         cache.request_normal_texture_lods()
         global_albedo_lod = cache.best_available_texture_lod(draw_state.diameter_px)
@@ -637,6 +640,7 @@ def build_moon_phase5j_runtime_transition_report(project_root: Path, *, output_d
         resolved_root,
         color_texture_path=global_path if global_path is not None and global_path.is_file() else None,
         executor=_ImmediateExecutor(),  # type: ignore[arg-type]
+        tile_settings=MoonTileSettings(render_path_budget_seconds=float("inf")),
         albedo_tile_root=resolved_output_dir / "albedo",
         normal_tile_root=resolved_output_dir / "normal",
     )
@@ -682,6 +686,7 @@ def build_moon_phase5j_runtime_transition_report(project_root: Path, *, output_d
         and not any(bool(report["out_of_bounds_tile_sampling"]) for report in reports)
         and (
             zoomed_report.get("active_source_mode") == "fallback"
+            or zoomed_report.get("fallback_reason") == "global_map_has_higher_resolution"
             or (
                 zoomed_report.get("active_source_mode") == "tiled"
                 and zoomed_report.get("live_equivalence_status") == "pass"
@@ -714,6 +719,8 @@ def build_moon_phase5k_normal_continuity_report(project_root: Path, *, output_di
         color_texture_path=global_path if global_path is not None and global_path.is_file() else None,
         normal_texture_path=normal_source_path if normal_source_kind == "normal" and normal_source_path is not None and normal_source_path.is_file() else None,
         displacement_texture_path=normal_source_path if normal_source_kind == "height" and normal_source_path is not None and normal_source_path.is_file() else None,
+        # Offline probes do all tile I/O synchronously and inspect a completed frame.
+        tile_settings=MoonTileSettings(render_path_budget_seconds=float("inf")),
         executor=_ImmediateExecutor(),  # type: ignore[arg-type]
         albedo_tile_root=resolved_output_dir / "albedo",
         normal_tile_root=resolved_output_dir / "normal",
@@ -744,6 +751,7 @@ def build_moon_phase5k_normal_continuity_report(project_root: Path, *, output_di
                     "diameter_px": draw_state.diameter_px,
                     "active_source_mode": diagnostics.active_source_mode,
                     "active_normal_source": diagnostics.active_normal_source,
+                    "fallback_reason": diagnostics.fallback_reason,
                     "tiled_normal_fade_factor": diagnostics.tiled_normal_fade_factor,
                     "terminator_normal_factor": diagnostics.terminator_normal_factor,
                     "bound_tile_keys": list(diagnostics.bound_tile_keys),
@@ -848,6 +856,7 @@ def build_moon_phase5k_normal_continuity_report(project_root: Path, *, output_di
             "diagnostic_modes_at_1_1": mode_reports,
             "default_transition_suppresses_tiled_normal": bool(
                 not tile_assets_present
+                or default_zoomed["fallback_reason"] == "global_map_has_higher_resolution"
                 or (
                     default_zoomed["active_source_mode"] == "tiled"
                     and default_zoomed["active_normal_source"] in {"global", "none"}

@@ -14,6 +14,7 @@ from time import perf_counter
 from typing import Callable, Mapping, Protocol, Sequence
 
 import numpy as np
+import erfa
 from astropy import units as u
 from astropy.coordinates import AltAz, EarthLocation, get_body
 from astropy.time import Time
@@ -270,26 +271,14 @@ class LunarOrientationApprox:
         cos_dec = math.cos(pole_dec_rad)
         sin_w = math.sin(prime_meridian_rad)
         cos_w = math.cos(prime_meridian_rad)
-        x_axis = cls._normalize(
-            (
-                -sin_w * sin_ra - cos_w * sin_dec * cos_ra,
-                sin_w * cos_ra - cos_w * sin_dec * sin_ra,
-                cos_w * cos_dec,
-            )
-        )
-        y_axis = cls._normalize(
-            (
-                cos_w * sin_ra - sin_w * sin_dec * cos_ra,
-                -cos_w * cos_ra - sin_w * sin_dec * sin_ra,
-                sin_w * cos_dec,
-            )
-        )
-        z_axis = cls._normalize((cos_dec * cos_ra, cos_dec * sin_ra, sin_dec))
-        return (
-            (x_axis[0], y_axis[0], z_axis[0]),
-            (x_axis[1], y_axis[1], z_axis[1]),
-            (x_axis[2], y_axis[2], z_axis[2]),
-        )
+        # W runs eastward from the ascending node of the lunar equator.
+        node = (-sin_ra, cos_ra, 0.)
+        along_equator = (-sin_dec * cos_ra, -sin_dec * sin_ra, cos_dec)
+        north = (cos_dec * cos_ra, cos_dec * sin_ra, sin_dec)
+        prime = tuple(cos_w * n + sin_w * e for n, e in zip(node, along_equator))
+        east = tuple(-sin_w * n + cos_w * e for n, e in zip(node, along_equator))
+        # The renderer uses (east, north, prime meridian) for its (x, y, z).
+        return tuple(zip(east, north, prime))
 
     @classmethod
     def _canonical_view_to_moon_matrix(
@@ -301,7 +290,9 @@ class LunarOrientationApprox:
     ) -> Matrix3:
 
         east_axis, north_axis = cls._sky_tangent_axes(ra_deg, dec_deg, observer_direction_equatorial)
-        view_axes = (east_axis, north_axis, observer_direction_equatorial)
+        # With north up, celestial west is screen right. This also gives
+        # the rotation a positive determinant for quaternion interpolation.
+        view_axes = (cls._scale(east_axis, -1.), north_axis, observer_direction_equatorial)
         local_axes = equatorial_to_moon
         return tuple(
             tuple(cls._dot(view_axis, local_axis) for view_axis in view_axes)  # type: ignore[misc]
@@ -345,13 +336,17 @@ class LunarOrientationApprox:
     ) -> float:
 
         local_sidereal_time_deg = cls._local_sidereal_time_deg(observation_time_utc, observer_longitude_deg)
-        hour_angle_rad = cls._deg_to_rad((local_sidereal_time_deg - ra_deg + 180.0) % 360.0 - 180.0)
-        latitude_rad = cls._deg_to_rad(observer_latitude_deg)
-        dec_rad = cls._deg_to_rad(dec_deg)
-        return math.atan2(
-            math.sin(hour_angle_rad),
-            math.tan(latitude_rad) * math.cos(dec_rad) - math.sin(dec_rad) * math.cos(hour_angle_rad),
-        )
+        sidereal = math.radians(local_sidereal_time_deg)
+        lat = math.radians(observer_latitude_deg)
+        zenith_of_date = (math.cos(lat)*math.cos(sidereal), math.cos(lat)*math.sin(sidereal), math.sin(lat))
+        # GMST describes the mean equator of date. Measure the zenith angle
+        # in the same celestial frame as the topocentric GCRS Moon direction.
+        tt = Time(observation_time_utc).tt
+        zenith = erfa.pmat06(tt.jd1, tt.jd2).T @ zenith_of_date
+        ra, dec = math.radians(ra_deg), math.radians(dec_deg)
+        east = (-math.sin(ra), math.cos(ra), 0.)
+        north = (-math.cos(ra)*math.sin(dec), -math.sin(ra)*math.sin(dec), math.cos(dec))
+        return math.atan2(np.dot(zenith, east), np.dot(zenith, north))
 
     @staticmethod
     def _local_sidereal_time_deg(observation_time: datetime, longitude_deg: float) -> float:
@@ -578,8 +573,8 @@ class LunarOrientationSpiceProvider(LunarOrientationApprox):
     @staticmethod
     def _spice_matrix_to_matrix3(matrix: object) -> Matrix3:
 
-        rows = tuple(tuple(float(matrix[row][col]) for col in range(3)) for row in range(3))
-        return (rows[0], rows[1], rows[2])
+        # SPICE body axes are (prime meridian, east, north).
+        return tuple(tuple(float(matrix[row][col]) for col in (1, 2, 0)) for row in range(3))
 
 
 LunarOrientationSpiceReady = LunarOrientationSpiceProvider
@@ -1387,6 +1382,7 @@ class MoonDrawState:
     debug_render_mode: str = "normal"
     disable_tone_mapping: bool = False
     force_tiled_texture_only: bool = False
+    landscape_exposure: float = 0.
 
     @property
     def diameter_px(self) -> float:
@@ -2406,7 +2402,7 @@ class MoonTiledTextureManager:
 
             return perf_counter() >= deadline
 
-        def budget_fallback(reason: str, *, target_level: int = -1) -> MoonTileDiagnostics:
+        def global_fallback(reason: str, *, target_level: int = -1) -> MoonTileDiagnostics:
 
             pending_count = sum(1 for future in self._tile_futures.values() if not future.done())
             diagnostics = self._with_uv_singularity_state(self._with_registration_state(
@@ -2456,11 +2452,11 @@ class MoonTiledTextureManager:
 
         target_level = self.tile_lod_level_for_diameter_px(diameter_px)
         if target_level < 0:
-            diagnostics = budget_fallback("moon_tile_directory_unavailable")
+            diagnostics = global_fallback("moon_tile_directory_unavailable")
             stop_benchmark(diagnostics)
             return diagnostics
         if budget_exceeded():
-            diagnostics = budget_fallback("render_path_budget_global_fallback", target_level=target_level)
+            diagnostics = global_fallback("render_path_budget_global_fallback", target_level=target_level)
             stop_benchmark(diagnostics)
             return diagnostics
         tile_columns, tile_rows = self.tile_grid_dimensions(target_level)
@@ -2474,9 +2470,21 @@ class MoonTiledTextureManager:
         )
         requested_albedo_keys = tuple(visible_albedo_keys[: max(1, int(self.settings.max_visible_tiles))])
         shader_albedo_keys = self.coverage_tile_keys_for_bindings(
-            requested_albedo_keys,
+            visible_albedo_keys,
             sampler_limit=max(1, int(self.settings.shader_sampler_limit)),
         )
+        match_global_detail = (global_albedo_lod is not None and draw_state.debug_render_mode == "normal"
+                               and not draw_state.force_tiled_texture_only)
+        # Compare angular sampling, not the size of a single tile. Even loaded,
+        # registered parent tiles can be far coarser than the full-disk map.
+        tile_size = self._latest_manifest.get("tile_size")
+        if match_global_detail and isinstance(tile_size, int) and tile_size > 0 and shader_albedo_keys:
+            cols, rows = self.tile_grid_dimensions(shader_albedo_keys[0].lod_level)
+            if cols * tile_size < global_albedo_lod.width or rows * tile_size < global_albedo_lod.height:
+                self._last_requested_albedo_keys = self._last_shader_albedo_keys = ()
+                diagnostics = global_fallback("global_map_has_higher_resolution", target_level=target_level)
+                stop_benchmark(diagnostics)
+                return diagnostics
         self._last_requested_albedo_keys = requested_albedo_keys
         self._last_shader_albedo_keys = shader_albedo_keys
         requested_keys = list(dict.fromkeys((*requested_albedo_keys, *shader_albedo_keys)))
@@ -2493,7 +2501,7 @@ class MoonTiledTextureManager:
             self._poll_tile_futures()
         deadline = perf_counter() + max(0.0001, float(self.settings.render_path_budget_seconds))
         if budget_exceeded():
-            diagnostics = budget_fallback("render_path_budget_global_fallback", target_level=target_level)
+            diagnostics = global_fallback("render_path_budget_global_fallback", target_level=target_level)
             stop_benchmark(diagnostics)
             return diagnostics
 
@@ -2525,9 +2533,26 @@ class MoonTiledTextureManager:
         shader_bindings = self._candidate_shader_bindings(
             normal_maps_active=bool(normal_maps_active and not self.settings.disable_tiled_normals),
         )
+        if match_global_detail and shader_bindings:
+            # Hold the whole disk on its global map while any planned tile is
+            # missing or only a coarser parent is resident. Check actual sizes
+            # too, for tile sets with incomplete metadata.
+            tiles = [binding.albedo_tile for binding in shader_bindings]
+            if {tile.key for tile in tiles} != set(shader_albedo_keys):
+                shader_bindings = ()
+                fallback_reason = "awaiting_complete_tile_level"
+            elif not all(self._tile_resolves_map(tile, global_albedo_lod) for tile in tiles):
+                shader_bindings = ()
+                fallback_reason = "global_map_has_higher_resolution"
+            elif normal_maps_active and not all(
+                binding.normal_tile is not None and (
+                    global_normal_lod is None or self._tile_resolves_map(binding.normal_tile, global_normal_lod)
+                ) for binding in shader_bindings
+            ):
+                shader_bindings = tuple(MoonTileShaderBinding(binding.albedo_tile) for binding in shader_bindings)
         coverage_report = self._coverage_report(draw_state, shader_bindings)
         if budget_exceeded():
-            diagnostics = budget_fallback("render_path_budget_global_fallback", target_level=target_level)
+            diagnostics = global_fallback("render_path_budget_global_fallback", target_level=target_level)
             stop_benchmark(diagnostics)
             return diagnostics
         visible_coverage = float(coverage_report["coverage"])
@@ -2639,6 +2664,11 @@ class MoonTiledTextureManager:
         self.last_diagnostics = diagnostics
         stop_benchmark(diagnostics)
         return diagnostics
+
+    @classmethod
+    def _tile_resolves_map(cls, tile: MoonTextureTile, global_lod: MoonTextureLod) -> bool:
+        columns, rows = cls.tile_grid_dimensions(tile.key.lod_level)
+        return tile.image.width() * columns >= global_lod.width and tile.image.height() * rows >= global_lod.height
 
     def _candidate_shader_bindings(
         self,
@@ -4478,6 +4508,7 @@ uniform float u_tiled_normal_max_slope;
 uniform float u_earthshine_strength;
 uniform float u_earthshine_floor;
 uniform float u_atmosphere_extinction;
+uniform float u_landscape_exposure;
 uniform vec3 u_atmosphere_tint_rgb;
 uniform int u_debug_render_mode;
 uniform int u_disable_tone_mapping;
@@ -5014,6 +5045,10 @@ void main() {
     vec3 lit_color = albedo * lighting_scalar;
     lit_color *= clamp(u_atmosphere_extinction, 0.0, 1.2) * clamp(u_atmosphere_tint_rgb, 0.0, 1.2);
     lit_color = u_disable_tone_mapping != 0 ? clamp(lit_color, 0.0, 1.0) : moonToneMap(lit_color);
+    // A dark-adapted landscape exposure clips the sunlit surface. Preserve
+    // the actual terminator and leave the earthlit side at its own exposure.
+    lit_color = mix(lit_color, min(vec3(1.0), u_atmosphere_tint_rgb),
+                    u_landscape_exposure * smoothstep(0.0, 0.18, direct_light));
     gl_FragColor = vec4(lit_color, clamp(u_opacity, 0.0, 1.0) * limb);
 }
 """
@@ -5088,6 +5123,7 @@ void main() {
                 "u_earthshine_strength",
                 "u_earthshine_floor",
                 "u_atmosphere_extinction",
+                "u_landscape_exposure",
                 "u_atmosphere_tint_rgb",
                 "u_debug_render_mode",
                 "u_disable_tone_mapping",
@@ -5525,6 +5561,7 @@ void main() {
         functions.glUniform1f(locations["u_earthshine_strength"], float(draw_state.earthshine_strength))
         functions.glUniform1f(locations["u_earthshine_floor"], float(draw_state.earthshine_floor))
         functions.glUniform1f(locations["u_atmosphere_extinction"], float(draw_state.atmosphere_extinction))
+        functions.glUniform1f(locations["u_landscape_exposure"], float(draw_state.landscape_exposure))
         functions.glUniform3f(locations["u_atmosphere_tint_rgb"], *[float(value) for value in draw_state.atmosphere_tint_rgb])
         functions.glUniform1i(locations["u_debug_render_mode"], self.debug_render_mode_code(draw_state.debug_render_mode))
         functions.glUniform1i(locations["u_disable_tone_mapping"], 1 if draw_state.disable_tone_mapping else 0)
@@ -6050,7 +6087,9 @@ void main() {
             self._textures.pop(cache_key, None)
 
         upload_start = perf_counter()
-        upload_image = QImage(texture_lod.image).mirrored(False, True)
+        # The shader assigns v=0 to the image's first (northern) row.
+        # This applies to global maps, individual tiles and polar-cap images.
+        upload_image = texture_lod.image
         texture = QOpenGLTexture(upload_image)
         texture.setMagnificationFilter(QOpenGLTexture.Filter.Linear)
         try:
@@ -6210,7 +6249,8 @@ DEFAULT_MOON_VISUAL_SMOKE_CASES: tuple[MoonVisualSmokeCase, ...] = (
     MoonVisualSmokeCase("near horizon reddened moon", datetime(2026, 5, 25, 9, 0, tzinfo=UTC), -33.8688, 151.2093, 18.0, "horizon-atmosphere"),
     MoonVisualSmokeCase("high zoom normal map moon", datetime(2026, 5, 23, 21, 0, tzinfo=UTC), 31.5475, -99.3819, 0.8, "normal-detail"),
     MoonVisualSmokeCase("high zoom full moon", datetime(2026, 5, 31, 12, 0, tzinfo=UTC), 35.6895, 139.6917, 0.45, "high-zoom-full"),
-    MoonVisualSmokeCase("high zoom first quarter", datetime(2026, 5, 23, 21, 0, tzinfo=UTC), 51.4769, 0.0, 0.45, "high-zoom-first-quarter"),
+    # Negative topocentric libration in latitude exposes the southern cap.
+    MoonVisualSmokeCase("high zoom first quarter", datetime(2026, 12, 16, 23, 15, tzinfo=UTC), 41., -74., 0.45, "high-zoom-first-quarter"),
     MoonVisualSmokeCase("high zoom crescent", datetime(2026, 5, 19, 2, 30, tzinfo=UTC), 31.5475, -99.3819, 0.45, "high-zoom-crescent"),
     MoonVisualSmokeCase("high zoom missing tiles", datetime(2026, 5, 23, 21, 0, tzinfo=UTC), 31.5475, -99.3819, 0.42, "high-zoom-missing-tiles"),
     MoonVisualSmokeCase("fast scrub no texture stall", datetime(2026, 5, 20, 0, 0, tzinfo=UTC), 31.5475, -99.3819, 18.0, "scrub-no-stall"),

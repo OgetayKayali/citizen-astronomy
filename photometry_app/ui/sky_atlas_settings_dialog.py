@@ -10,17 +10,16 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
-    QListWidget,
-    QListWidgetItem,
     QScrollArea,
     QSlider,
-    QStackedWidget,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from photometry_app.ui.sky_atlas_controls import ATLAS_SETTINGS_STYLE, panel_heading
 from photometry_app.app_metadata import application_install_path
-from photometry_app.core.settings import AppSettings
+from photometry_app.core.settings import DEFAULT_SKY_ATLAS_STAR_MAGNITUDE_LIMIT, AppSettings
 from photometry_app.core.sky_atlas import SKY_ATLAS_DEEP_SKY_CATALOG_NAMES, normalize_sky_atlas_deep_sky_catalogs
 from photometry_app.core.sky_atlas_catalog_storage import (
     estimate_star_catalog_download,
@@ -32,7 +31,7 @@ from photometry_app.core.sky_atlas_catalog_storage import (
 
 @dataclass(frozen=True, slots=True)
 class SkyAtlasDisplaySettings:
-    star_magnitude_limit: float = 8.7
+    star_magnitude_limit: float = DEFAULT_SKY_ATLAS_STAR_MAGNITUDE_LIMIT
     star_brightness: float = 1.0
     star_size: float = 1.0
     star_magnitude_size_contrast: float = 1.0
@@ -109,9 +108,11 @@ class SkyAtlasSettingsDialog(QDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Sky Atlas Settings")
+        self.setWindowTitle("Sky Atlas · Catalogs")
+        self.setObjectName("atlasCatalogDialog")
+        self.setStyleSheet(ATLAS_SETTINGS_STYLE)
         self.setModal(True)
-        self.resize(580, 640)
+        self.resize(520, 610)
 
         if isinstance(settings, AppSettings):
             display_settings = SkyAtlasDisplaySettings.from_app_settings(settings)
@@ -122,30 +123,12 @@ class SkyAtlasSettingsDialog(QDialog):
         root_layout.setContentsMargins(14, 14, 14, 14)
         root_layout.setSpacing(12)
 
-        intro = QLabel("Adjust what stars and deep-sky objects appear in Sky Atlas.")
-        intro.setWordWrap(True)
-        intro.setObjectName("skyAtlasSettingsIntro")
-        root_layout.addWidget(intro)
-
-        body = QHBoxLayout()
-        body.setSpacing(12)
-        root_layout.addLayout(body, stretch=1)
-
-        self._section_list = QListWidget()
-        self._section_list.setObjectName("skyAtlasSettingsNav")
-        self._section_list.setFixedWidth(148)
-        self._section_list.setSpacing(2)
-        for label in ("Stars", "Deep-Sky Objects"):
-            QListWidgetItem(label, self._section_list)
-        self._section_list.setCurrentRow(0)
-        body.addWidget(self._section_list)
-
-        self._pages = QStackedWidget()
-        body.addWidget(self._pages, stretch=1)
-
-        self._pages.addWidget(self._build_stars_page(display_settings))
-        self._pages.addWidget(self._build_objects_page(display_settings))
-        self._section_list.currentRowChanged.connect(self._pages.setCurrentIndex)
+        root_layout.addWidget(panel_heading("Catalogs", title=True))
+        self._pages = QTabWidget()
+        self._pages.setAccessibleName("Catalog settings sections")
+        self._pages.addTab(self._build_stars_page(display_settings), "Stars")
+        self._pages.addTab(self._build_objects_page(display_settings), "Deep-sky objects")
+        root_layout.addWidget(self._pages, stretch=1)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.RestoreDefaults
@@ -186,9 +169,11 @@ class SkyAtlasSettingsDialog(QDialog):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         content = QWidget()
+        content.setObjectName("atlasPage")
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(4, 4, 12, 4)
-        layout.setSpacing(18)
+        layout.setContentsMargins(8, 12, 12, 6)
+        layout.setSpacing(9)
+        layout.addWidget(panel_heading("Star visibility"))
 
         self._star_magnitude_limit_slider, star_mag_row, self._star_magnitude_limit_value = self._magnitude_slider_row(
             minimum=30,
@@ -209,7 +194,7 @@ class SkyAtlasSettingsDialog(QDialog):
         catalog_layout = QVBoxLayout(catalog_box)
         catalog_layout.setContentsMargins(10, 10, 10, 10)
         catalog_layout.setSpacing(6)
-        catalog_title = QLabel("Star catalog download")
+        catalog_title = panel_heading("Star catalog download")
         catalog_title.setStyleSheet("font-weight: 600;")
         catalog_layout.addWidget(catalog_title)
         self._catalog_estimate_label = QLabel()
@@ -226,7 +211,8 @@ class SkyAtlasSettingsDialog(QDialog):
         estimate_hint.setWordWrap(True)
         estimate_hint.setStyleSheet("color: #94a3b8;")
         catalog_layout.addWidget(estimate_hint)
-        layout.addWidget(catalog_box)
+        layout.addSpacing(4)
+        layout.addWidget(panel_heading("Star appearance"))
         self._star_magnitude_limit_slider.valueChanged.connect(self._refresh_catalog_estimate)
         self._refresh_catalog_estimate()
 
@@ -264,6 +250,7 @@ class SkyAtlasSettingsDialog(QDialog):
             value=int(round(settings.star_twinkle * 100.0)),
         )
         layout.addWidget(self._setting_block("Twinkling", "Atmospheric scintillation amount.", star_twinkle_row))
+        layout.addWidget(catalog_box)
         layout.addStretch(1)
 
         scroll.setWidget(content)
@@ -278,12 +265,12 @@ class SkyAtlasSettingsDialog(QDialog):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         content = QWidget()
+        content.setObjectName("atlasPage")
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(4, 4, 12, 4)
+        layout.setContentsMargins(8, 12, 12, 6)
         layout.setSpacing(14)
 
-        catalogs_label = QLabel("Catalogs to show")
-        catalogs_label.setObjectName("skyAtlasSettingsSectionTitle")
+        catalogs_label = panel_heading("Catalogs to show")
         layout.addWidget(catalogs_label)
         catalogs_hint = QLabel(
             "Enable catalogs to plot known objects and check whether a nebula is already catalogued."
@@ -325,8 +312,7 @@ class SkyAtlasSettingsDialog(QDialog):
             layout.addWidget(checkbox)
 
         layout.addSpacing(8)
-        limits_label = QLabel("Visibility")
-        limits_label.setObjectName("skyAtlasSettingsSectionTitle")
+        limits_label = panel_heading("Visibility")
         layout.addWidget(limits_label)
 
         self._object_magnitude_limit_slider, object_mag_row, self._object_magnitude_limit_value = self._magnitude_slider_row(
@@ -371,11 +357,12 @@ class SkyAtlasSettingsDialog(QDialog):
         layout.setSpacing(6)
         title_label = QLabel(title)
         title_label.setWordWrap(True)
-        hint_label = QLabel(hint)
-        hint_label.setWordWrap(True)
-        hint_label.setStyleSheet("color: #94a3b8;")
+        slider = control.findChild(QSlider)
+        title_label.setBuddy(slider)
+        slider.setAccessibleName(title)
+        slider.setAccessibleDescription(hint)
+        block.setToolTip(hint)
         layout.addWidget(title_label)
-        layout.addWidget(hint_label)
         layout.addWidget(control)
         return block
 
