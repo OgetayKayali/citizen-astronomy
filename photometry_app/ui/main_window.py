@@ -160,6 +160,7 @@ from photometry_app.core.milky_way_assets import (
 from photometry_app.core.milky_way_mask import DEFAULT_MILKY_WAY_MASK_PARAMETERS
 from photometry_app.core.qt_image_formats import format_qt_image_format_support_for_log, query_qt_image_format_support
 from photometry_app.core.models import *
+from photometry_app.core.processing_restore import measurement_key, refresh_report_transformations, restore_period_results
 
 from photometry_app.core.photometry import *
 from photometry_app.core.pipeline import *
@@ -316,6 +317,7 @@ from photometry_app.ui.sky_view_star_renderer import (
 )
 from photometry_app.ui.transient_label_dialog import TRANSIENT_QUICK_LABEL_OPTIONS, TransientQuickLabelDialog
 from photometry_app.ui.workers import *
+from photometry_app.ui.processing_views import MeasurementViewFilter, SourceIndex, file_result_rows, filtered_curves, measurement_order_key, source_statistics
 from photometry_app.ui.scan_comps_dialog import ScanCompsDialog, ScanCompsDialogResult
 from photometry_app.ui.oc_dialog import OcDialog
 from photometry_app.ui.variable_ephemeris_dialog import VariableEphemerisDialog
@@ -327,7 +329,7 @@ from photometry_app.core.oc_extrema import (
     oc_log_to_payload,
     series_matches_star,
 )
-from photometry_app.core.scan_comps import ScanCompReferenceInput, catalog_star_bp_rp
+from photometry_app.core.scan_comps import DEFAULT_COMPS_PER_SET, ScanCompReferenceInput, catalog_star_bp_rp
 
 
 class _AsteroidBlinkExportCanceled(RuntimeError):
@@ -24921,6 +24923,40 @@ class _ManualAperturePreview:
 
 
 
+class _MeasurementResultsModel(QAbstractTableModel):
+    headers = ("Time", "File", "Source", "Filter", "Role", "Flux (counts)", "Diff Mag",
+               "Error", "Airmass", "Quality", "Used", "Saturation", "Flags", "Catalog")
+
+    def __init__(self, formatter, parent):
+        super().__init__(parent)
+        self.rows = []
+        self.metadata = None
+        self._format_row = lru_cache(maxsize=128)(lambda i: formatter(self.rows[i], self.metadata))
+
+    def set_rows(self, rows, metadata=None):
+        self.beginResetModel()
+        self._format_row.cache_clear()
+        self.rows = rows
+        self.metadata = metadata
+        self.endResetModel()
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.headers)
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if role == Qt.ItemDataRole.DisplayRole:
+            return self.headers[section] if orientation == Qt.Orientation.Horizontal else str(section + 1)
+        return None
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if index.isValid() and role == Qt.ItemDataRole.DisplayRole:
+            return self._format_row(index.row())[index.column()]
+        return None
+
+
 class _HrResultsTableModel(QAbstractTableModel):
 
     HEADERS = (
@@ -25370,7 +25406,6 @@ class _DifferentialWorkflowDialog(QDialog):
         self._folder_button.clicked.connect(self._choose_folder_callback)
 
         folder_row.addWidget(self._folder_button)
-
         self._folder_path_label = _ElidedLabel("No folder selected.")
 
         self._folder_path_label.setObjectName("workflowFolderPathLabel")
@@ -26390,6 +26425,8 @@ class MainWindow(QMainWindow):
         self._scan_worker: ScanWorker | None = None
 
         self._cached_processing_report_worker: CachedProcessingReportWorker | None = None
+        self._restoring_views = None
+        self._last_cache_stage = ""
 
         self._cached_processing_report_context: tuple[Path, str] | None = None
 
@@ -26481,7 +26518,7 @@ class MainWindow(QMainWindow):
 
         self._candidate_training_store = CandidateTrainingStore()
 
-        self._differential_training_predictions: dict[str, CandidatePrediction] = {}
+        self._differential_training_predictions: dict[str, CandidatePrediction | None] = {}
 
         self.setWindowTitle(APP_WINDOW_TITLE_NAME)
 
@@ -27617,7 +27654,7 @@ class MainWindow(QMainWindow):
 
         self._source_table.setColumnWidth(0, 150)
 
-        self._source_table.setColumnWidth(1, 72)
+        self._source_table.setColumnWidth(1, max(72, self._source_table.fontMetrics().horizontalAdvance("exoplanet host") + 18))
 
         self._source_table.setColumnWidth(2, 58)
 
@@ -27782,45 +27819,12 @@ class MainWindow(QMainWindow):
 
 
 
-        self._measurement_table = QTableWidget(0, 14)
-
-        self._measurement_table.setHorizontalHeaderLabels([
-
-            "Time",
-
-            "File",
-
-            "Source",
-
-            "Filter",
-
-            "Role",
-
-            "Flux (counts)",
-
-            "Diff Mag",
-
-            "Error",
-
-            "Airmass",
-
-            "Quality",
-
-            "Used",
-
-            "Saturation",
-
-            "Flags",
-
-            "Catalog",
-
-        ])
-
+        self._measurement_table = QTableView()
+        self._measurement_model = _MeasurementResultsModel(self._measurement_row_values, self._measurement_table)
+        self._measurement_table.setModel(self._measurement_model)
         self._measurement_table.horizontalHeader().setStretchLastSection(True)
-
-        self._measurement_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-
-        self._measurement_table.itemSelectionChanged.connect(self._handle_measurement_selection_changed)
+        self._measurement_table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
+        self._measurement_table.selectionModel().selectionChanged.connect(self._handle_measurement_selection_changed)
 
 
 
@@ -28669,7 +28673,7 @@ class MainWindow(QMainWindow):
 
         self._ephemeris_button.setToolTip(
 
-            "Look up a variable star by name and see upcoming maxima or minima in your timezone. No image is required."
+            "Find visible exoplanet transits or look up a variable star’s upcoming maxima and minima."
 
         )
 
@@ -28911,6 +28915,17 @@ class MainWindow(QMainWindow):
         workspace_actions_row.addWidget(self._workspace_filter_label)
 
         workspace_actions_row.addWidget(self._measurement_filter_combo)
+        self._plot_view_combo = QComboBox()
+        self._plot_view_combo.setAccessibleName("Plot view")
+        self._plot_view_combo.setToolTip("CAst chooses a view for each target. Select a view to change it for this target.")
+        self._plot_view_combo.addItem("Variable Star", "series")
+        self._plot_view_combo.addItem("Exoplanet", "transit")
+        self._plot_view_combo.setItemData(0, "Show the target’s brightness with its comparison and check stars.", Qt.ItemDataRole.ToolTipRole)
+        self._plot_view_combo.setItemData(1, "Show the selected planet’s transit fit and residuals.", Qt.ItemDataRole.ToolTipRole)
+        self._plot_view_overrides: dict[frozenset[str], str] = {}
+        self._plot_view_report = None
+        self._plot_view_combo.currentIndexChanged.connect(self._change_target_plot_view)
+        workspace_actions_row.addWidget(self._plot_view_combo)
 
         self._show_references_checkbox = QCheckBox("Show references")
         self._show_references_checkbox.setChecked(True)
@@ -29024,12 +29039,19 @@ class MainWindow(QMainWindow):
         self._light_curve_controls_layout.addStretch(1)
 
         self._light_curve_controls_layout.addWidget(self._export_light_curve_button)
-
         self._populate_light_curve_settings_menu()
 
-        light_curve_layout.addLayout(self._light_curve_controls_layout)
-
-        light_curve_layout.addWidget(self._light_curve_widget)
+        self._curve_page = QWidget()
+        curve_layout = QVBoxLayout(self._curve_page)
+        curve_layout.setContentsMargins(0, 0, 0, 0)
+        curve_layout.addLayout(self._light_curve_controls_layout)
+        curve_layout.addWidget(self._light_curve_widget)
+        from photometry_app.ui.transit_dialog import TransitPlotPanel
+        self._transit_plot = TransitPlotPanel(self)
+        self._plot_pages = QStackedWidget()
+        self._plot_pages.addWidget(self._curve_page)
+        self._plot_pages.addWidget(self._transit_plot)
+        light_curve_layout.addWidget(self._plot_pages)
 
         light_curve_group.setLayout(light_curve_layout)
 
@@ -29860,7 +29882,7 @@ class MainWindow(QMainWindow):
 
         self._source_comparison_highlighted_rows: dict[str, set[str]] = {}
 
-        self._source_lookup_cache_key: tuple[int, int, int] | None = None
+        self._source_lookup_cache_key: tuple[int, int, int, int] | None = None
 
         self._source_measurement_map_cache: dict[tuple[str, str], list[PhotometryMeasurement]] = {}
 
@@ -58590,9 +58612,10 @@ class MainWindow(QMainWindow):
 
         self._set_differential_workflow_stage(
             "loading cached results",
-            "Checking saved light-curve results before Generate continues.",
+            f"Reading saved light curves and measurements for {object_name}.",
         )
 
+        self._last_cache_stage = ""
         self._cached_processing_report_context = (root_path, object_name)
 
         self._cached_processing_report_worker = CachedProcessingReportWorker(
@@ -58601,24 +58624,46 @@ class MainWindow(QMainWindow):
             summary_files=object_summary.files,
             settings_override=processing_settings,
             analyze_best_targets=bool(self._differential_workflow_options.analyze_best_targets),
+            view_filter=self._measurement_view_filter(),
+            training_store=self._candidate_training_store,
+            include_measurements=self._differential_workflow_options.create_measurements_table,
             parent=self,
         )
 
         self._cached_processing_report_worker.cache_loaded.connect(self._handle_cached_processing_report_loaded)
 
         self._cached_processing_report_worker.cache_failed.connect(self._handle_cached_processing_report_failed)
+        self._cached_processing_report_worker.view_progress.connect(self._handle_cached_view_progress)
+        self._cached_processing_report_worker.view_failed.connect(self._handle_cached_view_failed)
 
         self._cached_processing_report_worker.start()
 
         return True
 
+    def _handle_cached_view_progress(self, title: str, detail: str) -> None:
+        if self.sender() is self._cached_processing_report_worker:
+            if title != self._last_cache_stage:
+                self._append_work_log(f"{title} · {detail}")
+                self._last_cache_stage = title
+            self._set_differential_workflow_stage(title, detail)
+            self.statusBar().showMessage(f"{title} · {detail}")
+
+    def _handle_cached_view_failed(self, message: str) -> None:
+        if self.sender() is self._cached_processing_report_worker:
+            self._cached_processing_report_worker = None
+            self._cached_processing_report_context = None
+            detail = f"Could not open cached results: {message}"
+            self.statusBar().showMessage(detail)
+            self._fail_differential_workflow(detail)
+
     def _handle_cached_processing_report_loaded(self, payload: object) -> None:
+
+        if self.sender() is not None and self.sender() is not self._cached_processing_report_worker:
+            return
 
         self._cached_processing_report_worker = None
 
         context = self._cached_processing_report_context
-
-        self._cached_processing_report_context = None
 
         if context is None:
 
@@ -58630,9 +58675,11 @@ class MainWindow(QMainWindow):
 
         cache_note: str | None = None
 
-        if isinstance(payload, tuple) and len(payload) == 2:
+        views = None
+        if isinstance(payload, tuple) and len(payload) in (2, 3):
 
-            maybe_report, maybe_note = payload
+            maybe_report, maybe_note = payload[:2]
+            views = payload[2] if len(payload) == 3 else None
 
             if isinstance(maybe_report, ProcessingReport):
 
@@ -58648,6 +58695,7 @@ class MainWindow(QMainWindow):
 
         if cached_report is None:
 
+            self._cached_processing_report_context = None
             self._differential_workflow_cache_summary_lines = []
 
             self._set_differential_workflow_stage("generating light curves", "Reading files, measuring stars, and building light curves.")
@@ -58682,7 +58730,8 @@ class MainWindow(QMainWindow):
 
         self._append_work_log(f"Workflow reused cached processing results for {object_name}.")
 
-        QMessageBox.information(self, "Workflow Reused Cached Results", "\n".join(cache_summary_lines))
+        for line in cache_summary_lines:
+            self._append_work_log(line)
 
         self._set_differential_workflow_stage(
 
@@ -58692,10 +58741,17 @@ class MainWindow(QMainWindow):
 
         )
 
-        QTimer.singleShot(0, lambda report=cached_report: self._restore_cached_processing_report_after_prompt(report))
+        def restore_current_request():
+            if self._cached_processing_report_context is context:
+                self._cached_processing_report_context = None
+                self._display_cached_processing_report(cached_report, views)
+
+        QTimer.singleShot(0, self, restore_current_request)
 
     def _handle_cached_processing_report_failed(self, message: str) -> None:
 
+        if self.sender() is not None and self.sender() is not self._cached_processing_report_worker:
+            return
         self._cached_processing_report_worker = None
 
         context = self._cached_processing_report_context
@@ -58716,11 +58772,34 @@ class MainWindow(QMainWindow):
 
         self._begin_processing(root_path, object_name)
 
-    def _restore_cached_processing_report_after_prompt(self, report: ProcessingReport) -> None:
+    def _display_cached_processing_report(self, report: ProcessingReport, views=None) -> None:
+        if not self._differential_workflow_active:
+            return
+        if views is None:
+            self._handle_processing_completed(report, save_cache=False)
+            return
+        steps = self._apply_processing_results(report, save_cache=False)
 
-        self._yield_differential_workflow_ui()
+        def advance():
+            self._restoring_views = views
+            try:
+                title, detail = next(steps)
+                self._show_result_loading_stage(title, detail)
+            except StopIteration:
+                return
+            except Exception as exc:
+                self._fail_differential_workflow(f"Could not display cached results: {exc}")
+                return
+            finally:
+                self._restoring_views = None
+            # Let Qt handle paints and window input between table commits.
+            QTimer.singleShot(0, self, resume)
 
-        self._handle_processing_completed(report, save_cache=False)
+        def resume():
+            if self._current_processing_report is report and self._cached_processing_report_context is None:
+                advance()
+
+        advance()
 
     def _start_differential_workflow_generate(self, options: _DifferentialWorkflowOptions) -> None:
 
@@ -59195,6 +59274,7 @@ class MainWindow(QMainWindow):
         self._current_report = None
 
         self._current_processing_report = None
+        self._reset_transit_plot()
 
         self._scan_file_result_lookup = {}
 
@@ -60402,6 +60482,7 @@ class MainWindow(QMainWindow):
 
     def _terminate_differential_workflow(self) -> None:
 
+        self._cached_processing_report_context = None
         self._differential_workflow_scan_requested = False
 
         self._differential_workflow_auto_generate_after_scan = False
@@ -78097,6 +78178,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
 
+        self._transit_plot.shutdown()
         self._magnetosphere_panel.shutdown()
 
         if hasattr(self, "_transient_blink_timer"):
@@ -79219,6 +79301,7 @@ class MainWindow(QMainWindow):
     def _invalidate_cached_processing_state(self) -> None:
 
         self._current_processing_report = None
+        self._reset_transit_plot()
 
         if hasattr(self, "_detail_output"):
 
@@ -79353,6 +79436,7 @@ class MainWindow(QMainWindow):
         ):
 
             self._current_processing_report = None
+            self._reset_transit_plot()
 
         return removed
 
@@ -79909,14 +79993,6 @@ class MainWindow(QMainWindow):
             if not object_name:
 
                 self._measurement_filter_combo.setToolTip("Scan a workspace and choose an object before narrowing the filter.")
-
-            elif selected_filter == "Overview":
-
-                self._measurement_filter_combo.setToolTip(
-
-                    "Plot the selected target in every filter plus its comparison stars and check star (QC overview)."
-
-                )
 
             elif selected_filter and selected_filter != "All":
 
@@ -84746,6 +84822,7 @@ class MainWindow(QMainWindow):
         self._current_preview = None
 
         self._current_processing_report = None
+        self._reset_transit_plot()
 
         self._pending_object_name = None
 
@@ -84874,6 +84951,11 @@ class MainWindow(QMainWindow):
 
             return
 
+        for title, detail in self._apply_processing_results(report, save_cache=save_cache):
+            self._show_result_loading_stage(title, detail)
+
+    def _apply_processing_results(self, report: ProcessingReport, *, save_cache: bool):
+
         self._clear_processing_progress_state()
 
         manual_recompute_targets = self._pending_manual_recompute_selection
@@ -84893,6 +84975,8 @@ class MainWindow(QMainWindow):
             report.manual_config = replace(report.manual_config, mode=ObjectPhotometryMode.AUTO)
 
         self._current_processing_report = report
+        if self._restoring_views is not None:
+            self._install_source_index(report, self._restoring_views.index)
 
         self._yield_differential_workflow_ui()
 
@@ -84966,24 +85050,23 @@ class MainWindow(QMainWindow):
 
         )
 
-        self._summary_label.setText(
+        summary_text = f"Processed {report.object_name}. Generated {len(report.light_curves)} per-filter light curves."
+        if report.transit_reports:
+            summary_text += " Choose Exoplanet beside Filter to see the transit results."
+        self._summary_label.setText(summary_text)
 
-            f"Processed {report.object_name}. Generated {len(report.light_curves)} per-filter variable-star light curves."
-
-        )
+        yield "Loading File Results", f"{report.files_processed:,} files"
 
         self._populate_processing_file_table(report)
 
-        self._yield_differential_workflow_ui()
-
+        yield "Loading Source Results", f"{len(self._source_catalog_entries(report)):,} sources"
         self._populate_source_table(report)
 
         if manual_recompute_targets:
 
             self._restore_source_target_selection(manual_recompute_targets)
 
-        self._yield_differential_workflow_ui()
-
+        yield "Loading observation details", "Filters, run history and observing notes"
         self._populate_measurement_filter_options(report)
 
         self._ensure_default_light_curve_view_modes()
@@ -84994,8 +85077,7 @@ class MainWindow(QMainWindow):
 
         self._render_notes(report)
 
-        self._yield_differential_workflow_ui()
-
+        yield "Displaying light curves", f"{len(report.light_curves):,} series"
         self._refresh_processing_views()
 
         if manual_recompute_targets:
@@ -85035,10 +85117,16 @@ class MainWindow(QMainWindow):
         if self._differential_workflow_active:
 
             self._append_work_log("Workflow light-curve step complete.")
-
+            self.statusBar().showMessage(f"Light curves ready for {report.object_name}.", 5000)
             self._yield_differential_workflow_ui()
 
             self._run_next_differential_workflow_step()
+
+    def _show_result_loading_stage(self, title: str, detail: str) -> None:
+        if self._differential_workflow_active:
+            self._set_differential_workflow_stage(title, detail)
+            self.statusBar().showMessage(f"{title} · {detail}")
+            self._yield_differential_workflow_ui()
 
     def _merge_manual_recompute_report(self, base_report: ProcessingReport, manual_report: ProcessingReport) -> ProcessingReport:
 
@@ -85227,18 +85315,6 @@ class MainWindow(QMainWindow):
 
             self._light_curve_y_axis_selector.blockSignals(False)
 
-        overview_index = self._measurement_filter_combo.findData("overview")
-
-        if overview_index >= 0 and (self._measurement_filter_combo.currentData() or "") in {"", "overview"}:
-
-            if self._measurement_filter_combo.currentIndex() != overview_index:
-
-                self._measurement_filter_combo.blockSignals(True)
-
-                self._measurement_filter_combo.setCurrentIndex(overview_index)
-
-                self._measurement_filter_combo.blockSignals(False)
-
     def _deduplicated_text_items(self, values: list[str]) -> list[str]:
 
         deduplicated: list[str] = []
@@ -85297,7 +85373,7 @@ class MainWindow(QMainWindow):
 
     def _yield_differential_workflow_ui(self) -> None:
 
-        if not self._differential_workflow_active:
+        if not self._differential_workflow_active or self._restoring_views is not None:
 
             return
 
@@ -87231,7 +87307,7 @@ class MainWindow(QMainWindow):
 
         self._light_curve_gif_progress_dialog = progress_dialog
         export_label = (
-            f"{active_series.source_name} Overview"
+            f"{active_series.source_name} (all filters)"
             if self._is_overview_filter_selected()
             else f"{active_series.source_name} [{active_series.filter_name}]"
         )
@@ -87774,19 +87850,20 @@ class MainWindow(QMainWindow):
 
         *,
 
-        empty_message: str = "No light-curve points are available for Overview export.",
+        empty_message: str = "No light-curve points are available to export.",
 
     ) -> LightCurvePlotPayload:
 
+        preferred = self._overview_preferred_comparison_source_ids(series.source_id)
         layers, status_note = build_overview_light_curve_layers(
 
-            self._overview_measurements(),
+            self._overview_measurements(series.source_id, preferred),
 
             series.source_id,
 
             max_comparison_stars=self._overview_max_comparison_stars(),
 
-            preferred_comparison_source_ids=self._overview_preferred_comparison_source_ids(series.source_id),
+            preferred_comparison_source_ids=preferred,
 
         )
 
@@ -87811,7 +87888,7 @@ class MainWindow(QMainWindow):
 
             empty_message,
 
-            title=f"{series.source_name} Overview",
+            title=f"{series.source_name} (all filters)",
 
             y_axis_mode=self._current_light_curve_y_axis_mode(),
 
@@ -87978,7 +88055,7 @@ class MainWindow(QMainWindow):
 
         label = (
 
-            f"{active_series.source_name} Overview"
+            f"{active_series.source_name} (all filters)"
 
             if self._is_overview_filter_selected()
 
@@ -88010,7 +88087,7 @@ class MainWindow(QMainWindow):
 
             active_series,
 
-            empty_message="Selected target has no valid Overview values for the selected light-curve axis.",
+            empty_message="This target has no valid values for the selected axis.",
 
         )
 
@@ -88040,7 +88117,7 @@ class MainWindow(QMainWindow):
 
         )
 
-        message = f"Exported scientific Overview light curve for {active_series.source_name} to {output_path}."
+        message = f"Exported the light curve for {active_series.source_name} to {output_path}."
 
         self.statusBar().showMessage(message)
 
@@ -88137,6 +88214,8 @@ class MainWindow(QMainWindow):
             self._update_target_browser_buttons()
 
             self._update_source_period_button_state()
+
+            self._plot_selected_series()
 
             self.statusBar().showMessage(
 
@@ -88249,61 +88328,15 @@ class MainWindow(QMainWindow):
 
     def _populate_processing_file_table(self, report: ProcessingReport) -> None:
 
-        grouped_measurements: dict[str, list[object]] = {}
-
-        visible_source_keys: set[tuple[str, str]] | None = None
-
         if self._results_filtering_active():
-
-            visible_source_keys = {
-
-                (entry.catalog, entry.source_id)
-
-                for entry in self._filtered_source_entries(report)
-
-            }
-
-        for measurement in report.measurements:
-
-            if visible_source_keys is not None and (measurement.catalog, measurement.source_id) not in visible_source_keys:
-
-                continue
-
-            grouped_measurements.setdefault(measurement.file_path.name, []).append(measurement)
-
-
-
-        file_names = sorted(set(report.file_notes) | set(grouped_measurements))
-
-        self._processing_file_table.setRowCount(len(file_names))
-
-        for row_index, file_name in enumerate(file_names):
-
-            rows = grouped_measurements.get(file_name, [])
-
-            filter_name = rows[0].filter_name if rows else "-"
-
-            variable_count = sum(1 for row in rows if row.is_variable)
-
-            flagged_count = sum(1 for row in rows if row.flags)
-
-            notes = " | ".join(report.file_notes.get(file_name, [])) or "-"
-
-            values = [
-
-                file_name,
-
-                filter_name or "-",
-
-                str(len(rows)),
-
-                str(variable_count),
-
-                str(flagged_count),
-
-                notes,
-
-            ]
+            visible = {(entry.catalog, entry.source_id) for entry in self._filtered_source_entries(report)}
+            rows = file_result_rows(report, visible)
+        elif self._restoring_views is not None:
+            rows = self._restoring_views.file_rows
+        else:
+            rows = file_result_rows(report)
+        self._processing_file_table.setRowCount(len(rows))
+        for row_index, values in enumerate(rows):
 
             for column_index, value in enumerate(values):
 
@@ -88322,6 +88355,9 @@ class MainWindow(QMainWindow):
         self._source_table.blockSignals(True)
 
         self._differential_training_predictions.clear()
+
+        if self._restoring_views is not None:
+            self._differential_training_predictions.update(self._restoring_views.predictions)
 
         ordered_entries = self._filtered_source_entries(report)
 
@@ -88527,7 +88563,8 @@ class MainWindow(QMainWindow):
 
         if source_type != "all":
 
-            filtered_entries = [entry for entry in filtered_entries if self._source_role(entry).lower() == source_type]
+            matching_roles = {"exoplanet", "exoplanet host"} if source_type == "exoplanet" else {source_type}
+            filtered_entries = [entry for entry in filtered_entries if self._source_role(entry, report).lower() in matching_roles]
 
         if source_name_filter:
 
@@ -88557,7 +88594,7 @@ class MainWindow(QMainWindow):
 
 
 
-        role_order = {"Candidate": 0, "Variable": 1, "Check": 2, "Exoplanet": 3, "Reference": 4}
+        role_order = {"Candidate": 0, "Variable": 1, "Check": 2, "Exoplanet": 3, "Exoplanet host": 3, "Reference": 4}
 
         candidate_scores = self._source_candidate_scores(report)
 
@@ -88567,7 +88604,7 @@ class MainWindow(QMainWindow):
 
             key=lambda item: (
 
-                role_order.get(self._source_role(item), 99),
+                role_order.get(self._source_role(item, report), 99),
 
                 -candidate_scores.get((item.catalog, item.source_id), -1.0),
 
@@ -88577,9 +88614,9 @@ class MainWindow(QMainWindow):
 
         )
 
-    def _report_lookup_cache_key(self, report: ProcessingReport) -> tuple[int, int, int]:
+    def _report_lookup_cache_key(self, report: ProcessingReport) -> tuple[int, int, int, int]:
 
-        return (id(report), len(report.measurements), id(report.measurements))
+        return (id(report), len(report.measurements), id(report.measurements), id(report.transit_reports))
 
     def _clear_source_lookup_caches(self) -> None:
 
@@ -88600,98 +88637,20 @@ class MainWindow(QMainWindow):
         self._source_candidate_scores_cache = {}
 
     def _ensure_source_lookup_caches(self, report: ProcessingReport) -> None:
+        if self._source_lookup_cache_key != self._report_lookup_cache_key(report):
+            self._install_source_index(report, SourceIndex.build(report))
 
-        cache_key = self._report_lookup_cache_key(report)
-
-        if self._source_lookup_cache_key == cache_key:
-
-            return
-
-        measurement_map: dict[tuple[str, str], list[PhotometryMeasurement]] = {}
-
-        reference_frame_index: dict[str, dict[tuple[Path, str | None], PhotometryMeasurement]] = {}
-
-        check_frame_index: dict[str, dict[tuple[Path, str | None], PhotometryMeasurement]] = {}
-
-        reference_row_keys: dict[str, str] = {}
-
-        usable_source_keys: set[tuple[str, str]] = set()
-
-        for measurement in report.measurements:
-
-            measurement_map.setdefault((measurement.catalog, measurement.source_id), []).append(measurement)
-
-            if measurement_has_usable_value(measurement):
-
-                usable_source_keys.add((measurement.catalog, measurement.source_id))
-
-            if measurement.is_check:
-
-                check_rows = check_frame_index.setdefault(measurement.source_id, {})
-
-                check_rows.setdefault((measurement.file_path, measurement.filter_name), measurement)
-
-            if not measurement.is_reference:
-
-                continue
-
-            source_rows = reference_frame_index.setdefault(measurement.source_id, {})
-
-            source_rows.setdefault((measurement.file_path, measurement.filter_name), measurement)
-
-            reference_row_keys.setdefault(measurement.source_id, f"{measurement.catalog}:{measurement.source_id}")
-
-        entries: list[CatalogStar] = []
-
-        if report.field_catalog is not None:
-
-            entries.extend(
-
-                entry for entry in report.field_catalog.variable_stars if (entry.catalog, entry.source_id) in usable_source_keys
-
-            )
-
-            entries.extend(
-
-                entry for entry in report.field_catalog.exoplanets if (entry.catalog, entry.source_id) in usable_source_keys
-
-            )
-
-        entries.extend(entry for entry in report.reference_stars if (entry.catalog, entry.source_id) in usable_source_keys)
-
-        scores_by_source_id: dict[str, float] = {}
-
-        for series in report.light_curves:
-
-            current_score = scores_by_source_id.get(series.source_id)
-
-            if current_score is None or series.candidate_score > current_score:
-
-                scores_by_source_id[series.source_id] = series.candidate_score
-
-        self._source_lookup_cache_key = cache_key
-
-        self._source_measurement_map_cache = measurement_map
-
-        self._reference_measurement_frame_index_cache = reference_frame_index
-
-        self._check_measurement_frame_index_cache = check_frame_index
-
-        self._reference_source_row_keys_cache = reference_row_keys
-
-        self._source_catalog_entries_cache = entries
-
-        self._source_entry_by_name_cache = {(entry.name, entry.catalog): entry for entry in entries}
-
-        self._source_candidate_scores_cache = {
-
-            (entry.catalog, entry.source_id): score
-
-            for entry in entries
-
-            if (score := scores_by_source_id.get(entry.source_id)) is not None
-
-        }
+    def _install_source_index(self, report, index):
+        from photometry_app.ui.transit_dialog import transit_source_roles
+        self._transit_source_roles = transit_source_roles(report)
+        self._source_lookup_cache_key = self._report_lookup_cache_key(report)
+        self._source_measurement_map_cache = index.measurements
+        self._reference_measurement_frame_index_cache = index.references
+        self._check_measurement_frame_index_cache = index.checks
+        self._reference_source_row_keys_cache = index.reference_keys
+        self._source_catalog_entries_cache = index.entries
+        self._source_entry_by_name_cache = {(entry.name, entry.catalog): entry for entry in index.entries}
+        self._source_candidate_scores_cache = index.scores
 
     def _source_candidate_scores(self, report: ProcessingReport) -> dict[tuple[str, str], float]:
 
@@ -88719,19 +88678,14 @@ class MainWindow(QMainWindow):
 
     ) -> dict[str, object]:
 
-        source_type = self._source_type_label(entry)
+        source_type = self._source_type_label(entry, report)
 
         magnitude = f"{entry.magnitude:.2f}" if entry.magnitude is not None else "-"
 
         measurements = measurement_map.get((entry.catalog, entry.source_id), [])
 
-        filters = sorted({row.filter_name or "-" for row in measurements})
-
-        flagged = sum(1 for row in measurements if row.flags)
-
-        snr_values = [float(row.snr) for row in measurements if row.snr is not None and np.isfinite(row.snr)]
-
-        source_snr = float(np.median(snr_values)) if snr_values else None
+        stats = self._restoring_views.statistics.get((entry.catalog, entry.source_id)) if self._restoring_views else None
+        filters, flagged, source_snr = stats if stats is not None else source_statistics(measurements)
 
         candidate_score = candidate_scores.get((entry.catalog, entry.source_id))
 
@@ -88855,7 +88809,13 @@ class MainWindow(QMainWindow):
 
         return self._source_catalog_entries_cache
 
-    def _source_role(self, entry: CatalogStar) -> str:
+    def _source_role(self, entry: CatalogStar, report: ProcessingReport | None = None) -> str:
+
+        if report is not None:
+            self._ensure_source_lookup_caches(report)
+            transit_role = self._transit_source_roles.get(self._catalog_source_key(entry))
+            if transit_role:
+                return transit_role
 
         if entry.metadata.get("discover_candidate"):
 
@@ -88871,13 +88831,13 @@ class MainWindow(QMainWindow):
 
         return "Variable" if entry.is_variable else "Reference"
 
-    def _source_type_label(self, entry: CatalogStar) -> str:
+    def _source_type_label(self, entry: CatalogStar, report: ProcessingReport | None = None) -> str:
 
-        if entry.metadata.get("discover_candidate"):
-
+        role = self._source_role(entry, report)
+        if role == "Candidate":
             return str(entry.metadata.get("discover_type") or "candidate")
 
-        return self._source_role(entry).lower()
+        return role.lower()
 
     def _measurement_role(self, measurement: PhotometryMeasurement) -> str:
 
@@ -88893,7 +88853,7 @@ class MainWindow(QMainWindow):
 
         self._measurement_table.clearSelection()
 
-        self._measurement_table.setRowCount(0)
+        self._measurement_model.set_rows([])
 
     def _pending_measurement_row_count(self) -> int:
 
@@ -88903,6 +88863,8 @@ class MainWindow(QMainWindow):
 
             return 0
 
+        if self._restoring_views is not None and self._restoring_views.filters == self._measurement_view_filter():
+            return self._restoring_views.count
         return len(self._filtered_measurements())
 
     def _mark_measurement_table_pending(self) -> None:
@@ -88975,7 +88937,7 @@ class MainWindow(QMainWindow):
 
                 f"This will load {pending_rows:,} measurement row(s) into the Measurements table.\n\n"
 
-                "Large result sets can take time and may briefly block the UI. Continue?"
+                "Open the measurement rows for inspection?"
 
             ),
 
@@ -89022,80 +88984,49 @@ class MainWindow(QMainWindow):
         self._update_source_period_button_state()
 
     def _populate_measurement_table(self, report: ProcessingReport) -> None:
-
-        ordered_measurements = self._sorted_measurements(self._filtered_measurements())
-
+        views = self._restoring_views
+        if views and views.ordered_rows is not None and views.filters == self._measurement_view_filter():
+            ordered_measurements = views.ordered_rows
+        else:
+            ordered_measurements = self._sorted_measurements(self._filtered_measurements())
         self._displayed_measurements = ordered_measurements
-
         self._measurement_table_refresh_pending = False
-
-        self._measurement_table.setRowCount(len(ordered_measurements))
-
-        science_metadata = science_export_metadata_from_settings(self._settings) if self._settings is not None else None
-
-        for row_index, measurement in enumerate(ordered_measurements):
-
-            role = self._measurement_role(measurement)
-
-            time_text = measurement.observation_time.isoformat(sep=" ") if measurement.observation_time else "-"
-
-            flux_text = f"{measurement.flux:.2f}" if measurement.flux is not None else "-"
-
-            diff_text = f"{measurement.differential_magnitude:.4f}" if measurement.differential_magnitude is not None else "-"
-
-            diff_error_text = f"{measurement.differential_magnitude_error:.4f}" if measurement.differential_magnitude_error is not None else "-"
-
-            airmass = measurement_airmass(measurement, science_metadata)
-
-            airmass_text = f"{airmass:.3f}" if airmass is not None else "-"
-
-            quality_text = f"{measurement.quality_score:.2f}"
-
-            used_text = "No" if measurement.excluded_from_analysis else "Yes"
-
-            saturation_text = self._measurement_saturation_text(measurement)
-
-            values = [
-
-                time_text,
-
-                measurement.file_path.name,
-
-                measurement.source_name,
-
-                measurement.filter_name or "-",
-
-                role,
-
-                flux_text,
-
-                diff_text,
-
-                diff_error_text,
-
-                airmass_text,
-
-                quality_text,
-
-                used_text,
-
-                saturation_text,
-
-                " | ".join(measurement.flags) if measurement.flags else "OK",
-
-                measurement.catalog,
-
-            ]
-
-            for column_index, value in enumerate(values):
-
-                self._measurement_table.setItem(row_index, column_index, QTableWidgetItem(value))
-
+        metadata = science_export_metadata_from_settings(self._settings) if self._settings is not None else None
+        self._measurement_model.set_rows(ordered_measurements, metadata)
         self._update_measure_button_state()
+
+    def _measurement_row_values(self, measurement, science_metadata):
+        role = self._measurement_role(measurement)
+        time_text = measurement.observation_time.isoformat(sep=" ") if measurement.observation_time else "-"
+        flux_text = f"{measurement.flux:.2f}" if measurement.flux is not None else "-"
+        diff_text = f"{measurement.differential_magnitude:.4f}" if measurement.differential_magnitude is not None else "-"
+        diff_error_text = f"{measurement.differential_magnitude_error:.4f}" if measurement.differential_magnitude_error is not None else "-"
+        airmass = measurement_airmass(measurement, science_metadata)
+        airmass_text = f"{airmass:.3f}" if airmass is not None else "-"
+        quality_text = f"{measurement.quality_score:.2f}"
+        used_text = "No" if measurement.excluded_from_analysis else "Yes"
+        saturation_text = self._measurement_saturation_text(measurement)
+        return [
+            time_text,
+            measurement.file_path.name,
+            measurement.source_name,
+            measurement.filter_name or "-",
+            role,
+            flux_text,
+            diff_text,
+            diff_error_text,
+            airmass_text,
+            quality_text,
+            used_text,
+            saturation_text,
+            " | ".join(measurement.flags) if measurement.flags else "OK",
+            measurement.catalog,
+        ]
 
     def _populate_measurement_filter_options(self, report: ProcessingReport) -> None:
 
-        filters = sorted({measurement.filter_name or "-" for measurement in report.measurements})
+        filters = (self._restoring_views.index.bands if self._restoring_views else
+                   sorted({measurement.filter_name or "-" for measurement in report.measurements}))
 
         self._set_measurement_filter_options(filters)
 
@@ -89109,43 +89040,12 @@ class MainWindow(QMainWindow):
 
         self._measurement_filter_combo.addItem("All", "")
 
-        self._measurement_filter_combo.addItem("Overview", "overview")
-
-        overview_index = self._measurement_filter_combo.findData("overview")
-
-        if overview_index >= 0:
-
-            self._measurement_filter_combo.setItemData(
-
-                overview_index,
-
-                "Plot the selected target in every filter plus its comparison stars and check star (QC overview).",
-
-                Qt.ItemDataRole.ToolTipRole,
-
-            )
-
         for filter_name in filters:
 
             self._measurement_filter_combo.addItem(filter_name, filter_name)
 
-        # Overview is the default view. Preserve only an explicit band filter (e.g. V/B).
-        if current_filter and current_filter not in {"", "overview"}:
-
-            index = self._measurement_filter_combo.findData(current_filter)
-
-            if index >= 0:
-
-                self._measurement_filter_combo.setCurrentIndex(index)
-
-            elif overview_index >= 0:
-
-                self._measurement_filter_combo.setCurrentIndex(overview_index)
-
-        elif overview_index >= 0:
-
-            self._measurement_filter_combo.setCurrentIndex(overview_index)
-
+        index = self._measurement_filter_combo.findData(current_filter)
+        self._measurement_filter_combo.setCurrentIndex(max(0, index))
         self._measurement_filter_combo.blockSignals(False)
 
         self._update_workspace_active_object_label()
@@ -89420,65 +89320,8 @@ class MainWindow(QMainWindow):
 
             self._center_image_view_on_selected_source(show_status_message=False)
 
-    def _measurement_filter_magnitude(self, measurement: PhotometryMeasurement) -> float | None:
-
-        if measurement.calibrated_magnitude is not None:
-
-            return float(measurement.calibrated_magnitude)
-
-        if measurement.differential_magnitude is not None:
-
-            return float(measurement.differential_magnitude)
-
-        return None
-
-    def _measurement_filter_error(self, measurement: PhotometryMeasurement) -> float | None:
-
-        if measurement.calibrated_magnitude_error is not None:
-
-            return float(measurement.calibrated_magnitude_error)
-
-        if measurement.differential_magnitude_error is not None:
-
-            return float(measurement.differential_magnitude_error)
-
-        return None
-
     def _measurement_passes_light_curve_filters(self, measurement: PhotometryMeasurement) -> bool:
-
-        if self._saturation_frames_hidden() and measurement.is_saturated:
-
-            return False
-
-        settings = self._active_light_curve_filter_settings()
-
-        if settings is None:
-
-            return True
-
-        if settings.hide_excluded and measurement.excluded_from_analysis:
-
-            return False
-
-        error_value = self._measurement_filter_error(measurement)
-
-        if settings.max_error_enabled and error_value is not None and error_value > settings.max_error_magnitude:
-
-            return False
-
-        magnitude_value = self._measurement_filter_magnitude(measurement)
-
-        if settings.outlier_filter_enabled and magnitude_value is not None:
-
-            if settings.min_magnitude is not None and magnitude_value < settings.min_magnitude:
-
-                return False
-
-            if settings.max_magnitude is not None and magnitude_value > settings.max_magnitude:
-
-                return False
-
-        return True
+        return MeasurementViewFilter("", "", self._saturation_frames_hidden(), self._active_light_curve_filter_settings()).accepts(measurement)
 
     def _reset_measurement_filters(self) -> None:
 
@@ -89488,139 +89331,28 @@ class MainWindow(QMainWindow):
 
         self._light_curve_filter_enabled_checkbox.setChecked(False)
 
+    def _measurement_view_filter(self, *, overview=False):
+        search = "" if overview else self._active_results_search_text("measurement")
+        return MeasurementViewFilter(self._measurement_filter_combo.currentData() or "", search,
+                                     self._saturation_frames_hidden(), self._active_light_curve_filter_settings())
+
     def _filtered_measurements(self) -> list[object]:
-
-        report = self._current_processing_report
-
-        if report is None:
-
+        if self._current_processing_report is None:
             return []
-
-
-
-        source_filter = self._active_results_search_text("measurement")
-
-        selected_filter = self._measurement_filter_combo.currentData() or ""
-
-
-
-        filtered = []
-
-        for measurement in report.measurements:
-
-            if source_filter and source_filter not in measurement.source_name.lower():
-
-                continue
-
-            if selected_filter and selected_filter != "overview" and (measurement.filter_name or "-") != selected_filter:
-
-                continue
-
-            if not self._measurement_passes_light_curve_filters(measurement):
-
-                continue
-
-            filtered.append(measurement)
-
-        return filtered
+        accepts = self._measurement_view_filter().accepts
+        return [row for row in self._current_processing_report.measurements if accepts(row)]
 
     def _filtered_light_curves(self) -> list[LightCurveSeries]:
-
         report = self._current_processing_report
-
         if report is None:
-
             return []
-
-
-
-        visible_measurements = self._filtered_measurements()
-
-        visible_keys = {
-
-            (
-
-                measurement.source_id,
-
-                measurement.filter_name or "-",
-
-                measurement.file_path.name,
-
-                measurement.observation_time.isoformat(sep=" ") if measurement.observation_time else "-",
-
-            )
-
-            for measurement in visible_measurements
-
-            if not measurement.is_reference
-
-        }
-
-
-
-        filtered_series: list[LightCurveSeries] = []
-
-        for series in report.light_curves:
-
-            filtered_points = []
-
-            for point in series.points:
-
-                key = (
-
-                    series.source_id,
-
-                    series.filter_name,
-
-                    point.file_path.name,
-
-                    point.observation_time.isoformat(sep=" ") if point.observation_time else "-",
-
-                )
-
-                if key in visible_keys:
-
-                    filtered_points.append(point)
-
-            if filtered_points:
-
-                filtered_series.append(
-
-                    LightCurveSeries(
-
-                        object_name=series.object_name,
-
-                        source_id=series.source_id,
-
-                        source_name=series.source_name,
-
-                        filter_name=series.filter_name,
-
-                        points=filtered_points,
-
-                    )
-
-                )
-
-        return filtered_series
+        filters = self._measurement_view_filter()
+        if self._restoring_views is not None and self._restoring_views.filters == filters:
+            return self._restoring_views.curves
+        return filtered_curves(report, filters)[1]
 
     def _sorted_measurements(self, measurements: list[object]) -> list[object]:
-
-        return sorted(
-
-            measurements,
-
-            key=lambda item: (
-
-                item.observation_time or _MIN_UTC_DATETIME,
-
-                item.file_path.name,
-
-                item.source_name.lower(),
-
-            ),
-
-        )
+        return sorted(measurements, key=measurement_order_key)
 
     def _resolve_export_selection(self) -> tuple[list[object] | None, list[LightCurveSeries] | None, str | None]:
 
@@ -89726,7 +89458,7 @@ class MainWindow(QMainWindow):
 
 
 
-        measurement_row = self._measurement_table.currentRow()
+        measurement_row = self._measurement_table.currentIndex().row()
 
         if 0 <= measurement_row < len(self._displayed_measurements):
 
@@ -90512,6 +90244,10 @@ class MainWindow(QMainWindow):
 
     def _differential_training_key(self, entry: CatalogStar) -> str:
 
+        if self._restoring_views is not None:
+            key = self._restoring_views.training_keys.get((entry.catalog, entry.source_id))
+            if key is not None:
+                return key
         report = self._current_processing_report
 
         object_name = "" if report is None else report.object_name
@@ -90530,17 +90266,18 @@ class MainWindow(QMainWindow):
 
     def _differential_training_label_record(self, entry: CatalogStar):
 
+        if self._restoring_views is not None:
+            key = (entry.catalog, entry.source_id)
+            if key in self._restoring_views.labels:
+                return self._restoring_views.labels[key]
         return self._candidate_training_store.label_for_key(TRAINING_MODE_DIFFERENTIAL, self._differential_training_key(entry))
 
     def _differential_training_prediction(self, entry: CatalogStar) -> CandidatePrediction | None:
 
         key = self._differential_training_key(entry)
 
-        prediction = self._differential_training_predictions.get(key)
-
-        if prediction is not None:
-
-            return prediction
+        if key in self._differential_training_predictions:
+            return self._differential_training_predictions[key]
 
         measurements = self._differential_training_measurements(entry)
 
@@ -90650,7 +90387,7 @@ class MainWindow(QMainWindow):
 
             f"Catalog: {entry.catalog}",
 
-            f"Type: {self._source_role(entry)}",
+            f"Type: {self._source_role(entry, self._current_processing_report)}",
 
             f"Measurements: {len(measurements)}",
 
@@ -91140,13 +90877,13 @@ class MainWindow(QMainWindow):
 
         selected_filter = self._measurement_filter_combo.currentData() or ""
 
-        if selected_filter and selected_filter != "overview":
+        if selected_filter:
 
             return selected_filter
 
 
 
-        measurement_row = self._measurement_table.currentRow()
+        measurement_row = self._measurement_table.currentIndex().row()
 
         if 0 <= measurement_row < len(self._displayed_measurements):
 
@@ -91158,15 +90895,12 @@ class MainWindow(QMainWindow):
 
     def _is_overview_filter_selected(self) -> bool:
 
-        if not hasattr(self, "_measurement_filter_combo"):
+        # Across multiple bands, keep all the target's measurements and references visible.
+        return self._measurement_filter_combo.count() > 2 and not self._measurement_filter_combo.currentData()
 
-            return False
+    def _overview_measurements(self, target_id, preferred=()) -> list[object]:
 
-        return (self._measurement_filter_combo.currentData() or "") == "overview"
-
-    def _overview_measurements(self) -> list[object]:
-
-        """Measurements for Overview series assembly (all filters; ignore source-name search)."""
+        """Build the overview for the chosen observing band independently of the source-name search."""
 
         report = self._current_processing_report
 
@@ -91174,15 +90908,13 @@ class MainWindow(QMainWindow):
 
             return []
 
-        return [
-
-            measurement
-
-            for measurement in report.measurements
-
-            if self._measurement_passes_light_curve_filters(measurement)
-
-        ]
+        accepts = self._measurement_view_filter(overview=True).accepts
+        groups = self._source_measurement_map(report)
+        needed = {target_id, *preferred, *self._check_measurement_frame_index_cache}
+        for (_, source_id), rows in groups.items():
+            if source_id == target_id:
+                needed.update(str(comp).strip() for row in rows for comp in row.comparison_source_ids)
+        return [row for (_, source_id), rows in groups.items() if source_id in needed for row in rows if accepts(row)]
 
     def _overview_max_comparison_stars(self) -> int:
 
@@ -91190,12 +90922,12 @@ class MainWindow(QMainWindow):
 
         if settings is None:
 
-            return 8
+            return DEFAULT_COMPS_PER_SET
 
         return max(1, int(settings.nearby_reference_count))
 
     def _reference_layers_for_series(self, series: LightCurveSeries) -> list[object]:
-        measurements = [row for row in self._overview_measurements()
+        measurements = [row for row in self._overview_measurements(series.source_id)
                         if (row.filter_name or "unknown") == (series.filter_name or "unknown")]
         layers, _ = build_overview_light_curve_layers(
             measurements, series.source_id,
@@ -92934,10 +92666,14 @@ class MainWindow(QMainWindow):
             longitude_deg=settings.observing_site_longitude_deg,
             elevation_m=settings.observing_site_elevation_m,
             min_altitude_deg=settings.ephemeris_min_altitude_deg,
+            cache_dir=settings.cache_dir,
+            telescope_aperture_mm=settings.telescope_aperture_mm,
             aavso_api_token=str(getattr(settings, "aavso_api_token", "") or ""),
             parent=self,
         )
-        dialog.exec()
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.atlas_target is not None:
+            self._handle_app_mode_changed(AppMode.SKY_VIEW)
+            self._go_to_sky_view_search_result(dialog.atlas_target)
 
     def _open_scan_comps_dialog(self) -> None:
         if self._period_job_active():
@@ -93069,7 +92805,7 @@ class MainWindow(QMainWindow):
 
         context = self._comparison_fit_queue.pop(0)
 
-        comparison_count = 5 if settings is None else max(1, int(settings.nearby_reference_count))
+        comparison_count = DEFAULT_COMPS_PER_SET if settings is None else max(1, int(settings.nearby_reference_count))
 
         preferred_ids = list(context.target_measurements[0].comparison_source_ids) if context.target_measurements else []
 
@@ -95093,7 +94829,7 @@ class MainWindow(QMainWindow):
 
         rows = [] if entry is None else measurement_map.get((entry.catalog, entry.source_id), [])
 
-        lines = [f"Source: {source_name}", f"Catalog: {catalog_name}", f"Type: {self._source_role(entry) if entry is not None else '-'}", f"Measurements: {len(rows)}"]
+        lines = [f"Source: {source_name}", f"Catalog: {catalog_name}", f"Type: {self._source_role(entry, report) if entry is not None else '-'}", f"Measurements: {len(rows)}"]
 
         related_series = [series for series in report.light_curves if entry is not None and series.source_id == entry.source_id]
 
@@ -95243,7 +94979,7 @@ class MainWindow(QMainWindow):
 
             return
 
-        selected_row = self._measurement_table.currentRow()
+        selected_row = self._measurement_table.currentIndex().row()
 
         if report is None or selected_row < 0:
 
@@ -95401,7 +95137,63 @@ class MainWindow(QMainWindow):
 
         self._detail_output.setPlainText("\n".join(lines))
 
+    def _reset_transit_plot(self) -> None:
+        self._plot_view_report = None
+        self._plot_view_overrides.clear()
+        with QSignalBlocker(self._plot_view_combo):
+            self._plot_view_combo.setCurrentIndex(0)
+        self._plot_pages.setCurrentWidget(self._curve_page)
+        self._show_references_checkbox.show()
+        self._show_checks_checkbox.show()
+        self._transit_plot.clear()
+
+    def _change_target_plot_view(self) -> None:
+        self._sync_plot_view_context()
+        self._plot_view_overrides[frozenset(self._selected_source_keys())] = self._plot_view_combo.currentData()
+        self._plot_selected_series()
+
+    def _sync_plot_view_context(self) -> None:
+        context = self._current_processing_report or self._current_preview
+        if self._plot_view_report is not context:
+            self._plot_view_report = context
+            self._plot_view_overrides.clear()
+
     def _plot_selected_series(self) -> None:
+        self._sync_plot_view_context()
+        report = self._current_processing_report
+        source_keys = frozenset(self._selected_source_keys())
+        view = self._plot_view_overrides.get(source_keys)
+        if view is None:
+            is_planet = False
+            if report and source_keys:
+                self._ensure_source_lookup_caches(report)
+                is_planet = not source_keys.isdisjoint(self._transit_source_roles)
+            if self._current_preview and not report:
+                is_planet = any(entry.object_type == "exoplanet" and self._catalog_source_key(entry) in source_keys
+                                for entry in self._current_preview.candidate_sources)
+            view = "transit" if is_planet else "series"
+        with QSignalBlocker(self._plot_view_combo):
+            self._plot_view_combo.setCurrentIndex(self._plot_view_combo.findData(view))
+        transit = view == "transit"
+        if not transit and self._plot_pages.currentWidget() is self._transit_plot:
+            self._transit_plot.clear()
+        self._plot_pages.setCurrentWidget(self._transit_plot if transit else self._curve_page)
+        self._show_references_checkbox.setVisible(not transit)
+        self._show_checks_checkbox.setVisible(not transit)
+        if transit:
+            if report is None:
+                self._transit_plot.clear("Generate photometry for an image folder to see its transit results.")
+                return
+            band = self._measurement_filter_combo.currentData() or ""
+            original = self._snr_binning_original_measurements
+            rows = report.measurements
+            if original:
+                rows = [r for r in rows if self._snr_series_key(r.catalog, r.source_id, r.filter_name) not in original]
+                rows.extend(r for group in original.values() for r in group)
+            output = Path(self._root_path_input.text()).expanduser() / "Exports" / report.object_name / "Transits"
+            # clearSelection() can leave a current row; only highlighted targets restrict the transit list.
+            self._transit_plot.display(report, rows, self._settings, output, band, source_keys)
+            return
 
         self._update_fit_period_summary_label()
 
@@ -95517,7 +95309,7 @@ class MainWindow(QMainWindow):
 
             self._light_curve_widget.show_message(
 
-                "Overview Light Curve",
+                "Variable Star Light Curve",
 
                 "Select a target first.",
 
@@ -95531,15 +95323,16 @@ class MainWindow(QMainWindow):
 
             source_name = selected_series.source_name
 
+        preferred = self._overview_preferred_comparison_source_ids(source_id)
         layers, status_note = build_overview_light_curve_layers(
 
-            self._overview_measurements(),
+            self._overview_measurements(source_id, preferred),
 
             source_id,
 
             max_comparison_stars=self._overview_max_comparison_stars(),
 
-            preferred_comparison_source_ids=self._overview_preferred_comparison_source_ids(source_id),
+            preferred_comparison_source_ids=preferred,
 
         )
 
@@ -95556,7 +95349,7 @@ class MainWindow(QMainWindow):
 
             self._light_curve_widget.show_message(
 
-                "Overview Light Curve",
+                "Variable Star Light Curve",
 
                 status_note or "Select a target first.",
 
@@ -95582,7 +95375,7 @@ class MainWindow(QMainWindow):
 
             layers,
 
-            "Selected target has no valid Overview values for the selected light-curve axis.",
+            "This target has no valid values for the selected axis.",
 
             y_axis_mode=y_axis_mode,
 
@@ -95590,7 +95383,7 @@ class MainWindow(QMainWindow):
 
             status_note=status_note,
 
-            title=f"{title_name} Overview",
+            title=f"{title_name} (all filters)",
 
         )
 
@@ -95741,13 +95534,9 @@ class MainWindow(QMainWindow):
 
                 continue
 
-            self._measurement_table.setCurrentCell(row_index, 0)
-
-            item = self._measurement_table.item(row_index, 0)
-
-            if item is not None:
-
-                self._measurement_table.scrollToItem(item)
+            index = self._measurement_model.index(row_index, 0)
+            self._measurement_table.setCurrentIndex(index)
+            self._measurement_table.scrollTo(index)
 
             frame_index = self._image_frame_selector.findData(measurement_key)
 
@@ -97359,158 +97148,9 @@ class MainWindow(QMainWindow):
         if self._settings is None:
 
             return
-
-
-
-        restored_literature: dict[tuple[str, str], LiteraturePeriodResult | None] = {}
-
-        literature_cache = (self._settings.literature_period_cache or {}).get(report.object_name, {})
-
-        for cache_key, payload in literature_cache.items():
-
-            catalog, separator, source_id = cache_key.partition("|")
-
-            if not separator or not catalog or not source_id:
-
-                continue
-
-            if isinstance(payload, dict) and bool(payload.get("cached")):
-
-                restored_literature[(catalog, source_id)] = None
-
-            period_days = payload.get("period_days")
-
-            if not isinstance(period_days, (float, int)) or period_days <= 0:
-
-                continue
-
-            eclipse_duration_hours = payload.get("eclipse_duration_hours")
-
-            source_name = payload.get("source")
-
-            epoch_hjd = payload.get("epoch_hjd")
-
-            restored_literature[(catalog, source_id)] = LiteraturePeriodResult(
-
-                period_days=float(period_days),
-
-                eclipse_duration_hours=float(eclipse_duration_hours) if isinstance(eclipse_duration_hours, (float, int)) else None,
-
-                source=str(source_name) if isinstance(source_name, str) and source_name.strip() else "",
-
-                epoch_hjd=float(epoch_hjd) if isinstance(epoch_hjd, (float, int)) and float(epoch_hjd) > 0 else None,
-
-            )
-
-
-
-        restored_calculated: dict[tuple[str, str], FitPeriodInferenceResult | None] = {}
-
-        calculated_cache = (self._settings.calculated_period_cache or {}).get(report.object_name, {})
-
-        for cache_key, payload in calculated_cache.items():
-
-            source_id, separator, filter_name = cache_key.partition("|")
-
-            if not separator or not source_id or not filter_name:
-
-                continue
-
-            normalized_filter_name = str(filter_name).strip() or "unknown"
-
-            if isinstance(payload, dict) and bool(payload.get("cached")):
-
-                restored_calculated[(source_id, normalized_filter_name)] = None
-
-            period_hours = payload.get("period_hours")
-
-            if not isinstance(period_hours, (float, int)) or period_hours <= 0:
-
-                continue
-
-            periodic_harmonics = payload.get("periodic_harmonics")
-
-            eclipse_duration_hours = payload.get("eclipse_duration_hours")
-
-            method = payload.get("method")
-
-            fit_result = FitPeriodInferenceResult(
-
-                period_hours=float(period_hours),
-
-                periodic_harmonics=int(periodic_harmonics) if isinstance(periodic_harmonics, int) else None,
-
-                method=str(method) if isinstance(method, str) and method.strip() else "harmonic_fit",
-
-                eclipse_duration_hours=float(eclipse_duration_hours) if isinstance(eclipse_duration_hours, (float, int)) else None,
-
-            )
-
-            series = next(
-
-                (
-
-                    item
-
-                    for item in report.light_curves
-
-                    if item.source_id == source_id and (item.filter_name or "unknown") == normalized_filter_name
-
-                ),
-
-                None,
-
-            )
-
-            if series is not None and period_result_hits_search_edge(series, fit_result):
-
-                restored_calculated[(source_id, normalized_filter_name)] = None
-
-                continue
-
-            restored_calculated[(source_id, normalized_filter_name)] = fit_result
-
-
-
-        self._literature_period_results = restored_literature
-
-        self._calculated_period_results = restored_calculated
-
-        restored_comparison_fit_keys: set[tuple[str, str]] = set()
-
-        restored_manual_override_keys: set[tuple[str, str]] = set()
-
-        for cache_key, payload in calculated_cache.items():
-
-            source_id, separator, filter_name = cache_key.partition("|")
-
-            if not separator or not source_id or not filter_name or not isinstance(payload, dict):
-
-                continue
-
-            normalized_filter_name = str(filter_name).strip() or "unknown"
-
-            origin = str(payload.get("origin", "")).strip().lower()
-
-            series_key = (source_id, str(filter_name).strip() or "unknown")
-
-            if origin == "comparison_fit":
-
-                restored_comparison_fit_keys.add(series_key)
-
-            elif origin == "manual_override":
-
-                restored_manual_override_keys.add(series_key)
-
-            elif isinstance(payload.get("comparison_source_ids"), list):
-
-                restored_comparison_fit_keys.add(series_key)
-
-        self._comparison_fit_cached_series_keys = restored_comparison_fit_keys
-
-        self._manual_period_override_series_keys = restored_manual_override_keys
-
-        self._restore_cached_comparison_fit_series(report, calculated_cache)
+        periods = self._restoring_views.periods if self._restoring_views else restore_period_results(report, self._settings)
+        (self._literature_period_results, self._calculated_period_results,
+         self._comparison_fit_cached_series_keys, self._manual_period_override_series_keys) = periods
 
     def _persist_period_result_cache(self) -> None:
 
@@ -97652,190 +97292,8 @@ class MainWindow(QMainWindow):
 
         return []
 
-    def _restore_cached_comparison_fit_series(
-
-        self,
-
-        report: ProcessingReport,
-
-        calculated_cache: dict[str, dict[str, object]],
-
-    ) -> None:
-
-        for cache_key, payload in calculated_cache.items():
-
-            source_id, separator, filter_name = cache_key.partition("|")
-
-            if not separator or not source_id or not filter_name or not isinstance(payload, dict):
-
-                continue
-
-            normalized_filter_name = str(filter_name).strip() or "unknown"
-
-            origin = str(payload.get("origin", "")).strip().lower()
-
-            comparison_source_ids = payload.get("comparison_source_ids")
-
-            if not isinstance(comparison_source_ids, list):
-
-                continue
-
-            resolved_comparison_ids = [
-
-                str(source_id_value).strip()
-
-                for source_id_value in comparison_source_ids
-
-                if isinstance(source_id_value, str) and str(source_id_value).strip()
-
-            ]
-
-            if not resolved_comparison_ids:
-
-                continue
-
-            if origin not in {"comparison_fit", ""}:
-
-                continue
-
-
-
-            target_measurements = [
-
-                measurement
-
-                for measurement in report.measurements
-
-                if not measurement.is_reference and measurement.source_id == source_id and (measurement.filter_name or "unknown") == normalized_filter_name
-
-            ]
-
-            reference_measurements = [
-
-                measurement
-
-                for measurement in report.measurements
-
-                if measurement.is_reference and (measurement.filter_name or "unknown") == normalized_filter_name
-
-            ]
-
-            if len(target_measurements) < 2 or not reference_measurements:
-
-                continue
-
-
-
-            comparison_name_lookup = {measurement.source_id: measurement.source_name for measurement in reference_measurements}
-
-            seeded_target_measurements = [
-
-                replace(
-
-                    measurement,
-
-                    requested_comparison_source_ids=list(resolved_comparison_ids),
-                    comparison_source_ids=list(resolved_comparison_ids),
-
-                    comparison_source_names=[comparison_name_lookup.get(item, item) for item in resolved_comparison_ids],
-
-                )
-
-                for measurement in target_measurements
-
-            ]
-
-            updated_measurements = apply_differential_photometry(
-
-                seeded_target_measurements + list(reference_measurements),
-
-                nearby_reference_count=max(1, len(resolved_comparison_ids)),
-
-            )
-
-            updated_measurements = apply_measurement_quality_analysis(updated_measurements)
-
-
-
-            target_lookup = {
-
-                self._measurement_key(measurement): measurement
-
-                for measurement in updated_measurements
-
-                if not measurement.is_reference and measurement.source_id == source_id and (measurement.filter_name or "unknown") == normalized_filter_name
-
-            }
-
-            report.measurements = [
-
-                target_lookup.get(self._measurement_key(measurement), measurement)
-
-                if not measurement.is_reference and measurement.source_id == source_id and (measurement.filter_name or "unknown") == normalized_filter_name
-
-                else measurement
-
-                for measurement in report.measurements
-
-            ]
-
-
-
-            restored_series = next(
-
-                (
-
-                    series
-
-                    for series in build_light_curve_series(updated_measurements)
-
-                    if series.source_id == source_id and (series.filter_name or "unknown") == normalized_filter_name
-
-                ),
-
-                None,
-
-            )
-
-            if restored_series is None:
-
-                continue
-
-
-
-            series_replaced = False
-
-            updated_series: list[LightCurveSeries] = []
-
-            for series in report.light_curves:
-
-                if series.source_id == source_id and (series.filter_name or "unknown") == normalized_filter_name:
-
-                    updated_series.append(restored_series)
-
-                    series_replaced = True
-
-                else:
-
-                    updated_series.append(series)
-
-            if not series_replaced:
-
-                updated_series.append(restored_series)
-
-            report.light_curves = updated_series
-
-        self._refresh_report_transformations(report)
-
     def _refresh_report_transformations(self, report: ProcessingReport) -> None:
-        settings = self._settings
-        if settings is None or not (settings.transformation_enabled or any(row.transformation for row in report.measurements)):
-            return
-        from photometry_app.core.transformation import apply_transformations
-        radii = {row.file_path: report.field_catalog.radius_deg for row in report.measurements} if report.field_catalog else None
-        report.measurements = apply_transformations(report.measurements, settings, field_radii=radii)
-        report.light_curves = build_light_curve_series(report.measurements)
-        report.transformation_profiles = [p for p in settings.transformation_profiles if p.get("id") == settings.transformation_profile_id]
+        refresh_report_transformations(report, self._settings)
 
     def _build_equatorial_grid_overlays(
 
@@ -99713,7 +99171,7 @@ class MainWindow(QMainWindow):
 
     def _selected_measurement_row(self) -> PhotometryMeasurement | None:
 
-        selected_row = self._measurement_table.currentRow()
+        selected_row = self._measurement_table.currentIndex().row()
 
         if 0 <= selected_row < len(self._displayed_measurements):
 
@@ -99817,9 +99275,10 @@ class MainWindow(QMainWindow):
 
             self._populate_source_table(report)
 
-        self._populate_series_selector(self._filtered_light_curves())
-
-        self._sync_series_selector_to_selected_source()
+        self._stop_image_blink_playback()
+        with QSignalBlocker(self._series_selector):
+            self._populate_series_selector(self._filtered_light_curves())
+            self._sync_series_selector_to_selected_source()
 
         self._update_measure_button_state()
 
@@ -99901,15 +99360,10 @@ class MainWindow(QMainWindow):
 
             return []
 
-        rows = [
-
-            measurement
-
-            for measurement in self._filtered_measurements()
-
-            if measurement.is_variable and measurement.source_id == series.source_id and (measurement.filter_name or "unknown") == series.filter_name
-
-        ]
+        accepts = self._measurement_view_filter().accepts
+        rows = [row for (_, source_id), group in self._source_measurement_map(report).items()
+                if source_id == series.source_id for row in group
+                if row.is_variable and (row.filter_name or "unknown") == series.filter_name and accepts(row)]
 
         ordered_rows = sorted(rows, key=lambda item: (item.observation_time or _MIN_UTC_DATETIME, item.file_path.name))
 
@@ -100435,19 +99889,7 @@ class MainWindow(QMainWindow):
 
         return files[file_row].path
 
-    def _measurement_key(self, measurement: PhotometryMeasurement) -> tuple[str, str, str, str]:
-
-        return (
-
-            measurement.source_id,
-
-            measurement.filter_name or "-",
-
-            measurement.file_path.name,
-
-            measurement.observation_time.isoformat(sep=" ") if measurement.observation_time else "-",
-
-        )
+    _measurement_key = staticmethod(measurement_key)
 
     def _image_context_key(
 

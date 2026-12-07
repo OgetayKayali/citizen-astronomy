@@ -60,6 +60,7 @@ from photometry_app.core.models import (
     ManualSourceRole,
 
     ObjectPhotometryMode,
+    ObjectScanSummary,
 
     PhotometryMeasurement,
 
@@ -88,6 +89,7 @@ from photometry_app.core.models import (
 from photometry_app.core.photometry import measure_manual_sources, measure_targets, resolve_aperture_profile
 
 from photometry_app.core.scanner import scan_fits_tree
+from photometry_app.core.transit_catalog import field_transits
 
 from photometry_app.core.settings import (
     AppSettings,
@@ -642,9 +644,10 @@ class PhotometryPipeline:
             gaia_max_magnitude=settings.reference_star_max_magnitude,
         )
 
+        field_catalog.exoplanets = field_transits(field_catalog, settings.cache_dir)
         total_variable_stars_found = len(field_catalog.variable_stars)
         if first_solved_frame_only:
-            candidates = sorted(_stars_on_detector(field_catalog.variable_stars, representative_field), key=lambda star: star.name.casefold())
+            candidates = sorted(_stars_on_detector(field_catalog.variable_stars + field_catalog.exoplanets, representative_field), key=lambda star: star.name.casefold())
             return VariableSelectionPreview(
                 object_name=object_name,
                 total_variable_stars_found=total_variable_stars_found,
@@ -653,7 +656,7 @@ class PhotometryPipeline:
                 variable_star_limit_value=settings.variable_star_limit_value,
                 variable_star_designation_filters=settings.variable_star_designation_filters,
                 candidate_sources=candidates,
-                notes=[] if candidates else ["No catalog variable stars fall inside the solved image."],
+                notes=[] if candidates else ["No catalog targets fall inside the solved image."],
             )
 
         eligible_variable_stars = filter_variable_stars(field_catalog.variable_stars, settings.variable_star_designation_filters)
@@ -838,6 +841,8 @@ class PhotometryPipeline:
 
         *,
         selected_targets_only: bool = False,
+        transits_only: bool = False,
+        scanned_object: ObjectScanSummary | None = None,
 
     ) -> ProcessingReport:
 
@@ -849,17 +854,19 @@ class PhotometryPipeline:
 
         settings = settings_override if settings_override is not None else AppSettings.from_root(root_path)
 
-        report = self.scan_workspace(root_path)
-
-        summary = next((item for item in report.object_summaries if item.object_name == object_name), None)
-
+        summary = scanned_object
         if summary is None:
-
+            report = self.scan_workspace(root_path)
+            summary = next((item for item in report.object_summaries if item.object_name == object_name), None)
+        if summary is None or summary.object_name != object_name:
             raise ValueError(f"Object folder '{object_name}' was not found under Files.")
-
-
-
         _emit_progress(progress_callback, f"Starting processing for {object_name}.")
+
+        if transits_only:
+            from photometry_app.core.observation_map import frame_type_is_calibration
+            summary = replace(summary, files=[f for f in summary.files if not frame_type_is_calibration(f.metadata.frame_type)])
+            if not summary.files:
+                raise ValueError("This folder contains calibration frames. Choose the folder with the images of the star.")
 
         _emit_progress(progress_callback, f"Found {len(summary.files)} file(s) queued for analysis.")
 
@@ -874,7 +881,8 @@ class PhotometryPipeline:
         run_log_path = settings.cache_dir / "runs" / f"{summary.object_name}.jsonl"
 
         manual_config = manual_config_override if manual_config_override is not None else self._manual_config_for_object(settings, object_name)
-
+        if transits_only:
+            manual_config = None
         using_manual_mode = _manual_config_ready_for_processing(manual_config)
 
         auto_manual_config = manual_config if _manual_config_ready_for_auto_append(manual_config) else None
@@ -967,6 +975,7 @@ class PhotometryPipeline:
                 progress_callback,
                 aavso_chart_id=settings.aavso_chart_id,
                 gaia_max_magnitude=settings.reference_star_max_magnitude,
+                transits_only=transits_only,
             )
 
         except PipelineCancelled:
@@ -1008,11 +1017,10 @@ class PhotometryPipeline:
 
 
 
+        field_catalog.exoplanets = field_transits(field_catalog, settings.cache_dir)
         total_variable_stars_found = len(field_catalog.variable_stars)
-
-        eligible_variable_stars = filter_variable_stars(field_catalog.variable_stars, settings.variable_star_designation_filters)
-
-        explicit_source_keys = set((settings.selected_catalog_source_ids or {}).get(object_name, []))
+        eligible_variable_stars = [] if transits_only else filter_variable_stars(field_catalog.variable_stars, settings.variable_star_designation_filters)
+        explicit_source_keys = set() if transits_only else set((settings.selected_catalog_source_ids or {}).get(object_name, []))
 
         variable_candidates = field_catalog.variable_stars if selected_targets_only else eligible_variable_stars
         selected_variable_stars = [entry for entry in variable_candidates if _catalog_source_key(entry) in explicit_source_keys]
@@ -1069,7 +1077,7 @@ class PhotometryPipeline:
 
             selected_exoplanets = list(field_catalog.exoplanets)
 
-        if not selected_targets_only:
+        if not selected_targets_only and not transits_only:
             selected_variable_stars, folder_match_notes = _ensure_object_folder_variable_stars(
                 selected_variable_stars, field_catalog.variable_stars, object_name,
                 name_hints=_object_target_name_hints(object_name, summary.files),
@@ -1095,6 +1103,26 @@ class PhotometryPipeline:
         )
 
         automatic_variable_stars = list(selected_variable_stars)
+        measured_hosts = {}
+        if not using_manual_mode:
+            from astropy.coordinates import SkyCoord
+            positions = SkyCoord([s.ra_deg for s in selected_variable_stars],
+                                 [s.dec_deg for s in selected_variable_stars], unit="deg")
+            for planet in _stars_on_detector([p for p in selected_exoplanets if p.metadata.get("transit_parameters")],
+                                             representative_field, settings):
+                host = planet.metadata["host_name"]
+                if host not in measured_hosts:
+                    # An existing measured VSX target may be this same host.
+                    host_coord = SkyCoord(planet.ra_deg, planet.dec_deg, unit="deg")
+                    matches = np.flatnonzero(host_coord.separation(positions).arcsec < 1)
+                    if len(matches) == 1:
+                        target = selected_variable_stars[matches[0]]
+                    else:
+                        target = replace(planet, is_variable=True)
+                        automatic_variable_stars.append(target)
+                    measured_hosts[host] = target
+                planet.metadata["measured_source_id"] = measured_hosts[host].source_id
+                planet.metadata["measured_source_catalog"] = measured_hosts[host].catalog
 
         manual_variable_entries: list[CatalogStar] = []
 
@@ -1226,6 +1254,7 @@ class PhotometryPipeline:
         if (
             not eligible_variable_stars
             and not selected_variable_stars
+            and not measured_hosts
             and not using_manual_mode
             and auto_manual_config is None
         ):
@@ -1237,6 +1266,11 @@ class PhotometryPipeline:
             else:
 
                 empty_note = "No variable stars matched the current designation filter in the solved field."
+
+            if transits_only:
+                empty_note = "No known transiting planet with a published prediction was found on the detector."
+                if any(p.metadata.get("transiting") for p in _stars_on_detector(selected_exoplanets, representative_field, settings)):
+                    empty_note = "A known transiting planet is in these images, but its published timing or orbit is incomplete."
 
             notes.append(empty_note)
 
@@ -1390,7 +1424,8 @@ class PhotometryPipeline:
 
         measurable_files = [(file_result, solve_result) for file_result, solve_result in solved_results if solve_result.solved_field is not None]
 
-        variable_source_ids = [item.source_id for item in selected_field_catalog.variable_stars]
+        variable_source_ids = sorted({item.source_id for item in selected_field_catalog.variable_stars}
+                                     | {target.source_id for target in measured_hosts.values()})
 
         reference_source_ids = [item.source_id for item in reference_stars]
 
@@ -1641,6 +1676,16 @@ class PhotometryPipeline:
 
         light_curves = build_light_curve_series(measurements)
 
+        transit_reports = []
+        if measured_hosts:
+            from photometry_app.core.transit_report import make_transit_reports
+            def check_transit_cancel():
+                if cancel_requested and cancel_requested():
+                    raise PipelineCancelled("Transit analysis was stopped.")
+            transit_reports = make_transit_reports(selected_exoplanets, measurements, settings,
+                root_path / "Exports" / summary.object_name / "Transits", progress_callback, check_transit_cancel)
+            notes.extend(f"{item['name']} · {item['message']}" for item in transit_reports)
+
         _emit_progress(progress_callback, f"Completed processing: {len(light_curves)} light curve(s) generated.")
 
 
@@ -1668,6 +1713,7 @@ class PhotometryPipeline:
             measurements=measurements,
 
             light_curves=light_curves,
+            transit_reports=transit_reports,
 
             notes=_deduplicate(notes),
 
@@ -2519,6 +2565,7 @@ class PhotometryPipeline:
         aavso_chart_id: str | None = None,
 
         gaia_max_magnitude: float | None = None,
+        transits_only: bool = False,
 
     ) -> FieldCatalog:
 
@@ -2581,7 +2628,7 @@ class PhotometryPipeline:
 
                 best_field = solved_field
 
-            if catalog.variable_stars:
+            if catalog.variable_stars or (transits_only and catalog.gaia_stars):
 
                 break
 
@@ -3904,6 +3951,9 @@ def _processing_report_cache_inputs(
         },
         "aavso_chart_id": settings.aavso_chart_id,
         "ensemble_version": 2,
+        "transit_report": [1, settings.observing_site_latitude_deg, settings.observing_site_longitude_deg,
+                           settings.observing_site_elevation_m, settings.observation_timezone, settings.theme,
+                           settings.custom_theme_colors, settings.observer_name, settings.site_name],
         "photometry_settings_signature": _photometry_settings_signature(settings, manual_config),
     }
 

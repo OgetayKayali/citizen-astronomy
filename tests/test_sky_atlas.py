@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import requests
 from astropy.table import Table
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import QApplication
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import QApplication
 from photometry_app.core.sky_atlas import (
     SKY_ATLAS_DEEP_SKY_CATALOG_NAMES,
     SkyAtlasCatalogCancelled,
+    SkyAtlasStarCatalogError,
     SkyAtlasObject,
     _barnard_object_from_row,
     _hash_pn_object_from_row,
@@ -26,6 +28,7 @@ from photometry_app.core.sky_atlas import (
     filter_sky_atlas_objects_by_deep_sky_catalogs,
     format_sky_atlas_search_result_title,
     load_local_sky_atlas_objects,
+    load_sky_atlas_objects,
     load_scientific_sky_atlas_star_objects,
     load_sky_atlas_deep_sky_objects,
     load_sky_atlas_search_objects,
@@ -36,6 +39,27 @@ from photometry_app.ui.sky_atlas_settings_dialog import SkyAtlasDisplaySettings,
 
 
 class SkyAtlasCatalogCacheTest(unittest.TestCase):
+    def test_first_run_retries_hipparcos_mirror_and_reopens_offline(self) -> None:
+        table = Table({"HIP": [12345], "RAICRS": [20.0], "DEICRS": [4.0], "Vmag": [5.0]})
+        with tempfile.TemporaryDirectory() as directory, patch("photometry_app.core.sky_atlas.Vizier") as clients:
+            root = Path(directory)
+            clients.return_value.query_constraints.side_effect = [requests.HTTPError("404"), [table]]
+            options = dict(maximum_scientific_magnitude=6.5, enabled_deep_sky_catalogs=set())
+            loaded = load_sky_atlas_objects(root, download_if_missing=True, **options)
+            self.assertTrue(any(item.catalog == "Hipparcos" for item in loaded))
+            self.assertEqual(len({call.kwargs["vizier_server"] for call in clients.call_args_list}), 2)
+            clients.reset_mock()
+            self.assertEqual(load_sky_atlas_objects(root, **options), loaded)
+            clients.assert_not_called()
+
+    def test_failed_first_run_reports_mirror_errors_without_caching_an_empty_catalog(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, patch("photometry_app.core.sky_atlas.Vizier") as clients:
+            root = Path(directory)
+            clients.return_value.query_constraints.side_effect = [requests.HTTPError("404"), []]
+            with self.assertRaisesRegex(SkyAtlasStarCatalogError, "Hipparcos.*404.*empty response"):
+                load_sky_atlas_objects(root, download_if_missing=True, enabled_deep_sky_catalogs=set())
+            self.assertFalse(list((root / "sky-atlas").glob("hipparcos*.json")))
+
     def test_packaged_objects_prefer_common_name_over_prefixed_catalog_label(self) -> None:
         objects = load_local_sky_atlas_objects()
 

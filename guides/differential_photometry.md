@@ -8,6 +8,20 @@ CAst turns an image sequence into a reviewable measurement workspace. It can ide
 
 The automation is a starting point, not a black box. You can inspect the source frame behind a point, change comparison stars, place apertures manually, review rejected measurements, and trace every exported result back to its inputs.
 
+## Find an exoplanet transit
+
+Use **Open** in Differential Photometry, choose your image folder, and generate the light curves. Select a known planet or its measured host in **Source Results** to open **Exoplanet**. Each transit fit uses the host’s measured brightness relative to comparison stars in your images. Choose **Variable Star** beside **Filter** to inspect those brightness measurements directly. CAst remembers your choice for that selection while its results are open. To browse every transit report for a band, clear the source selection and choose **Exoplanet**.
+
+In **Source Results**, **exoplanet host** identifies the star whose brightness CAst measured. For example, selecting HAT-P-32 opens the transit plot for its planet HAT-P-32b. Use **Zoom** to drag a box around the dip, **Pan** to move along the observation, and **Home** to restore the full view.
+
+The shaded region shows the part of the predicted transit covered by your images. Dotted lines mark the predicted start, midpoint, and end when they fall within your observing run. The dashed curve shows the catalog prediction and the solid curve shows the fit to your images. The lower panel shows the difference between each measurement and the model. The summary below the plots gives the measured light loss, timing offset, and scatter, or explains why CAst could only show the prediction.
+
+The **X-axis** selector starts on **Time (UTC)** so you can read when the dip happened. Choose **Orbital phase** to see where each exposure falls in the planet’s orbit. Phase zero marks the predicted midpoint. Both views use the same measurements and fit.
+
+Choose **Report details** for the precise midpoint and uncertainty, planet-to-star radius ratio, fit diagnostics, and observing equipment. **Open report folder** opens the UTC and orbital-phase PNGs, the UTC PDF with details on its second page, the exposure table, and the fit data.
+
+CAst uses ExoClock predictions and can also use NASA Archive planets with a documented timing standard and orbit. For clear exposures it uses a broad optical approximation for the star’s limb darkening. If the site is missing from both the images and CAst settings, the report records an Earth-center timing approximation. [ExoClock catalog](https://www.exoclock.space/database/planets) · [Stellar limb-darkening coefficients](https://doi.org/10.26093/cds/vizier.35290075) · [Transit timing conventions](https://doi.org/10.1086/655938)
+
 ---
 
 ## What makes this mode useful
@@ -233,10 +247,10 @@ Use **Process Default** for a first pass. Use **Process Selected** when you alre
 
 After Generate, the workspace normally opens with:
 
-- **Filter: Overview**
+- **Filter** set to **All** and the plot view chosen for the selected target
 - Y axis **Standard Magnitude**
 
-Overview is a quality-control view. It shows the selected target across filters together with comparison and check stars. Individual filter views also show their corresponding reference stars by default: selecting R shows the target and references measured in R. Use **Show references** and **Show check**, beside **Filter**, to hide or show the comparison stars and the check star on the light curve without changing the photometry. The check star is also marked on the image with a blue circle and square, separate from the gold comparison circles and the green target circle. Both switches apply to Overview and stay in their chosen state when switching filters. Single-filter fitting and folding remain available with references visible.
+**Variable Star** plots the target with its comparison stars (two by default) and its check star when available. **Show references** and **Show check** control which stars appear. With **All** selected, a multiband observation shows the bands together. Select one band to fit or fold its light curve with the comparison stars still visible. On the image, gold circles mark comparison stars, a green circle marks the target, and a blue circle and square mark the check star.
 
 ### Results tabs
 
@@ -281,7 +295,7 @@ After **Remove**, the button returns to **Select**.
 
 Open **Settings → Light Curve** for axes, fit mode, inference method, phase controls, grid, valid-only display, and aperture-tracking options.
 
-> **Screenshot needed:** Complete Differential Photometry workspace with Source Results, annotated image, Overview, and Work Log visible.
+> **Screenshot needed:** Complete Differential Photometry workspace with Source Results, annotated image, Variable Star plot, and Work Log visible.
 
 ## 7. Select and inspect a target
 
@@ -292,7 +306,7 @@ Open **Settings → Light Curve** for axes, fit mode, inference method, phase co
 5. Change the frame selector or use **Blink** to inspect motion, clouds, tracking, or saturation across the sequence.
 6. Click or navigate to a light-curve point and compare it with the corresponding frame and measurement detail.
 
-Comparison stars used by the target remain connected to the result and appear as comparison rows. In Overview, keep the target, comparisons, and check star visible long enough to decide whether a trend is astrophysical or shared by the field.
+Comparison stars used by the target remain connected to the result and appear as comparison rows. In **Variable Star**, keep the target, comparisons, and check star visible long enough to decide whether a trend is astrophysical or shared by the field.
 
 Right-click a Source Results row for available catalog actions such as **Simbad**, **VSX**, **CDS**, and **Gaia**. Period pull/calculate and **Change Name...** actions are also available where applicable.
 
@@ -448,6 +462,14 @@ A flat sequence near zero is consistent with the adopted ephemeris. A slope indi
 
 Click **Ephemeris** to inspect event visibility without first opening an image sequence. Site coordinates and minimum altitude come from **Settings → Open Settings → Setup**.
 
+On **Variable stars**, search for a star by name, then click **Open in Sky Atlas** to center the map on its catalog coordinates.
+
+Open **Exoplanet transits** to see predictions for the rest of today and tonight at your site. Choose **3 nights** or **7 nights** to look further ahead. The list shows local times when the star is above your minimum altitude and the Sun is at least 12° below the horizon. **Full transit** means you can follow the event from its beginning to its end. Allow extra time on either side to measure the star at its usual brightness.
+
+**Light lost (R)** is the expected percentage drop in red light. For example, a 2% dip takes the star from 100% to 98% of its usual brightness. Select a row for the host star’s coordinates and transit timing. Choose **Open in Sky Atlas** to center the map on that star.
+
+**Suggested telescope diameter** is ExoClock’s estimate of the smallest main lens or mirror that can measure the dip. Select a row to compare that estimate with the telescope diameter saved in Setup. Sky conditions, filter and exposure time also affect what you can measure. If you know your scatter per exposure on a star of similar brightness using the same filter, enter it to compare it with the dip. [ExoClock catalog](https://www.exoclock.space/database/planets)
+
 Use this before observing to decide when a predicted eclipse, transit, maximum, or minimum is observable from the configured site.
 
 **Light Curve** downloads other observers' AAVSO photometry, the same source as **Pull AAVSO…** in O-C. CAst folds those magnitudes on the VSX period and reference epoch, fits a smooth periodic curve, and draws it on the **Light curve** tab. Drag to pan and scroll to zoom, as on a measured light curve. The horizontal axis is epoch. A marker shows the current epoch, and the curve to the right of that marker is the expected future light curve, cycle by cycle.
@@ -510,7 +532,7 @@ Open **Setup** and enter observing-site latitude, longitude, and elevation. CAst
 ### Quality-control sequence
 
 1. Generate the reduction.
-2. Select **Overview**.
+2. Select **Variable Star**.
 3. Use **Standard Magnitude** when a valid band-matched zero point exists.
 4. Inspect target, comparisons, check star, exclusions, filters, and suspicious frames.
 5. Select the source row or rows to export.
@@ -1075,7 +1097,7 @@ where \(z\) is zenith distance. This simple geometric form becomes less reliable
 
 ## The light curve follows the comparisons
 
-- Inspect Overview.
+- Inspect the **Variable Star** plot with **Show references** enabled.
 - Check clouds, gradients, meridian flip, focus, and alignment.
 - Use Scan Comps.
 - Add a check star.

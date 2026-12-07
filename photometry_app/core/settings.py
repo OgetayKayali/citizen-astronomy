@@ -21,6 +21,7 @@ from photometry_app.assistant.providers import PROVIDER_IDS as AI_PROVIDER_IDS
 from photometry_app.assistant.providers import REASONING_EFFORT_DEFAULT as DEFAULT_AI_REASONING_EFFORT
 from photometry_app.assistant.providers import normalize_provider_id, normalize_reasoning_effort
 from photometry_app.core.target_markers import coerce_asteroid_visual_marker_style
+from photometry_app.core.scan_comps import DEFAULT_COMPS_PER_SET
 from photometry_app.core.models import (
 
     AppMode,
@@ -1725,7 +1726,7 @@ def _settings_from_payload(payload: dict[str, object], config_path: Path, use_la
 
         assume_aligned_images=bool(payload.get("assume_aligned_images", False)),
 
-        nearby_reference_count=max(1, int(payload.get("nearby_reference_count", 5))),
+        nearby_reference_count=max(1, int(payload.get("nearby_reference_count", DEFAULT_COMPS_PER_SET))),
 
         photometry_aperture_mode=photometry_aperture_mode,
 

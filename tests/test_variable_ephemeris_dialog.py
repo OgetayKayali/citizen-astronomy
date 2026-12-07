@@ -110,6 +110,7 @@ class VariableEphemerisDialogTests(unittest.TestCase):
         dialog = VariableEphemerisDialog(timezone_name="America/New_York")
         dialog._handle_lookup_completed(forecast)
         self.assertEqual(dialog._star_name_label.text(), "RR Lyr")
+        self.assertEqual(dialog._coordinates_label.text(), "19:25:27.91 +42:47:03.70")
         self.assertEqual(dialog._star_type_label.text(), "RRAB/BL")
         self.assertIn("1 d", dialog._period_label.text())
         self.assertGreater(dialog._events_table.rowCount(), 0)
@@ -122,6 +123,32 @@ class VariableEphemerisDialogTests(unittest.TestCase):
         self.assertTrue(dialog._verdict_label.text())
         self.assertFalse(dialog._events_table.item(0, 0).background().color().alpha() == 0)
         dialog.close()
+
+    def test_atlas_opens_the_latest_resolved_star_even_without_a_period(self) -> None:
+        dialog = VariableEphemerisDialog()
+        self.assertTrue(dialog._atlas_button.isHidden())
+        first = _dialog_star(period_days=1.0, epoch_hjd=2461041.5)
+        dialog._handle_lookup_completed(compute_variable_ephemeris(first, timezone_name="UTC"))
+        self.assertFalse(dialog._atlas_button.isHidden())
+        dialog._name_input.setText("another star")
+        with patch("photometry_app.ui.variable_ephemeris_dialog.VariableEphemerisWorker.start"):
+            dialog._handle_search_clicked()
+        self.assertFalse(dialog._atlas_button.isEnabled())
+        dialog._atlas_button.click()
+        self.assertIsNone(dialog.atlas_target)
+        dialog._handle_lookup_failed("No match")
+        dialog._stop_worker()
+        dialog._handle_worker_finished()
+        self.assertTrue(dialog._atlas_button.isHidden())
+        second = replace(first, name="Observed variable", ra_deg=12.345678, dec_deg=-45.678912,
+                         period_days=None, epoch_hjd=None, source="VSX")
+        dialog._handle_lookup_completed(compute_variable_ephemeris(second, timezone_name="UTC"))
+        self.assertFalse(dialog._pull_light_curve_button.isEnabled())
+        dialog._atlas_button.click()
+        self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
+        target = dialog.atlas_target
+        self.assertEqual((target.name, target.ra_deg, target.dec_deg, target.catalog),
+                         (second.name, second.ra_deg, second.dec_deg, second.source))
 
     def test_night_rows_are_darker_than_day_rows(self) -> None:
         star = VsxEphemerisStar(
@@ -165,6 +192,7 @@ class VariableEphemerisDialogTests(unittest.TestCase):
         dialog = VariableEphemerisDialog(timezone_name="UTC")
         dialog._handle_lookup_failed("No VSX match for 'nope'.")
         self.assertEqual(dialog._star_name_label.text(), "—")
+        self.assertEqual(dialog._coordinates_label.text(), "—")
         self.assertEqual(dialog._events_table.rowCount(), 0)
         self.assertIn("No VSX match", dialog._status_label.text())
         self.assertFalse(dialog._schedule_panel._placeholder.isHidden())
@@ -203,13 +231,14 @@ class VariableEphemerisDialogTests(unittest.TestCase):
         self.assertEqual(dialog._schedule_panel._title.text(), "Tonight's Schedule")
         self.assertIn("US/Central", dialog._schedule_panel._timezone_label.text())
         self.assertIn("31° 32' 49\" N", dialog._schedule_panel._coords_dms_label.text())
-        self.assertIn("Moon Illumination: 52%", dialog._schedule_panel._moon_label.text())
+        self.assertEqual(dialog._schedule_panel._moon_label.text(), "52%")
         self.assertFalse(dialog._schedule_panel._canvas.isHidden())
         self.assertTrue(dialog._schedule_panel._placeholder.isHidden())
         labels = {text.get_text() for text in dialog._schedule_panel._axes.texts}
-        self.assertIn("Astronomical Dawn", labels)
-        self.assertIn("Nautical Dawn", labels)
-        self.assertIn("Nautical Dusk", labels)
+        twilight = dialog._schedule_panel._twilight_times.text()
+        self.assertIn("Astronomical Dawn", twilight)
+        self.assertIn("Nautical Dawn", twilight)
+        self.assertIn("Nautical Dusk", twilight)
         self.assertIn("Astronomical Dark", labels)
         colors = _line_colors(dialog)
         self.assertEqual(colors["Moon"], _MOON_CURVE_COLOR)
@@ -393,8 +422,8 @@ class VariableEphemerisDialogTests(unittest.TestCase):
         self.assertFalse(close_button.isDefault())
         self.assertFalse(close_button.autoDefault())
         self.assertFalse(dialog._pull_light_curve_button.autoDefault())
-        self.assertEqual(dialog._search_button.styleSheet(), dialog._pull_light_curve_button.styleSheet())
-        self.assertIn("background-color", dialog._pull_light_curve_button.styleSheet())
+        self.assertTrue(dialog._target_panel.isHidden())
+        self.assertTrue(dialog._pull_light_curve_button.isHidden())
         QTest.keyClick(dialog._name_input, Qt.Key.Key_Return)
         self.app.processEvents()
         self.assertTrue(dialog.isVisible())

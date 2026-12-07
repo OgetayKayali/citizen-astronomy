@@ -2296,6 +2296,8 @@ class CachedProcessingReportWorker(QThread):
     cache_loaded = Signal(object)
 
     cache_failed = Signal(str)
+    view_progress = Signal(str, str)
+    view_failed = Signal(str)
 
 
 
@@ -2315,6 +2317,9 @@ class CachedProcessingReportWorker(QThread):
 
         analyze_best_targets: bool = False,
 
+        view_filter=None,
+        training_store=None,
+        include_measurements=False,
         parent: object | None = None,
 
     ) -> None:
@@ -2332,6 +2337,9 @@ class CachedProcessingReportWorker(QThread):
         self._settings_override = settings_override
 
         self._analyze_best_targets = bool(analyze_best_targets)
+        self._view_filter = view_filter
+        self._training_store = training_store
+        self._include_measurements = include_measurements
 
         self._pipeline = PhotometryPipeline()
 
@@ -2389,7 +2397,21 @@ class CachedProcessingReportWorker(QThread):
 
             return
 
-        self.cache_loaded.emit((report, cache_note))
+        if report is not None and self._view_filter is not None:
+            from photometry_app.ui.processing_views import PreparedProcessingViews
+            try:
+                views = PreparedProcessingViews.build(
+                    report, self._root_path, self._summary_files or [], self._settings_override,
+                    self._training_store, self._view_filter, self.view_progress.emit, self.cancellation_requested,
+                    include_measurements=self._include_measurements,
+                )
+            except Exception as exc:
+                self.view_failed.emit(str(exc))
+                return
+            if not self.cancellation_requested():
+                self.cache_loaded.emit((report, cache_note, views))
+        else:
+            self.cache_loaded.emit((report, cache_note))
 
 
 

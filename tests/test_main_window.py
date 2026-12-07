@@ -293,6 +293,88 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         open_workflow.assert_called_once_with()
 
+    def test_exoplanet_source_filter_includes_the_measured_host(self) -> None:
+        window = self.window
+        host = CatalogStar("vsx", "32", "HAT-P-32", 31.0, 46.0, 11.29, True)
+        planet = CatalogStar("exoclock", "32b", "HAT-P-32b", 31.0, 46.0, None, False, "exoplanet",
+                             {"measured_source_id": host.source_id, "measured_source_catalog": host.catalog})
+        other = CatalogStar("other", "32", "Other star", 31.1, 46.1, 12, True)
+        report = ProcessingReport("field", 0, 0, FieldCatalog(31, 46, 1, variable_stars=[host, other], exoplanets=[planet]))
+        window._current_processing_report = report
+        with patch.object(window, "_source_catalog_entries", return_value=[host, planet, other]):
+            window._populate_source_table(report)
+            table = window._source_table
+            labels = {table.item(i, 0).text(): table.item(i, 1).text() for i in range(table.rowCount())}
+            self.assertEqual(labels, {"HAT-P-32": "exoplanet host", "HAT-P-32b": "exoplanet", "Other star": "variable"})
+            category = window._source_category_filter_combo
+            category.setCurrentIndex(category.findData("exoplanet"))
+            self.assertEqual({entry.name for entry in window._filtered_source_entries(report)}, {host.name, planet.name})
+
+    def test_workspace_transit_view_uses_the_open_report_and_band(self) -> None:
+        window = self.window
+        combo = window._plot_view_combo
+        layout = window._workspace_actions_group.layout()
+        self.assertEqual(layout.indexOf(combo), layout.indexOf(window._measurement_filter_combo) + 1)
+        self.assertEqual([combo.itemText(i) for i in range(combo.count())], ["Variable Star", "Exoplanet"])
+        self.assertEqual(combo.currentText(), "Variable Star")
+        combo.setCurrentText("Exoplanet")
+        self.assertIn("Generate photometry", window._transit_plot.status.text())
+        report = ProcessingReport("field", 0, 0, None, transit_reports=[
+            dict(name="Planet A b · R · 2026-03-18", planet_key="exoclock:A", host_key="exoclock:A",
+                 message="Partial coverage", image=""),
+            dict(name="Planet B b · B · 2026-03-18", planet_key="exoclock:B", host_key="vsx:202",
+                 message="Too few frames", image=""),
+            dict(name="Planet A c · R · 2026-03-18", planet_key="exoclock:Ac", host_key="exoclock:A",
+                 message="Outside predicted transit", image="")])
+        window._current_processing_report = report
+        window._set_measurement_filter_options(["B", "R"])
+        window._plot_selected_series()
+        combo.setCurrentIndex(combo.findData("transit"))
+        self.assertIs(window._plot_pages.currentWidget(), window._transit_plot)
+        self.assertEqual(window._transit_plot.selector.count(), 3)
+        table = window._source_table
+        table.setSortingEnabled(False)
+        table.setRowCount(3)
+        for i, key in enumerate(("exoclock:A", "vsx:202", "gaia:202")):
+            cell = QTableWidgetItem(key)
+            cell.setData(Qt.ItemDataRole.UserRole, key)
+            table.setItem(i, 0, cell)
+            table.clearSelection()
+            table.selectRow(i)
+            self.assertEqual(window._selected_source_keys(), [key])
+            window._plot_selected_series()
+            if i < 2:
+                self.assertEqual(combo.currentText(), "Exoplanet")
+                self.assertEqual(window._transit_plot.selector.currentData(), report.transit_reports[i])
+                self.assertEqual(window._transit_plot.selector.count(), 1)
+                if i == 1:
+                    combo.setCurrentText("Variable Star")
+                    window._plot_selected_series()
+                    self.assertIs(window._plot_pages.currentWidget(), window._curve_page)
+            else:
+                self.assertEqual(combo.currentText(), "Variable Star")
+                combo.setCurrentText("Exoplanet")
+                self.assertEqual(window._transit_plot.selector.count(), 0)
+                self.assertIn("No transit report for the selected target", window._transit_plot.status.text())
+        table.selectRow(1)
+        window._plot_selected_series()
+        self.assertEqual(combo.currentText(), "Variable Star")
+        table.selectRow(0)
+        window._measurement_filter_combo.setCurrentText("B")
+        self.assertEqual(window._transit_plot.selector.count(), 0)
+        self.assertIn("this filter", window._transit_plot.status.text())
+        table.clearSelection()
+        window._plot_selected_series()
+        self.assertEqual(window._transit_plot.selector.count(), 1)
+        self.assertIn("Too few frames", window._transit_plot.status.text())
+        combo.setCurrentIndex(combo.findData("series"))
+        self.assertIs(window._plot_pages.currentWidget(), window._curve_page)
+        self.assertEqual(window._measurement_filter_combo.currentText(), "B")
+        window._current_processing_report = None
+        window._reset_transit_plot()
+        self.assertEqual(combo.currentText(), "Variable Star")
+        self.assertEqual(combo.count(), 2)
+
     def test_milky_way_debug_render_mode_normalizes_invalid_values(self) -> None:
 
         canvas = self.window._sky_view_canvas
@@ -1621,7 +1703,8 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         begin_processing.assert_not_called()
 
-        information_mock.assert_called_once()
+        information_mock.assert_not_called()
+        self.assertIn("Reused cached light-curve results for", self.window._work_log_output.toPlainText())
 
         run_next_workflow_step.assert_called_once_with()
 
@@ -3333,7 +3416,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         image_group = self.window._image_view.parentWidget()
 
-        light_curve_group = self.window._light_curve_widget.parentWidget()
+        light_curve_group = self.window._differential_light_curve_group
 
         self.assertIsNotNone(image_group)
 
@@ -5088,11 +5171,11 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
             [self.window._measurement_filter_combo.itemText(index) for index in range(self.window._measurement_filter_combo.count())],
 
-            ["All", "Overview", "B", "R"],
+            ["All", "B", "R"],
 
         )
 
-        self.assertEqual(self.window._measurement_filter_combo.currentData(), "overview")
+        self.assertEqual(self.window._plot_view_combo.currentText(), "Variable Star")
 
 
 
@@ -9212,7 +9295,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
             self.assertEqual(self.window._light_curve_y_axis_selector.currentData(), "standard_magnitude")
 
-            self.assertEqual(self.window._measurement_filter_combo.currentData(), "overview")
+            self.assertEqual(self.window._plot_view_combo.currentText(), "Variable Star")
 
             self.assertIn(("Target", "manual"), self.window._selected_source_targets())
 
@@ -9228,7 +9311,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
             self.assertIn("manual-target-1", selector_source_ids)
 
-            # Switching away and back must re-select the manual target for Overview plotting.
+            # Switching away and back must plot the manual target's measured series.
             vsx_row = next(
                 row
                 for row in range(self.window._source_table.rowCount())
@@ -9239,13 +9322,13 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
                 for row in range(self.window._source_table.rowCount())
                 if (self.window._source_row_key(row) or "") == "manual:manual-target-1"
             )
-            with patch.object(self.window, "_plot_overview_series") as plot_overview:
+            with patch.object(self.window._light_curve_widget, "plot_series") as plot_series:
                 self.window._source_table.selectRow(vsx_row)
                 self.window._handle_source_selection_changed()
                 self.window._source_table.selectRow(manual_row)
                 self.window._handle_source_selection_changed()
             self.assertEqual(self.window._selected_source_id(), "manual-target-1")
-            plot_overview.assert_called()
+            self.assertEqual(plot_series.call_args.args[0].source_id, "manual-target-1")
             self.assertEqual(
                 self.window._series_selector.currentData().source_id
                 if isinstance(self.window._series_selector.currentData(), LightCurveSeries)
@@ -10966,15 +11049,15 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         self.window._handle_source_selection_changed()
 
-        label_index = self.window._differential_training_label_combo.findData("detectable_variable")
+        label_index = self.window._differential_training_label_combo.findData("easy")
 
         self.window._differential_training_label_combo.setCurrentIndex(label_index)
 
         self.window._save_differential_training_label()
 
-        self.assertEqual(self.window._source_table.item(0, 12).text(), "Detectable Variable")
+        self.assertEqual(self.window._source_table.item(0, 12).text(), "Easy")
 
-        self.assertIn("Training Label: Detectable Variable", self.window._detail_output.toPlainText())
+        self.assertIn("Training Label: Easy", self.window._detail_output.toPlainText())
 
         self.assertIn("1 labeled candidate(s)", self.window._differential_training_status_label.text())
 
@@ -11978,7 +12061,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
 
 
-            self.assertAlmostEqual(float(self.window._measurement_table.item(0, 8).text()), 1.006, places=3)
+            self.assertAlmostEqual(float(self.window._measurement_model.index(0, 8).data()), 1.006, places=3)
 
 
 
@@ -12154,7 +12237,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
 
 
-        self.window._measurement_table.setCurrentCell(target_row, 0)
+        self.window._measurement_table.setCurrentIndex(self.window._measurement_model.index(target_row, 0))
 
         self.window._render_measurement_details()
 
@@ -15460,7 +15543,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
                 patch(
 
-                    "photometry_app.ui.main_window.apply_differential_photometry",
+                    "photometry_app.core.processing_restore.apply_differential_photometry",
 
                     return_value=[restored_target_measurement, restored_later_target_measurement, reference_measurement],
 
@@ -15468,7 +15551,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
                 patch(
 
-                    "photometry_app.ui.main_window.apply_measurement_quality_analysis",
+                    "photometry_app.core.processing_restore.apply_measurement_quality_analysis",
 
                     side_effect=lambda measurements: measurements,
 
@@ -15476,7 +15559,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
                 patch(
 
-                    "photometry_app.ui.main_window.build_light_curve_series",
+                    "photometry_app.core.processing_restore.build_light_curve_series",
 
                     return_value=[restored_series],
 
@@ -56795,7 +56878,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
 
 
-            self.assertEqual(updated_settings.nearby_reference_count, 5)
+            self.assertEqual(updated_settings.nearby_reference_count, 2)
 
             self.assertEqual(updated_settings.frame_edge_margin_percent, 5.0)
 

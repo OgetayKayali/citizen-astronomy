@@ -6,6 +6,7 @@ import math
 from statistics import median
 from datetime import timedelta
 from photometry_app.core.standard_magnitude import get_band_magnitudes, normalize_photometric_band
+from photometry_app.core.scan_comps import DEFAULT_COMPS_PER_SET
 
 import numpy as np
 from astropy.coordinates import SkyCoord
@@ -100,7 +101,7 @@ def select_reference_stars(
 
 def apply_differential_photometry(
     measurements: list[PhotometryMeasurement],
-    nearby_reference_count: int = 5,
+    nearby_reference_count: int = DEFAULT_COMPS_PER_SET,
 ) -> list[PhotometryMeasurement]:
     grouped_references: dict[tuple[str, str | None], list[PhotometryMeasurement]] = defaultdict(list)
 
@@ -708,7 +709,7 @@ def build_overview_light_curve_layers(
     """
     target_id = str(target_source_id).strip()
     if not target_id:
-        return [], "Select a target source to show the Overview light curve."
+        return [], "Select a target to show its light curve."
 
     target_rows = [
         measurement
@@ -716,7 +717,7 @@ def build_overview_light_curve_layers(
         if measurement.source_id == target_id and not measurement.is_reference and measurement_has_usable_value(measurement)
     ]
     if not target_rows:
-        return [], "Select a science target (not a bare comparison star) to show the Overview light curve."
+        return [], "Select a science target with brightness measurements to show its light curve."
 
     target_name = target_rows[0].source_name or target_id
     comparison_counts: dict[str, int] = defaultdict(int)
@@ -810,11 +811,11 @@ def build_overview_light_curve_layers(
         )
 
     if not layers:
-        return [], "No Overview series available for the selected target."
+        return [], "No light curve is available for the selected target."
 
     status_note = None
     if truncated > 0:
-        status_note = f"Overview shows {len(selected_comps)} of {len(preferred_ids) if preferred_ids else len(comparison_counts)} comparison stars."
+        status_note = f"Showing {len(selected_comps)} of {len(preferred_ids) if preferred_ids else len(comparison_counts)} comparison stars."
     return layers, status_note
 
 

@@ -520,6 +520,7 @@ class ProcessingReport:
     photometry_mode: ObjectPhotometryMode = ObjectPhotometryMode.AUTO
     manual_config: ManualPhotometryConfig | None = None
     transformation_profiles: list[dict[str, Any]] = field(default_factory=list)
+    transit_reports: list[dict[str, str]] = field(default_factory=list)
 
     @property
     def variable_star_selection_label(self) -> str:

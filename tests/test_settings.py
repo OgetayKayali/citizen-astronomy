@@ -905,6 +905,16 @@ class SettingsTest(unittest.TestCase):
 
 
 
+    def test_comparison_star_default_and_existing_preference(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            self.assertEqual(AppSettings.from_root(root).nearby_reference_count, 2)
+            config = Path(os.environ["CITIZEN_PHOTOMETRY_CONFIG_PATH"])
+            config.write_text("{}", encoding="utf-8")
+            self.assertEqual(AppSettings.from_root(root).nearby_reference_count, 2)
+            config.write_text('{"nearby_reference_count": 5}', encoding="utf-8")
+            self.assertEqual(AppSettings.from_root(root).nearby_reference_count, 5)
+
     def test_settings_round_trip_preserves_nearby_reference_count(self) -> None:
 
         with tempfile.TemporaryDirectory() as temp_dir:

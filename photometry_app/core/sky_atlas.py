@@ -14,7 +14,8 @@ from typing import Any, cast
 from urllib.parse import quote_plus
 
 import requests
-from astroquery.vizier import Vizier
+from astroquery.exceptions import TableParseError
+from astroquery.vizier import Vizier, conf as vizier_conf
 
 from photometry_app.core.sky_atlas_catalog_storage import sky_atlas_catalog_root
 
@@ -108,6 +109,10 @@ _OTHER_IDENTIFIER_PATTERNS: tuple[tuple[re.Pattern[str], str, int], ...] = (
     (re.compile(r"^LACAILLE\s*([0-9A-Za-z.+\- ]+)$", flags=re.IGNORECASE), "Lacaille {value}", 19),
 )
 CancelCheck = Callable[[], None]
+
+
+class SkyAtlasStarCatalogError(RuntimeError):
+    """A requested scientific star catalog could not be loaded."""
 
 
 class SkyAtlasCatalogCancelled(Exception):
@@ -215,7 +220,7 @@ def load_sky_atlas_objects(
             progress_callback=progress_callback,
             cancel_check=cancel_check,
         )
-    except SkyAtlasCatalogCancelled:
+    except (SkyAtlasCatalogCancelled, SkyAtlasStarCatalogError):
         raise
     except Exception:
         scientific_stars = ()
@@ -334,6 +339,7 @@ def _load_scientific_sky_atlas_star_objects(
     requested_limit = max(1.0, min(_MAX_SKY_ATLAS_STAR_MAGNITUDE_LIMIT, float(maximum_magnitude)))
     merged: list[SkyAtlasObject] = []
     achieved_limit = 0.0
+    hip_error = None
 
     hip_limit = min(requested_limit, _HIPPARCOS_PRACTICAL_MAGNITUDE_LIMIT)
     if progress_callback is not None:
@@ -352,7 +358,8 @@ def _load_scientific_sky_atlas_star_objects(
         achieved_limit = min(hip_achieved, 9.5) if requested_limit > 9.5 else hip_achieved
     except SkyAtlasCatalogCancelled:
         raise
-    except Exception:
+    except Exception as exc:
+        hip_error = exc
         if progress_callback is not None:
             progress_callback("Hipparcos load failed; continuing with other catalogs...", None)
 
@@ -400,6 +407,8 @@ def _load_scientific_sky_atlas_star_objects(
             if progress_callback is not None:
                 progress_callback("Gaia DR3 load failed; continuing...", None)
 
+    if download_if_missing and not merged and hip_error is not None:
+        raise SkyAtlasStarCatalogError(f"Hipparcos could not be loaded: {hip_error}") from hip_error
     return (
         tuple(sorted(merged, key=lambda item: (_magnitude_sort_key(item.magnitude), item.name.casefold()))),
         achieved_limit,
@@ -902,20 +911,28 @@ def _store_cached_scientific_star_objects(
     cache_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
+def _query_all_sky_star_table(catalog: str, columns: list[str], **constraints: str):
+    # Even the brightest supported all-sky magnitude cut contains stars.
+    servers = dict.fromkeys((vizier_conf.server, "vizier.cfa.harvard.edu", "vizier.cds.unistra.fr"))
+    failures = []
+    for server in servers:
+        vizier = Vizier(columns=columns, row_limit=-1, vizier_server=server, timeout=_VIZIER_QUERY_TIMEOUT_SEC)
+        try:
+            result = cast(Any, vizier).query_constraints(catalog=catalog, **constraints)
+            if result and len(result[0]):
+                return result[0]
+            failures.append(f"{server}: empty response")
+        except (requests.RequestException, TableParseError) as exc:
+            failures.append(f"{server}: {exc}")
+    raise SkyAtlasStarCatalogError("; ".join(failures))
+
+
 def _download_tycho2_star_objects(maximum_magnitude: float) -> tuple[SkyAtlasObject, ...]:
-    vizier = Vizier(columns=["TYC1", "TYC2", "TYC3", "RAmdeg", "DEmdeg", "RA(ICRS)", "DE(ICRS)", "VTmag", "BTmag", "HIP"], row_limit=-1)
-    vizier.ROW_LIMIT = -1
-    vizier.TIMEOUT = _VIZIER_QUERY_TIMEOUT_SEC
-    try:
-        result = cast(Any, vizier).query_constraints(
-            catalog=_TYCHO2_VIZIER_CATALOG,
-            VTmag=f"<={float(maximum_magnitude):.1f}",
-        )
-    except Exception as exc:  # pragma: no cover
-        raise RuntimeError(f"Tycho-2 catalog download failed: {exc}") from exc
-    if not result:
-        return ()
-    table = result[0]
+    table = _query_all_sky_star_table(
+        _TYCHO2_VIZIER_CATALOG,
+        ["TYC1", "TYC2", "TYC3", "RAmdeg", "DEmdeg", "RA(ICRS)", "DE(ICRS)", "VTmag", "BTmag", "HIP"],
+        VTmag=f"<={float(maximum_magnitude):.1f}",
+    )
     colnames = set(getattr(table, "colnames", ()))
     objects: list[SkyAtlasObject] = []
     for row in table:
@@ -1253,22 +1270,11 @@ def _download_gaia_star_objects_from_flathub(
 
 
 def _download_hipparcos_star_objects(maximum_magnitude: float) -> tuple[SkyAtlasObject, ...]:
-    vizier = Vizier(
-        columns=["HIP", "RAICRS", "DEICRS", "Vmag", "B-V", "HD", "BD", "CoD", "CPD"],
-        row_limit=-1,
+    table = _query_all_sky_star_table(
+        _HIPPARCOS_VIZIER_CATALOG,
+        ["HIP", "RAICRS", "DEICRS", "Vmag", "B-V", "HD", "BD", "CoD", "CPD"],
+        Vmag=f"<={float(maximum_magnitude):.1f}",
     )
-    vizier.ROW_LIMIT = -1
-    vizier.TIMEOUT = _VIZIER_QUERY_TIMEOUT_SEC
-    try:
-        result = cast(Any, vizier).query_constraints(
-            catalog=_HIPPARCOS_VIZIER_CATALOG,
-            Vmag=f"<={float(maximum_magnitude):.1f}",
-        )
-    except Exception as exc:  # pragma: no cover - network/library failure path
-        raise RuntimeError(f"Hipparcos catalog download failed: {exc}") from exc
-    if not result:
-        return ()
-    table = result[0]
     colnames = set(getattr(table, "colnames", ()))
     objects: list[SkyAtlasObject] = []
     proper_name_aliases = _load_packaged_star_name_aliases()

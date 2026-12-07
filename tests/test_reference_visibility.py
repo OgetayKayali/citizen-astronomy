@@ -60,7 +60,7 @@ def test_band_specific_references_and_toggle():
     references.setChecked(True)
     checks.setChecked(True)
     harness = SimpleNamespace(_show_references_checkbox=references, _show_checks_checkbox=checks,
-                              _overview_measurements=measurements, _overview_max_comparison_stars=lambda: 8)
+                              _overview_measurements=lambda *_: measurements(), _overview_max_comparison_stars=lambda: 8)
     series = LightCurveSeries(object_name='Field', source_id='target', source_name='Target', filter_name='R', points=[])
     layers = MainWindow._reference_layers_for_series(harness, series)
     assert {layer.series.source_id for layer in layers} == {'comp-R', 'check-R'}
@@ -80,7 +80,7 @@ def test_overview_toggle_hides_reference_and_check_layers_separately():
         _show_references_checkbox=references, _show_checks_checkbox=checks,
         _current_light_curve_y_axis_mode=lambda: 'calibrated_magnitude',
         _series_selector=SimpleNamespace(currentData=lambda: None), _selected_source_id=lambda: 'target',
-        _selected_source_target=lambda: ('Target', 'manual'), _overview_measurements=measurements,
+        _selected_source_target=lambda: ('Target', 'manual'), _overview_measurements=lambda *_: measurements(),
         _overview_max_comparison_stars=lambda: 8, _overview_preferred_comparison_source_ids=lambda _: [],
         _current_light_curve_x_axis_mode=lambda: 'jd', _light_curve_widget=Mock(),
         _show_standard_magnitude_status_note=Mock(), statusBar=lambda: Mock(),

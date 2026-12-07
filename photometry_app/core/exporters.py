@@ -3089,7 +3089,7 @@ def _aavso_julian_date(observation_time: object) -> str:
 
     jd = _julian_date_utc(observation_time)
 
-    return f"{jd:.5f}" if jd is not None else "na"
+    return f"{jd:.6f}" if jd is not None else "na"
 
 
 

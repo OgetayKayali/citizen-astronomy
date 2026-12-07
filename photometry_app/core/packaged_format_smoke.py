@@ -65,6 +65,27 @@ def _check_xisf_import() -> dict[str, object]:
         return {"success": False, "error": str(exc)}
 
 
+def _check_transit_report_support() -> dict[str, object]:
+    """Exercise the compiled kernels, distribution metadata and both shipped tables."""
+    from importlib.metadata import version
+    try:
+        from photometry_app.core.transit_catalog import DATA, limb_coefficients
+        from photometry_app.core.transit_fit import _model, fit_transit
+        planets = json.loads((DATA / "exoclock_transits.json").read_text(encoding="utf-8"))["planets"]
+        planet = next(p for p in planets if p["name"] == "WASP-77Ab")
+        limb = limb_coefficients("R", planet["teff"], planet["logg"])
+        times = np.linspace(-.1, .1, 101)
+        exposures = np.full(len(times), 90.)
+        injected = _model(planet, times, exposures, limb)(.001, .12)
+        fit = fit_transit(planet["t0_bjd_tdb"] + times, injected, np.full_like(times, .001),
+                          exposures, np.ones_like(times), planet, limb)
+        ok = fit["fitted"] and abs(fit["oc_min"] - 1.44) < .01 and abs(fit["radius"] - .12) < .0001
+        return {"success": bool(ok), "batman_version": version("batman-package"),
+                "oc_min": fit.get("oc_min"), "radius_ratio": fit.get("radius")}
+    except Exception as exc:
+        return {"success": False, "error": str(exc)}
+
+
 def _check_xisf_file(path: Path) -> dict[str, object]:
     if not path.is_file():
         return {
@@ -112,6 +133,7 @@ def build_packaged_format_smoke_result(*, fixtures_dir: str | Path) -> dict[str,
     fits_result = _check_fits_file(_fixture_path(resolved_fixtures_dir, "smoke_tiny.fits"))
     xisf_import = _check_xisf_import()
     xisf_result = _check_xisf_file(_fixture_path(resolved_fixtures_dir, "smoke_tiny.xisf"))
+    transit_result = _check_transit_report_support()
 
     success = bool(
         qt_result.get("success")
@@ -120,6 +142,7 @@ def build_packaged_format_smoke_result(*, fixtures_dir: str | Path) -> dict[str,
         and fits_result.get("success")
         and xisf_import.get("success")
         and xisf_result.get("success")
+        and transit_result.get("success")
     )
 
     return {
@@ -131,6 +154,7 @@ def build_packaged_format_smoke_result(*, fixtures_dir: str | Path) -> dict[str,
         "fits": fits_result,
         "xisf_import": xisf_import,
         "xisf": xisf_result,
+        "transit_report": transit_result,
         "qt_image_support": qt_support,
     }
 

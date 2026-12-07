@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from datetime import datetime
 import math
+from pathlib import Path
+from astropy.coordinates import SkyCoord
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.colors import to_rgb
@@ -30,6 +32,7 @@ from PySide6.QtWidgets import (
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -42,6 +45,7 @@ from photometry_app.core.ephemeris_light_curve import (
     samples_from_photometry_import,
 )
 from photometry_app.core.oc_extrema import PhotometryImport
+from photometry_app.core.sky_atlas import SkyAtlasObject
 from photometry_app.core.variable_ephemeris import (
     TonightSchedule,
     VariableEphemerisEvent,
@@ -58,6 +62,8 @@ from photometry_app.core.variable_ephemeris import (
     _is_eclipsing_type,
 )
 from photometry_app.core.settings import DEFAULT_EPHEMERIS_MIN_ALTITUDE_DEG, normalize_ephemeris_min_altitude_deg
+from photometry_app.ui.transit_planner_panel import TransitPlannerPanel
+from photometry_app.core.transit_planner import TransitWindow
 from photometry_app.ui.oc_dialog import (
     AidDownloadDialog,
     AidDownloadWorker,
@@ -182,13 +188,15 @@ class VariableEphemerisDialog(QDialog):
         elevation_m: float | None = None,
         min_altitude_deg: float = DEFAULT_EPHEMERIS_MIN_ALTITUDE_DEG,
         aavso_api_token: str = "",
+        cache_dir: Path = Path(".photometry-cache"),
+        telescope_aperture_mm: float | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Variable Ephemeris")
-        self.setMinimumWidth(1240)
-        self.setMinimumHeight(580)
-        self.resize(1420, 680)
+        self.setWindowTitle("Ephemeris")
+        self.setMinimumSize(790, 540)
+        available = self.screen().availableGeometry()
+        self.resize(min(1260, available.width() - 36), min(760, available.height() - 64))
         self._timezone_name = timezone_name or "UTC"
         self._latitude_deg = latitude_deg
         self._longitude_deg = longitude_deg
@@ -204,39 +212,43 @@ class VariableEphemerisDialog(QDialog):
         self._light_curve: EpochLightCurve | None = None
 
         self._name_input = QLineEdit(self)
-        self._name_input.setPlaceholderText("e.g. RR Lyr, W UMa, del Cep")
+        self._name_input.setPlaceholderText("Star name, e.g. RR Lyr")
+        self._name_input.setAccessibleName("Variable-star name")
+        self._name_input.setMaximumWidth(340)
         self._name_input.setClearButtonEnabled(True)
         self._search_button = QPushButton("Search", self)
         self._search_button.clicked.connect(self._handle_search_clicked)
-        self._pull_light_curve_button = QPushButton("Light Curve", self)
+        self._pull_light_curve_button = QPushButton("Get light curve", self)
         self._pull_light_curve_button.setAutoDefault(False)
         self._pull_light_curve_button.clicked.connect(self._handle_pull_light_curve_clicked)
+        self._atlas_button = QPushButton("Open in Sky Atlas", self)
+        self._atlas_button.setToolTip("Center Sky Atlas on the star shown in the search results")
+        self._atlas_button.setAutoDefault(False)
+        self._atlas_button.clicked.connect(self._open_variable_star_in_atlas)
         self._style_action_buttons()
-        self._update_pull_button()
+        self._update_target_actions()
 
         search_row = QHBoxLayout()
-        search_row.setContentsMargins(0, 0, 0, 0)
+        search_row.setContentsMargins(14, 10, 14, 10)
         search_row.setSpacing(8)
         search_row.addWidget(self._name_input, 1)
         search_row.addWidget(self._search_button)
         search_row.addWidget(self._pull_light_curve_button)
+        search_row.addWidget(self._atlas_button)
 
-        timezone_note = QLabel(
-            f"Times use Settings timezone {self._timezone_name}."
-            + (
-                f" Altitude and darkness use the saved observing site (minimum altitude {self._min_altitude_deg:g}°)."
-                if latitude_deg is not None and longitude_deg is not None
-                else " Set Observing Latitude/Longitude in Settings to check whether the star is up after dark."
-            ),
-            self,
-        )
-        timezone_note.setWordWrap(True)
-        timezone_note.setObjectName("variableEphemerisTimezoneNote")
-
-        self._status_label = QLabel("Enter a variable-star name. No image is required.", self)
+        self._status_label = QLabel("Search for a star to add its altitude and predicted events.", self)
+        self._status_label.setProperty("muted", True)
         self._status_label.setWordWrap(True)
+        search_row.addSpacing(6)
+        search_row.addWidget(self._status_label, 2)
+        search_card = QWidget()
+        search_card.setObjectName("ephemerisSearch")
+        search_card.setLayout(search_row)
 
         self._star_name_label = QLabel("—", self)
+        self._coordinates_label = QLabel("—", self)
+        self._coordinates_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self._coordinates_label.setToolTip("Right ascension in hours, minutes and seconds, followed by declination in signed degrees, arcminutes and arcseconds.")
         self._star_type_label = QLabel("—", self)
         self._period_label = QLabel("—", self)
         self._epoch_label = QLabel("—", self)
@@ -254,7 +266,7 @@ class VariableEphemerisDialog(QDialog):
         details_layout = QFormLayout(details)
         details_layout.setContentsMargins(0, 0, 0, 0)
         details_layout.setSpacing(6)
-        details_layout.addRow("Star", self._star_name_label)
+        details_layout.addRow("RA / Dec (J2000)", self._coordinates_label)
         details_layout.addRow("Type", self._star_type_label)
         details_layout.addRow("Period", self._period_label)
         details_layout.addRow("Epoch (HJD)", self._epoch_label)
@@ -262,6 +274,17 @@ class VariableEphemerisDialog(QDialog):
         details_layout.addRow("Phase now", self._phase_label)
         details_layout.addRow("Epoch now", self._epoch_now_label)
         details_layout.addRow("Tonight", self._verdict_label)
+        timing_button = QToolButton()
+        timing_button.setText("Timing details")
+        timing_button.setCheckable(True)
+        timing_button.setAutoRaise(True)
+        timing_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        def show_timing(expanded: bool) -> None:
+            for field in (self._epoch_label, self._phase_label, self._epoch_now_label):
+                details_layout.setRowVisible(field, expanded)
+            timing_button.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
+        timing_button.toggled.connect(show_timing)
+        show_timing(False)
 
         self._events_table = QTableWidget(0, 5, self)
         self._events_table.setObjectName("variableEphemerisEvents")
@@ -269,7 +292,7 @@ class VariableEphemerisDialog(QDialog):
         self._events_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._events_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self._events_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self._events_table.setAlternatingRowColors(False)
+        self._events_table.setAlternatingRowColors(True)
         self._events_table.verticalHeader().setVisible(False)
         header = self._events_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
@@ -279,17 +302,11 @@ class VariableEphemerisDialog(QDialog):
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         self._events_table.setToolTip(
             "Upcoming maxima or minima. Window is the VSX eclipse duration around mid-eclipse. "
-            "Row color follows daylight: gold is sun, navy is dark."
+            "The event label follows the sky brightness, from gold in daylight to navy at night."
         )
-        self._events_table.setStyleSheet(
-            "QTableWidget#variableEphemerisEvents {"
-            "background-color: transparent;"
-            "gridline-color: rgba(255, 255, 255, 36);"
-            "}"
-            "QTableWidget#variableEphemerisEvents::item:selected {"
-            "border: 1px solid rgba(255, 255, 255, 170);"
-            "}"
-        )
+        self._events_table.setShowGrid(False)
+        self._events_table.verticalHeader().setDefaultSectionSize(27)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
 
         legend = QWidget(self)
         legend_layout = QHBoxLayout(legend)
@@ -297,12 +314,12 @@ class VariableEphemerisDialog(QDialog):
         legend_layout.setSpacing(8)
         day_label = QLabel("Day", self)
         night_label = QLabel("Night", self)
-        day_label.setToolTip("Bright gold rows are in sunlight.")
-        night_label.setToolTip("Navy rows are in darkness.")
+        day_label.setToolTip("A gold event label indicates daylight.")
+        night_label.setToolTip("A navy event label indicates darkness.")
         gradient_bar = QLabel(self)
-        gradient_bar.setFixedHeight(10)
+        gradient_bar.setFixedHeight(5)
         gradient_bar.setMinimumWidth(120)
-        gradient_bar.setToolTip("Row color follows sun altitude, or local time if no observing site is set.")
+        gradient_bar.setToolTip("Event color follows Sun altitude, or local time if no observing site is set.")
         gradient_bar.setStyleSheet(
             "border-radius: 4px;"
             "background: qlineargradient(x1:0, y1:0, x2:1, y2:0,"
@@ -313,22 +330,27 @@ class VariableEphemerisDialog(QDialog):
         legend_layout.addWidget(gradient_bar, 1)
         legend_layout.addWidget(night_label)
 
-        left = QWidget(self)
-        left.setMinimumWidth(360)
+        left = self._target_panel = QWidget(self)
+        left.setObjectName("ephemerisTarget")
+        left.setMinimumWidth(305)
         left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setContentsMargins(14, 14, 14, 12)
         left_layout.setSpacing(10)
-        left_layout.addLayout(search_row)
-        left_layout.addWidget(timezone_note)
-        left_layout.addWidget(self._status_label)
+        self._star_name_label.setProperty("heading", True)
+        left_layout.addWidget(self._star_name_label)
         left_layout.addWidget(details)
+        left_layout.addWidget(timing_button, 0, Qt.AlignmentFlag.AlignLeft)
+        upcoming = QLabel("Predicted events")
+        upcoming.setProperty("sectionHeading", True)
+        left_layout.addWidget(upcoming)
         left_layout.addWidget(self._events_table, 1)
         left_layout.addWidget(legend)
 
         self._schedule_panel = TonightSchedulePanel(self)
         self._light_curve_panel = EpochLightCurvePanel(self)
         self._view_tabs = QTabWidget(self)
-        self._view_tabs.setMinimumWidth(620)
+        self._view_tabs.setObjectName("ephemerisViews")
+        self._view_tabs.setMinimumWidth(330)
         self._view_tabs.addTab(self._schedule_panel, "Tonight")
         self._view_tabs.addTab(self._light_curve_panel, "Light curve")
         splitter = QSplitter(Qt.Orientation.Horizontal, self)
@@ -337,7 +359,17 @@ class VariableEphemerisDialog(QDialog):
         splitter.setChildrenCollapsible(False)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 7)
-        splitter.setSizes((420, 860))
+        splitter.setHandleWidth(8)
+        splitter.setSizes((385, 810))
+        left.hide()
+        self._view_tabs.tabBar().hide()
+
+        variables = QWidget()
+        variables_layout = QVBoxLayout(variables)
+        variables_layout.setContentsMargins(0, 10, 0, 0)
+        variables_layout.setSpacing(10)
+        variables_layout.addWidget(search_card)
+        variables_layout.addWidget(splitter, 1)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
         buttons.rejected.connect(self.reject)
@@ -352,11 +384,86 @@ class VariableEphemerisDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(10)
-        layout.addWidget(splitter, 1)
-        layout.addWidget(buttons)
+        self._mode_tabs = QTabWidget(self)
+        self._mode_tabs.setObjectName("ephemerisModes")
+        self._mode_tabs.addTab(variables, "Variable stars")
+        self._transit_planner = TransitPlannerPanel(
+            site=dict(timezone_name=self._timezone_name, latitude_deg=latitude_deg, longitude_deg=longitude_deg,
+                      elevation_m=elevation_m, min_altitude_deg=self._min_altitude_deg, cache_dir=cache_dir),
+            aperture_mm=telescope_aperture_mm, parent=self)
+        self._mode_tabs.addTab(self._transit_planner, "Exoplanet transits")
+        self.atlas_target: SkyAtlasObject | None = None
+        self._transit_planner.atlas_requested.connect(self._open_transit_in_atlas)
+        self._mode_tabs.currentChanged.connect(self._mode_changed)
+        layout.addWidget(self._mode_tabs, 1)
+        footer = QHBoxLayout()
+        site_note = (f"Minimum target altitude  {self._min_altitude_deg:g}°"
+                     if latitude_deg is not None and longitude_deg is not None
+                     else "Set your observing site in Settings to check visibility.")
+        footer_note = QLabel(site_note)
+        footer_note.setProperty("muted", True)
+        footer.addWidget(footer_note, 1)
+        footer.addWidget(buttons)
+        layout.addLayout(footer)
+        foreground = self.palette().color(QPalette.ColorRole.WindowText)
+        ink = f"{foreground.red()}, {foreground.green()}, {foreground.blue()}"
+        self.setStyleSheet("""
+            QTabWidget#ephemerisModes::pane { border: none; }
+            QTabWidget#ephemerisModes > QTabBar::tab {
+                background: transparent; color: palette(window-text); border: none;
+                padding: 8px 16px; border-bottom: 2px solid transparent; }
+            QTabWidget#ephemerisModes > QTabBar::tab:selected {
+                color: palette(highlight); border-bottom-color: palette(highlight); font-weight: bold; }
+            QTabWidget#ephemerisViews::pane, QWidget#ephemerisTarget, QWidget#ephemerisSearch,
+            QWidget#transitPlannerBody, QWidget#transitInspector {
+                background: palette(alternate-base); border: 1px solid rgba(INK, 46); border-radius: 8px; }
+            QTabWidget#ephemerisViews > QTabBar::tab {
+                border: none; border-bottom: 2px solid transparent; background: transparent;
+                color: palette(window-text); padding: 4px 12px; }
+            QTabWidget#ephemerisViews > QTabBar::tab:selected { border-bottom-color: palette(highlight); }
+            QLabel[heading="true"] { font-size: 19px; font-weight: bold; }
+            QLabel[sectionHeading="true"] { font-weight: bold; }
+            QLabel[metric="true"] { font-size: 15px; font-weight: bold; }
+            QLabel[muted="true"] { color: rgba(INK, 212); }
+            QLineEdit { padding: 5px 9px; border-radius: 4px; }
+            QLineEdit:focus { border: 1px solid palette(highlight); }
+            QHeaderView::section { padding: 5px 7px; }
+            QWidget#transitPlannerBody QTableWidget::item { padding: 2px 5px; }
+            QWidget#transitInspector QPushButton { padding: 4px 9px; border-radius: 4px;
+                background: palette(button); border: 1px solid rgba(INK, 52); }
+            QWidget#transitInspector QPushButton:hover { border-color: palette(highlight); }
+        """.replace("INK", ink))
 
         self._name_input.setFocus()
         self._start_site_schedule_worker()
+
+    def _open_variable_star_in_atlas(self) -> None:
+        if self._forecast is None or self._worker is not None:
+            return
+        star = self._forecast.star
+        self.atlas_target = SkyAtlasObject(
+            name=star.name, object_type="Star", ra_deg=star.ra_deg, dec_deg=star.dec_deg,
+            magnitude=None, catalog=star.source, description="Variable star",
+        )
+        self.accept()
+
+    def _open_transit_in_atlas(self, event: TransitWindow) -> None:
+        self.atlas_target = SkyAtlasObject(
+            name=event.name, object_type="Star", ra_deg=event.ra_deg, dec_deg=event.dec_deg,
+            magnitude=event.magnitude, catalog="ExoClock", description=f"Host star of {event.name}.",
+        )
+        self.accept()
+
+    def _mode_changed(self, index: int) -> None:
+        if index == 1 and self._transit_planner.worker is None:
+            self._transit_planner.refresh()
+
+    def done(self, result: int) -> None:
+        self._stop_worker()
+        self._stop_schedule_worker()
+        self._cancel_aid_download()
+        self._transit_planner.stop()
+        super().done(result)
 
     def _style_action_buttons(self) -> None:
         palette = self.palette()
@@ -383,14 +490,11 @@ class VariableEphemerisDialog(QDialog):
             f"border: 1px solid {disabled_bg.darker(110).name()};"
             "}"
         )
-        for button in (self._search_button, self._pull_light_curve_button):
-            button.setStyleSheet(style)
-
-    def closeEvent(self, event) -> None:  # type: ignore[override]
-        self._stop_worker()
-        self._stop_schedule_worker()
-        self._cancel_aid_download()
-        super().closeEvent(event)
+        self._search_button.setStyleSheet(style)
+        for button in (self._pull_light_curve_button, self._atlas_button):
+            button.setStyleSheet("QPushButton { padding: 5px 12px; border-radius: 4px; "
+                                 "border: 1px solid palette(mid); background-color: palette(button); }"
+                                 "QPushButton:hover { border-color: palette(highlight); }")
 
     def _handle_search_clicked(self) -> None:
         name = self._name_input.text().strip()
@@ -401,8 +505,10 @@ class VariableEphemerisDialog(QDialog):
         self._cancel_aid_download()
         self._search_button.setEnabled(False)
         self._pull_light_curve_button.setEnabled(False)
+        self._atlas_button.setEnabled(False)
         self._name_input.setEnabled(False)
         self._status_label.setText(f"Looking up {name} in VSX…")
+        self._coordinates_label.setText("—")
         worker = VariableEphemerisWorker(
             name,
             timezone_name=self._timezone_name,
@@ -427,8 +533,12 @@ class VariableEphemerisDialog(QDialog):
 
     def _handle_lookup_failed(self, message: str) -> None:
         self._forecast = None
+        self._target_panel.hide()
+        self._view_tabs.setCurrentIndex(0)
+        self._view_tabs.tabBar().hide()
         self._status_label.setText(message)
         self._star_name_label.setText("—")
+        self._coordinates_label.setText("—")
         self._star_type_label.setText("—")
         self._period_label.setText("—")
         self._epoch_label.setText("—")
@@ -439,13 +549,13 @@ class VariableEphemerisDialog(QDialog):
         self._events_table.setRowCount(0)
         self._clear_light_curve(_LIGHT_CURVE_EMPTY_MESSAGE)
         self._restore_site_schedule()
-        self._update_pull_button()
+        self._update_target_actions()
 
     def _handle_worker_finished(self) -> None:
         self._worker = None
         self._search_button.setEnabled(True)
         self._name_input.setEnabled(True)
-        self._update_pull_button()
+        self._update_target_actions()
         self._name_input.setFocus()
         self._name_input.selectAll()
 
@@ -539,8 +649,12 @@ class VariableEphemerisDialog(QDialog):
 
     def _populate_forecast(self, forecast: VariableEphemerisForecast) -> None:
         star = forecast.star
-        self._status_label.setText(f"VSX match from {star.source}.")
+        self._target_panel.show()
+        self._view_tabs.tabBar().show()
+        self._status_label.setText(f"{star.name}  ·  {star.source}")
         self._star_name_label.setText(star.name)
+        position = SkyCoord(star.ra_deg, star.dec_deg, unit="deg")
+        self._coordinates_label.setText(position.to_string("hmsdms", sep=":", precision=2, pad=True))
         self._star_type_label.setText(star.variability_type or "—")
         if star.period_days is None:
             self._period_label.setText("—")
@@ -555,8 +669,9 @@ class VariableEphemerisDialog(QDialog):
         self._epoch_now_label.setText("—" if forecast.current_epoch is None else f"{forecast.current_epoch:.3f}")
         self._verdict_label.setText(forecast.summary)
         self._clear_light_curve(_light_curve_ready_message(forecast))
-        self._update_pull_button()
+        self._update_target_actions()
         self._events_table.setRowCount(len(forecast.events))
+        self._events_table.setColumnHidden(2, not any(e.window_start_local for e in forecast.events))
         for row, event in enumerate(forecast.events):
             background, foreground = _row_colors(event)
             tooltip = event_sky_tooltip(event)
@@ -574,11 +689,18 @@ class VariableEphemerisDialog(QDialog):
                 foreground,
                 tooltip,
             )
+        for index, event in enumerate(forecast.events):
+            if event.local >= (forecast.night_start_local or datetime.now(event.local.tzinfo)):
+                self._events_table.scrollToItem(self._events_table.item(index, 0),
+                                               QAbstractItemView.ScrollHint.PositionAtTop)
+                break
         self._schedule_panel.show_forecast(forecast, fallback_schedule=self._site_schedule)
 
-    def _update_pull_button(self) -> None:
+    def _update_target_actions(self) -> None:
         forecast = self._forecast
         star = None if forecast is None else forecast.star
+        self._atlas_button.setVisible(star is not None)
+        self._atlas_button.setEnabled(star is not None and self._worker is None)
         ready = (
             self._worker is None
             and self._aid_worker is None
@@ -590,6 +712,7 @@ class VariableEphemerisDialog(QDialog):
             and forecast.current_epoch is not None
         )
         self._pull_light_curve_button.setEnabled(ready)
+        self._pull_light_curve_button.setVisible(star is not None)
         if ready:
             self._pull_light_curve_button.setToolTip(
                 "Download other observers' AAVSO photometry and plot the expected light curve on upcoming epochs. "
@@ -703,7 +826,7 @@ class VariableEphemerisDialog(QDialog):
                 except (RuntimeError, TypeError):
                     pass
             self._detach_thread(worker)
-        self._update_pull_button()
+        self._update_target_actions()
 
     def _cancel_aid_download(self) -> None:
         worker = self._aid_worker
@@ -759,8 +882,9 @@ class VariableEphemerisDialog(QDialog):
             if column not in (1, 2)
             else Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         )
-        item.setBackground(QBrush(background))
-        item.setForeground(QBrush(foreground))
+        if column == 0:
+            item.setBackground(QBrush(background))
+            item.setForeground(QBrush(foreground))
         item.setToolTip(tooltip)
         self._events_table.setItem(row, column, item)
 
@@ -792,7 +916,7 @@ _MOON_CURVE_COLOR = "#f4f7ff"
 _STAR_CURVE_COLOR = "#ffbf47"
 _LIGHT_CURVE_BAND_COLORS = ("#ffbf47", "#7eb6ff", "#ff8f8f", "#8ee0a6", "#d2a6ff", "#f4f7ff")
 _LIGHT_CURVE_EMPTY_MESSAGE = (
-    "Search a star, then use Light Curve to plot upcoming cycles from other observers' AAVSO data."
+    "Search for a star, then choose Get light curve to plot upcoming cycles from AAVSO observations."
 )
 _LIGHT_CURVE_NO_EPHEMERIS_MESSAGE = (
     "This star has no VSX period and epoch, so a future light curve cannot be placed."
@@ -814,7 +938,7 @@ def _light_curve_ready_message(forecast: VariableEphemerisForecast) -> str:
     if forecast.current_epoch is None:
         return _LIGHT_CURVE_NO_EPHEMERIS_MESSAGE
     return (
-        "Use Light Curve to fold AAVSO photometry onto epoch. "
+        "Choose Get light curve to fold AAVSO photometry onto epoch. "
         f"Current epoch is {forecast.current_epoch:.3f}; the curve to the right of that marker is still to come."
     )
 
@@ -850,10 +974,9 @@ class _EpochAxisItem(pg.AxisItem):
 class EpochLightCurvePanel(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setMinimumWidth(620)
+        self.setMinimumWidth(330)
 
         self._title = QLabel("Expected light curve", self)
-        self._title.setStyleSheet("color: #e8eef8;")
         title_font = self._title.font()
         title_font.setPointSize(title_font.pointSize() + 4)
         title_font.setBold(True)
@@ -861,10 +984,8 @@ class EpochLightCurvePanel(QWidget):
 
         self._summary_label = QLabel(_LIGHT_CURVE_EMPTY_MESSAGE, self)
         self._summary_label.setWordWrap(True)
-        self._summary_label.setStyleSheet("color: #b8c4d8;")
 
         self._star_label = QLabel("", self)
-        self._star_label.setStyleSheet("color: #e8eef8;")
         self._star_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
         self._star_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 
@@ -891,7 +1012,7 @@ class EpochLightCurvePanel(QWidget):
         view_box.setMouseEnabled(x=True, y=True)
         view_box.invertY(True)
         self._plot_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self._plot_widget.setMinimumHeight(320)
+        self._plot_widget.setMinimumHeight(200)
         self._curve_items: list[pg.PlotDataItem] = []
         self._now_line: pg.InfiniteLine | None = None
         self._style_plot()
@@ -899,10 +1020,9 @@ class EpochLightCurvePanel(QWidget):
         self._placeholder = QLabel(_LIGHT_CURVE_EMPTY_MESSAGE, self)
         self._placeholder.setWordWrap(True)
         self._placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._placeholder.setStyleSheet("color: #9aabc4;")
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 0, 0, 0)
+        layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(8)
         layout.addLayout(header)
         layout.addWidget(self._plot_widget, 1)
@@ -1041,12 +1161,8 @@ class EpochLightCurvePanel(QWidget):
 class TonightSchedulePanel(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setMinimumWidth(620)
+        self.setMinimumWidth(330)
         self.setObjectName("tonightSchedulePanel")
-        self.setStyleSheet(
-            "QWidget#tonightSchedulePanel { background-color: transparent; }"
-            "QLabel { color: #e8eef8; }"
-        )
 
         self._title = QLabel("Tonight's Schedule", self)
         title_font = self._title.font()
@@ -1054,23 +1170,29 @@ class TonightSchedulePanel(QWidget):
         title_font.setBold(True)
         self._title.setFont(title_font)
 
-        self._timezone_label = QLabel("All times are shown in observatory timezone.", self)
+        self._timezone_label = QLabel(self)
         self._timezone_label.setWordWrap(True)
-        self._timezone_label.setStyleSheet("color: #b8c4d8;")
 
         self._coords_dms_label = QLabel("", self)
-        self._coords_decimal_label = QLabel("", self)
         self._coords_dms_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self._coords_decimal_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self._moon_label = QLabel("", self)
+        self._dark_label = QLabel(self)
 
-        header_right = QWidget(self)
-        header_right_layout = QVBoxLayout(header_right)
-        header_right_layout.setContentsMargins(0, 0, 0, 0)
-        header_right_layout.setSpacing(2)
-        header_right_layout.addWidget(self._coords_dms_label, 0, Qt.AlignmentFlag.AlignRight)
-        header_right_layout.addWidget(self._coords_decimal_label, 0, Qt.AlignmentFlag.AlignRight)
-        header_right_layout.addWidget(self._moon_label, 0, Qt.AlignmentFlag.AlignRight)
+        self._metrics = QWidget(self)
+        metrics = QHBoxLayout(self._metrics)
+        metrics.setContentsMargins(0, 2, 0, 4)
+        metrics.setSpacing(12)
+        for title, value in (("Astronomical darkness", self._dark_label), ("Moon illumination", self._moon_label),
+                             ("Observing site", self._coords_dms_label)):
+            column = QVBoxLayout()
+            column.setSpacing(3)
+            caption = QLabel(title)
+            caption.setProperty("muted", True)
+            value.setProperty("metric", True)
+            value.setWordWrap(True)
+            column.addWidget(caption)
+            column.addWidget(value)
+            metrics.addLayout(column, 1)
 
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
@@ -1080,12 +1202,12 @@ class TonightSchedulePanel(QWidget):
         header_left.addWidget(self._title)
         header_left.addWidget(self._timezone_label)
         header.addLayout(header_left, 1)
-        header.addWidget(header_right, 0, Qt.AlignmentFlag.AlignTop)
 
         self._figure = Figure(figsize=(7.4, 4.2), facecolor=_SCHEDULE_FACE)
         self._axes = self._figure.add_subplot(111)
         self._canvas = FigureCanvasQTAgg(self._figure)
         self._canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._canvas.setMinimumSize(180, 140)
         self._canvas.setStyleSheet(f"background-color: {_SCHEDULE_FACE};")
         self._canvas.setCursor(Qt.CursorShape.CrossCursor)
         self._canvas.mpl_connect("motion_notify_event", self._handle_hover_move)
@@ -1107,23 +1229,25 @@ class TonightSchedulePanel(QWidget):
         )
         self._placeholder.setWordWrap(True)
         self._placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._placeholder.setStyleSheet("color: #9aabc4;")
+        self._twilight_times = QLabel(self)
+        self._twilight_times.setWordWrap(True)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 0, 0, 0)
-        layout.setSpacing(8)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(12)
         layout.addLayout(header)
+        layout.addWidget(self._metrics)
         layout.addWidget(self._canvas, 1)
-        layout.addWidget(self._placeholder)
+        layout.addWidget(self._twilight_times)
+        layout.addWidget(self._placeholder, 1)
         self.show_placeholder(
             "Set Observing Latitude/Longitude in Settings to plot tonight's altitude and twilight."
         )
 
     def show_placeholder(self, message: str) -> None:
-        self._timezone_label.setText("All times are shown in observatory timezone.")
-        self._coords_dms_label.setText("")
-        self._coords_decimal_label.setText("")
-        self._moon_label.setText("")
+        self._timezone_label.clear()
+        self._metrics.hide()
+        self._twilight_times.hide()
         self._placeholder.setText(message)
         self._placeholder.show()
         self._canvas.hide()
@@ -1159,16 +1283,25 @@ class TonightSchedulePanel(QWidget):
     ) -> None:
         self._placeholder.hide()
         self._canvas.show()
-        self._timezone_label.setText(
-            f"All times are shown in observatory timezone ({schedule.timezone_name})."
-        )
+        self._timezone_label.setText(f"{schedule.start_local:%A, %d %B %Y}   ·   {schedule.timezone_name}")
         dms, decimal = format_site_coordinate_lines(schedule.latitude_deg, schedule.longitude_deg)
         self._coords_dms_label.setText(dms)
-        self._coords_decimal_label.setText(decimal)
-        if schedule.moon_illumination_percent is None:
-            self._moon_label.setText("Moon Illumination: —")
+        self._coords_dms_label.setToolTip(decimal)
+        self._moon_label.setText("—" if schedule.moon_illumination_percent is None else f"{schedule.moon_illumination_percent:.0f}%")
+        start, end = schedule.dark_start_local, schedule.dark_end_local
+        if start and end:
+            self._dark_label.setText(f"{start:%H:%M} – {end:%H:%M}")
+        elif start:
+            self._dark_label.setText(f"From {start:%H:%M}")
+        elif end:
+            self._dark_label.setText(f"Until {end:%H:%M}")
         else:
-            self._moon_label.setText(f"Moon Illumination: {schedule.moon_illumination_percent:.0f}%")
+            self._dark_label.setText("—")
+        self._metrics.show()
+        self._twilight_times.setText("     ·     ".join(
+            f"{m.name}  {m.local:%H:%M}" for m in sorted(schedule.marks, key=lambda m: m.local)
+            if m.name != "Astronomical Dark"))
+        self._twilight_times.setVisible(bool(self._twilight_times.text()))
         self._draw_schedule(schedule, list(events), star_name)
         self._canvas.draw_idle()
 
@@ -1217,7 +1350,7 @@ class TonightSchedulePanel(QWidget):
         self._axes.set_yticks((0, 15, 30, 45, 60, 75, 90))
         self._axes.set_xlim(times[0], times[-1])
         self._axes.set_ylabel("Altitude (degrees)")
-        self._axes.xaxis.set_major_locator(mdates.HourLocator(interval=1))
+        self._axes.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=4, maxticks=9, interval_multiples=True))
         self._axes.xaxis.set_major_formatter(FuncFormatter(_format_hour_tick))
         self._axes.tick_params(axis="x", labelrotation=0, labelsize=8)
         self._axes.tick_params(axis="y", labelsize=8)
@@ -1238,7 +1371,7 @@ class TonightSchedulePanel(QWidget):
             )
             legend.set_zorder(6)
         self._prepare_hover(times, moon_alts, star_alts, star_name)
-        self._figure.subplots_adjust(left=0.08, right=0.98, top=0.86, bottom=0.12)
+        self._figure.set_layout_engine("constrained")
 
     def _draw_twilight_bands(self, samples, times) -> None:
         start_index = 0
@@ -1267,18 +1400,7 @@ class TonightSchedulePanel(QWidget):
                     zorder=4,
                 )
                 continue
-            self._axes.axvline(x, color="#c5d2ea", linewidth=0.8, linestyle="--", zorder=2)
-            self._axes.text(
-                x,
-                y_max * 0.98,
-                mark.name,
-                color="#e8eef8",
-                fontsize=8,
-                rotation=90,
-                ha="right",
-                va="top",
-                zorder=4,
-            )
+            self._axes.axvline(x, color="#c5d2ea", linewidth=0.7, linestyle="--", alpha=.55, zorder=2)
 
     def _mark_eclipse_windows(self, schedule: TonightSchedule, events: list[VariableEphemerisEvent]) -> None:
         xlim = self._axes.get_xlim()
@@ -1526,7 +1648,8 @@ class TonightSchedulePanel(QWidget):
         self._axes.tick_params(colors=_SCHEDULE_AXIS, which="both")
         self._axes.yaxis.label.set_color(_SCHEDULE_AXIS)
         self._axes.xaxis.label.set_color(_SCHEDULE_AXIS)
-        self._axes.grid(False)
+        self._axes.spines[["top", "right"]].set_visible(False)
+        self._axes.grid(axis="y", color=_SCHEDULE_AXIS, linewidth=.6, alpha=.14)
 
 
 def _twilight_band_color(sun_altitude_deg: float) -> str:

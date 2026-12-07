@@ -61,6 +61,12 @@ def test_unequal_ensemble_tracks_transparency_and_detects_bad_reference():
     assert targets[4].comparison_scatter > .18 and targets[4].excluded_from_analysis
 
 
+def test_default_ensemble_uses_two_comparison_stars():
+    observations = [row(0), *(row(0, name) for name in ("a", "b", "c", "d", "e"))]
+    target = next(r for r in apply_differential_photometry(observations) if r.is_variable)
+    assert len(target.comparison_source_ids) == 2
+
+
 def test_automatic_ensemble_favors_repeatably_precise_reserve():
     inputs = []
     for i in range(5):

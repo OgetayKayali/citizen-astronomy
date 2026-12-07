@@ -4,12 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "citizen-photometry"
-version = "0.1.1a22"
+version = "0.1.1a23"
 description = "Desktop tool for citizen-science photometry from FITS image series."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "astropy>=6.1",
+    "batman-package>=2.5.3,<3",
+    "scipy>=1.13",
     "astroquery>=0.4.10",
     "ijson>=3.3,<4",
     "imageio>=2.37",
@@ -45,4 +47,4 @@ citizen-photometry = "photometry_app.main:main"
 include = ["photometry_app*"]
 
 [tool.setuptools.package-data]
-photometry_app = ["data/*.json", "data/location_map.mbtiles", "data/location_map.txt", "data/earth_blue_marble.jpg", "data/earth_blue_marble.txt", "data/milky_way_diffuse.png", "data/horizon_meadow.webp", "native/cast_stellar_lab.dll", "native/libcast_stellar_lab.so", "native/libcast_stellar_lab.dylib"]
+photometry_app = ["data/*.json", "data/transit_limb_darkening.csv", "data/location_map.mbtiles", "data/location_map.txt", "data/earth_blue_marble.jpg", "data/earth_blue_marble.txt", "data/milky_way_diffuse.png", "data/horizon_meadow.webp", "native/cast_stellar_lab.dll", "native/libcast_stellar_lab.so", "native/libcast_stellar_lab.dylib"]

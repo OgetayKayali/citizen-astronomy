@@ -898,7 +898,7 @@ class ExportersTest(unittest.TestCase):
                 line for line in (root / "exports" / "R_Cas_aavso_extended.txt").read_text(encoding="ascii").splitlines()
                 if line and not line.startswith("#")
             ][0]
-            expected_jd = f"{Time(start_time + timedelta(seconds=60.0), scale='utc').jd:.5f}"
+            expected_jd = f"{Time(start_time + timedelta(seconds=60.0), scale='utc').jd:.6f}"
 
             self.assertEqual(export_line.split(",")[1], expected_jd)
 

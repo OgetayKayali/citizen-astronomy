@@ -248,6 +248,7 @@ def differential_source_training_features(
     series_list: list[LightCurveSeries],
     settings: AppSettings | None = None,
     scan_results: list[FileScanResult] | None = None,
+    unique_file_count: int | None = None,
 ) -> dict[str, float]:
     settings = settings if settings is not None else AppSettings()
     scan_results = [] if scan_results is None else scan_results
@@ -395,7 +396,8 @@ def differential_source_training_features(
     flagged_count = sum(1 for measurement in measurements if measurement.flags)
     saturated_count = sum(1 for measurement in measurements if measurement.is_saturated)
     near_saturated_count = sum(1 for measurement in measurements if measurement.is_near_saturated)
-    unique_file_count = len({measurement.file_path.resolve() for measurement in measurements if measurement.file_path.exists()})
+    if unique_file_count is None:
+        unique_file_count = len({path.resolve() for path in {m.file_path for m in measurements} if path.exists()})
     unique_filter_count = len({measurement.filter_name or "-" for measurement in measurements})
     first_observation = min((measurement.observation_time for measurement in measurements), default=None)
     last_observation = max((measurement.observation_time for measurement in measurements), default=None)
@@ -686,6 +688,11 @@ class CandidateTrainingStore:
         )
 
     def predict(self, mode: str, features: dict[str, float]) -> CandidatePrediction | None:
+        predictor = self.load_predictor(mode)
+        return predictor(features) if predictor is not None else None
+
+    def load_predictor(self, mode: str):
+        """Load the model once for a batch of sources from the same observing run."""
         row = self._latest_model_row(_normalize_text(mode))
         if row is None:
             return None
@@ -693,21 +700,21 @@ class CandidateTrainingStore:
         if not isinstance(feature_names, list):
             return None
         model = pickle.loads(row["model_blob"])
-        vector = np.array([_feature_vector(_numeric_features(features), [str(name) for name in feature_names])], dtype=float)
-        predicted_label = str(model.predict(vector)[0])
-        probabilities: dict[str, float] = {}
-        confidence = 1.0
-        if hasattr(model, "predict_proba"):
-            probability_values = model.predict_proba(vector)[0]
-            classes = [str(item) for item in getattr(model, "classes_", [])]
-            probabilities = {label: float(value) for label, value in zip(classes, probability_values)}
-            confidence = float(probabilities.get(predicted_label, max(probabilities.values(), default=1.0)))
-        return CandidatePrediction(
-            model_id=str(row["model_id"]),
-            label=predicted_label,
-            confidence=confidence,
-            probabilities=probabilities,
-        )
+        names = [str(name) for name in feature_names]
+        model_id = str(row["model_id"])
+
+        def predict_source(features):
+            vector = np.array([_feature_vector(_numeric_features(features), names)], dtype=float)
+            predicted_label = str(model.predict(vector)[0])
+            probabilities = {}
+            confidence = 1.0
+            if hasattr(model, "predict_proba"):
+                values = model.predict_proba(vector)[0]
+                probabilities = dict(zip(map(str, getattr(model, "classes_", [])), map(float, values)))
+                confidence = probabilities.get(predicted_label, max(probabilities.values(), default=1.0))
+            return CandidatePrediction(model_id=model_id, label=predicted_label, confidence=confidence, probabilities=probabilities)
+
+        return predict_source
 
     def training_summary(self, mode: str) -> str:
         normalized_mode = _normalize_text(mode)

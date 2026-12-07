@@ -2033,14 +2033,9 @@ class CatalogService:
 
                 continue
 
-            try:
-
-                ra_deg = float(_row_value(row, "ra"))
-
-                dec_deg = float(_row_value(row, "dec"))
-
-            except (TypeError, ValueError):
-
+            ra_deg = _archive_value(row, "ra")
+            dec_deg = _archive_value(row, "dec")
+            if ra_deg is None or dec_deg is None or abs(dec_deg) > 90:
                 continue
 
             exoplanets.append(
@@ -2057,7 +2052,7 @@ class CatalogService:
 
                     dec_deg=dec_deg,
 
-                    magnitude=_as_float(_row_value(row, "sy_vmag")),
+                    magnitude=_archive_value(row, "sy_vmag"),
 
                     is_variable=False,
 
@@ -2073,15 +2068,22 @@ class CatalogService:
 
                         "discovery_facility": str(_row_value(row, "disc_facility", "")).strip(),
 
-                        "orbital_period_days": _as_float(_row_value(row, "pl_orbper")),
+                        "orbital_period_days": _archive_value(row, "pl_orbper"),
 
-                        "transit_duration_hours": _as_float(_row_value(row, "pl_trandur")),
+                        "transit_duration_hours": _archive_value(row, "pl_trandur"),
 
-                        "planet_radius_earth": _as_float(_row_value(row, "pl_rade")),
+                        "planet_radius_earth": _archive_value(row, "pl_rade"),
 
-                        "planet_mass_earth": _as_float(_row_value(row, "pl_bmasse")),
+                        "planet_mass_earth": _archive_value(row, "pl_bmasse"),
 
-                        "transit_depth_ppm": _as_float(_row_value(row, "pl_trandep")),
+                        "transit_depth_ppm": _archive_value(row, "pl_trandep", 10000.0),
+                        "transiting": _archive_value(row, "tran_flag") == 1,
+                        "archive_transit_shape": {
+                            key: _archive_value(row, column) for key, column in (
+                                ("rp_over_rs", "pl_ratror"), ("sma_over_rs", "pl_ratdor"),
+                                ("inclination", "pl_orbincl"), ("eccentricity", "pl_orbeccen"),
+                                ("periastron", "pl_orblper"), ("teff", "st_teff"), ("logg", "st_logg"))
+                        },
 
                     },
 
@@ -2089,6 +2091,39 @@ class CatalogService:
 
             )
 
+        transiting = {p.name: p for p in exoplanets if p.metadata["transiting"]}
+        if transiting:
+            try:
+                timings = NasaExoplanetArchive.query_region(table="ps", coordinates=center, radius=radius,
+                    select="pl_name,pl_refname,pl_tsystemref,pl_tranmid,pl_orbper,pl_tranmiderr1,pl_tranmiderr2,pl_orbpererr1,pl_orbpererr2",
+                    cache=False)
+            except Exception:
+                timings = ()
+            for row in timings:
+                planet = transiting.get(str(row["pl_name"]).strip())
+                if planet is None:
+                    continue
+                clock = re.sub("[^A-Z]", "", str(row["pl_tsystemref"]).upper())
+                epoch, period = _archive_value(row, "pl_tranmid"), _archive_value(row, "pl_orbper")
+                if clock != "BJDTDB" or not epoch or not period or period <= 0:
+                    continue
+                previous = planet.metadata.get("transit_parameters", {})
+                if previous.get("t0_bjd_tdb", 0) >= epoch:
+                    continue
+                shape = dict(planet.metadata["archive_transit_shape"])
+                if shape["eccentricity"] == 0:
+                    shape["periastron"] = 90.
+                duration = planet.metadata["transit_duration_hours"]
+                if not duration or any(shape[k] is None for k in shape):
+                    continue
+                def uncertainty(column):
+                    errors = [_archive_value(row, column + suffix) for suffix in ("err1", "err2")]
+                    return max((abs(e) for e in errors if e is not None), default=None)
+                planet.metadata.update(transit_catalog_source="NASA Exoplanet Archive (PS / PSCompPars)",
+                    transit_catalog_date="archive query", transit_parameters=dict(shape, name=planet.name,
+                    star=planet.metadata["host_name"], period_days=period, t0_bjd_tdb=epoch,
+                    period_unc=uncertainty("pl_orbper"), t0_unc=uncertainty("pl_tranmid"), duration_hours=duration,
+                    ephem_parameters_ref=str(row["pl_refname"]), transit_parameters_ref="NASA PSCompPars"))
         return exoplanets
 
 
@@ -2121,6 +2156,8 @@ class CatalogService:
 
         from hashlib import sha256
         base_key = self._cache_key(solved_field)
+        if include_exoplanets:
+            base_key = base_key.removesuffix(".json") + "_exo-v2.json"
         if include_gaia:
             chart = str(aavso_chart_id or "").strip().upper()
             tag = sha256(chart.encode("utf-8")).hexdigest()[:12] if chart else "auto"
@@ -3263,6 +3300,12 @@ def _row_value(row: object, key: str, default: object = None) -> object:
 
 
 
+
+
+def _archive_value(row, column, scale=1.0):
+    value = _row_value(row, column)
+    number = _as_float(getattr(value, "value", value))
+    return number * scale if number is not None and math.isfinite(number) else None
 
 
 def _as_float(value: object) -> float | None:
