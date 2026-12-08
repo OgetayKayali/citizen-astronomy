@@ -4,46 +4,14 @@ from bisect import bisect_left
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, time, timedelta
 from functools import lru_cache
-from importlib import resources
-import json
 import math
-import re
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QTransform
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
+from photometry_app.core.sky_atlas import sky_atlas_bayer_designation
 from photometry_app.core.variable_ephemeris import _observer_location, _resolve_timezone, _sample_tonight_schedule
-
-_GREEK = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega".split()
-_SYMBOLS = "αβγδεζηθικλμνξοπρστυφχψω"
-_BAYER = re.compile(r"^(" + "|".join(_GREEK + list(_SYMBOLS) + ["a"]) +
-                    r")([0-9¹²³]*)\s+(.+)$", re.I)
-
-
-@lru_cache(maxsize=1)
-def _constellation_designations():
-    path = resources.files("photometry_app").joinpath("data/constellations.json")
-    with path.open(encoding="utf-8") as stream:
-        features = json.load(stream)["features"]
-    names = {}
-    for feature in features:
-        entry = feature["properties"]
-        for spelling in (entry["gen"], entry["desig"]):
-            names[spelling.casefold()] = entry["desig"]
-    return names
-
-
-def _bayer_key(name):
-    match = _BAYER.fullmatch(name)
-    if match:
-        greek, component, constellation = match.groups()
-        abbreviation = _constellation_designations().get(constellation.casefold())
-        if abbreviation:
-            greek = greek.casefold()
-            symbol = _SYMBOLS[_GREEK.index(greek)] if greek in _GREEK else ("α" if greek == "a" else greek)
-            return symbol, component.translate(str.maketrans("¹²³", "123")), abbreviation
-    return None
 
 
 def object_names(obj):
@@ -56,12 +24,14 @@ def object_names(obj):
             seen.add(alias.casefold())
     if "star" not in obj.object_type.casefold():
         return obj.name, tuple(aliases)
-    designation = next((name for name in (obj.name, *aliases) if _bayer_key(name)), None)
-    if not designation:
-        return obj.name, tuple(aliases)
-    identity = _bayer_key(designation)
-    title = obj.name if designation == obj.name else f"{obj.name} ({designation})"
-    return title, tuple(alias for alias in aliases if _bayer_key(alias) != identity)
+    primary = sky_atlas_bayer_designation(obj.name)
+    aliases = list(dict.fromkeys(sky_atlas_bayer_designation(alias) or alias for alias in aliases))
+    if obj.designation_label:
+        return obj.designation_label, tuple(name for name in (primary or obj.name, *aliases)
+                                            if name != obj.designation_label)
+    designation = primary or next((alias for alias in aliases if sky_atlas_bayer_designation(alias)), None)
+    title = f"{obj.name} ({designation})" if designation and not primary else primary or obj.name
+    return title, tuple(alias for alias in aliases if alias != designation)
 
 
 def category_color(kind):

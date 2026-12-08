@@ -41,18 +41,20 @@ class StarCatalogDownloadEstimate:
 _STAR_CATALOG_ESTIMATE_ANCHORS: tuple[tuple[float, str, int, float, str], ...] = (
     (6.0, "Hipparcos", 5_000, 0.7, "Bright stars only"),
     (8.0, "Hipparcos", 45_000, 5.0, "Hipparcos all-sky"),
-    (9.5, "Hipparcos", 99_000, 12.0, "Default Hipparcos cut"),
+    (9.5, "Hipparcos", 99_000, 12.0, "Base Hipparcos catalog"),
     (10.5, "Hipparcos + Tycho-2", 280_000, 40.0, "Adds Tycho-2 mid-faint stars"),
     (11.5, "Tycho-2", 700_000, 95.0, "Dense Tycho-2 coverage"),
     (12.5, "Tycho-2", 1_800_000, 240.0, "Near-complete Tycho-2"),
     (13.5, "Gaia DR3", 6_000_000, 850.0, "Large download; stored on disk"),
     (14.5, "Gaia DR3", 18_000_000, 2_500.0, "Very large download"),
-    (15.0, "Gaia DR3", 35_000_000, 4_800.0, "Largest supported all-sky cut"),
+    (15.0, "Gaia DR3", 35_000_000, 4_800.0, "All-sky catalog"),
+    (16.0, "Gaia DR3", 73_000_000, 5_000.0, "Estimated CSV transfer; downloaded in sections"),
+    (18.0, "Gaia DR3", 300_000_000, 20_000.0, "Estimated CSV transfer; allow about 10 GB for Gaia on disk"),
 )
 
 
 def estimate_star_catalog_download(magnitude_limit: float) -> StarCatalogDownloadEstimate:
-    limit = max(4.0, min(15.0, float(magnitude_limit)))
+    limit = max(4.0, min(18.0, float(magnitude_limit)))
     lower = _STAR_CATALOG_ESTIMATE_ANCHORS[0]
     upper = _STAR_CATALOG_ESTIMATE_ANCHORS[-1]
     for anchor in _STAR_CATALOG_ESTIMATE_ANCHORS:

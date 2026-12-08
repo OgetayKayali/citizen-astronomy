@@ -687,7 +687,20 @@ void main() {
 
     def set_static_catalog(self, stars: Sequence[StarCatalogInput]) -> None:
         """Pack immutable celestial star data once; upload on the next GL draw."""
+        self.set_packed_static_catalog(self.pack_static_catalog(stars))
+
+    @staticmethod
+    def pack_static_catalog(stars: Sequence[StarCatalogInput]) -> np.ndarray:
+        """Create CPU-side vertex data without accessing a renderer or GL context."""
         ordered = sorted(stars, key=lambda star: (star.magnitude, star.star_id))
+        return StarRenderer.pack_ordered_catalog(
+            ordered, [star.magnitude for star in ordered], [star.star_id for star in ordered],
+            [star.arrival_offset for star in ordered],
+        )
+
+    @staticmethod
+    def pack_ordered_catalog(ordered, magnitudes, star_ids, arrival_offsets=1.0) -> np.ndarray:
+        """Pack magnitude-ordered stars directly from their shared position and color attributes."""
         count = len(ordered)
         data = np.empty((count, _CATALOG_FLOATS), dtype=np.float32)
         if count:
@@ -697,16 +710,18 @@ void main() {
             data[:, 0] = cos_dec * np.cos(ra)
             data[:, 1] = cos_dec * np.sin(ra)
             data[:, 2] = np.sin(dec)
-            data[:, 3] = [star.magnitude for star in ordered]
+            data[:, 3] = magnitudes
             colors = [star.color or "#f8fbff" for star in ordered]
             palette_indices = {color: index for index, color in enumerate(dict.fromkeys(colors))}
             palette = np.array([_srgb_hex_to_linear(color) for color in palette_indices])
             data[:, 4:7] = palette[np.fromiter(map(palette_indices.__getitem__, colors), dtype=np.intp, count=count)]
-            data[:, 7] = np.fromiter(
-                ((int(star.star_id) * 2654435761) & 0xFFFFFFFF for star in ordered), dtype=np.uint32, count=count
-            ) / 4294967295.0
-            data[:, 8] = [star.star_id for star in ordered]
-            data[:, 9] = [star.arrival_offset for star in ordered]
+            ids = np.asarray(star_ids, dtype=np.uint32)
+            data[:, 7] = (ids * np.uint32(2654435761)) / 4294967295.0
+            data[:, 8] = star_ids
+            data[:, 9] = arrival_offsets
+        return data
+
+    def set_packed_static_catalog(self, data: np.ndarray) -> None:
         self._catalog_cpu_data = data
         self._catalog_generation += 1
         self._catalog_gpu_generation = -1

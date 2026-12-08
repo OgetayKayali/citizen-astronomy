@@ -22,9 +22,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from photometry_app.core.sky_atlas import (
+    SKY_ATLAS_MARKER_COLORS, SkyAtlasObject, format_sky_atlas_search_result_title,
+    search_hash_pn_online, sky_atlas_marker_color, sky_atlas_search_catalog_caption,
+)
 from photometry_app.ui.sky_atlas_controls import ATLAS_SETTINGS_STYLE, panel_heading
 from photometry_app.ui.sky_atlas_dock import dock_icon
-from photometry_app.core.sky_atlas import SkyAtlasObject, format_sky_atlas_search_result_title
+from photometry_app.ui.sky_view_label_renderer import GpuMarkerDraw, MarkerShape, sky_marker_shape
 
 
 class _SearchResultBridge(QObject):
@@ -33,6 +37,10 @@ class _SearchResultBridge(QObject):
 
 class _SkyResultDelegate(QStyledItemDelegate):
     """Keep the target name prominent and its catalog details on a second line."""
+
+    def __init__(self, parent: QWidget, marker_colors: dict[str, str]) -> None:
+        super().__init__(parent)
+        self._marker_colors = marker_colors
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
         return QSize(1, 2 * option.fontMetrics.height() + 16)
@@ -51,6 +59,12 @@ class _SkyResultDelegate(QStyledItemDelegate):
         painter.save()
         bounds = option.rect.adjusted(11, 5, -11, -5)
         painter.setClipRect(bounds)
+        shape = sky_marker_shape(target.object_type)
+        color = QColor(sky_atlas_marker_color(target, self._marker_colors))
+        radius = 4 if shape == MarkerShape.CIRCLE else 10
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        GpuMarkerDraw(bounds.left() + 10, bounds.center().y(), radius, color, color, shape=shape).paint(painter)
+        bounds.adjust(30, 0, 0, 0)
         font = QFont(option.font)
         metrics = QFontMetrics(font)
         height = metrics.height()
@@ -62,7 +76,7 @@ class _SkyResultDelegate(QStyledItemDelegate):
         font.setWeight(QFont.Weight.DemiBold)
         painter.setFont(font)
         name_width = max(0, bounds.width() - type_width - 12)
-        name = QFontMetrics(font).elidedText(target.name, Qt.TextElideMode.ElideRight, name_width)
+        name = QFontMetrics(font).elidedText(target.display_name, Qt.TextElideMode.ElideRight, name_width)
         painter.setPen(QColor("#f2f7ff"))
         painter.drawText(QRect(bounds.left(), bounds.top(), name_width, height), align, name)
         painter.setFont(option.font)
@@ -82,6 +96,7 @@ class SkyAtlasSearchDialog(QDialog):
         search_callback: Callable[[str], tuple[SkyAtlasObject, ...]],
         *,
         parent: QWidget | None = None,
+        marker_color_overrides: dict[str, str] | None = None,
     ) -> None:
         super().__init__(parent)
         self._search_callback = search_callback
@@ -110,12 +125,25 @@ class SkyAtlasSearchDialog(QDialog):
         root.addWidget(shell)
 
         layout = QVBoxLayout(shell)
+        self._content_layout = layout
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(9)
         header = QHBoxLayout()
         header.addWidget(panel_heading("Search the sky", title=True))
         header.addStretch(1)
-        close_button = QPushButton("Close")
+        self._count_label = QLabel()
+        self._count_label.setObjectName("skyAtlasSearchCount")
+        header.addWidget(self._count_label)
+        self._hash_button = QPushButton("Search HASH PN online")
+        self._hash_button.setObjectName("skyAtlasSearchOnline")
+        self._hash_button.setAutoDefault(False)
+        self._hash_button.setEnabled(False)
+        self._hash_button.clicked.connect(lambda: self._dispatch_search(online=True))
+        close_button = QPushButton("×")
+        close_button.setObjectName("skyAtlasSearchClose")
+        close_button.setAccessibleName("Close search")
+        close_button.setToolTip("Close search (Esc)")
+        close_button.setFixedSize(26, 26)
         close_button.setAutoDefault(False)
         close_button.clicked.connect(self.reject)
         header.addWidget(close_button)
@@ -133,10 +161,12 @@ class SkyAtlasSearchDialog(QDialog):
         self._status_label = QLabel()
         self._status_label.setObjectName("skyAtlasSearchStatus")
         self._status_label.setWordWrap(True)
+        self._status_label.setTextFormat(Qt.TextFormat.PlainText)
 
         self._results_list = QListWidget()
         self._results_list.setObjectName("skyAtlasSearchResults")
-        self._results_list.setItemDelegate(_SkyResultDelegate(self._results_list))
+        marker_colors = SKY_ATLAS_MARKER_COLORS | (marker_color_overrides or {})
+        self._results_list.setItemDelegate(_SkyResultDelegate(self._results_list, marker_colors))
         self._results_list.setAccessibleName("Matching sky objects")
         self._results_list.setUniformItemSizes(True)
         self._results_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -146,17 +176,31 @@ class SkyAtlasSearchDialog(QDialog):
         self._results_list.itemActivated.connect(self._accept_item)
         self._results_list.itemClicked.connect(self._accept_item)
 
-        hint = QLabel("↑ ↓  Select     Enter  Go to object     Esc  Close")
+        hint = QLabel("↑ ↓  Select     Enter  Go to object")
         hint.setObjectName("skyAtlasSearchHint")
         self._keyboard_hint = hint
         layout.addWidget(self._search_input)
         layout.addWidget(self._status_label)
         layout.addWidget(self._results_list)
-        layout.addWidget(hint)
+        footer = QHBoxLayout()
+        footer.addWidget(hint)
+        footer.addStretch(1)
+        footer.addWidget(self._hash_button)
+        layout.addLayout(footer)
         self.setStyleSheet(ATLAS_SETTINGS_STYLE + """
             QFrame#skyAtlasSearchShell { background: #101925; border: 1px solid #43596c; border-radius: 8px; }
-            QLabel#skyAtlasSearchHint { color: #a5b8ca; }
-            QLabel#skyAtlasSearchStatus { color: #98d5e2; }
+            QLabel#skyAtlasSearchHint, QLabel#skyAtlasSearchCount,
+            QLabel#skyAtlasSearchStatus { color: #afc2d1; }
+            QPushButton#skyAtlasSearchClose, QPushButton#skyAtlasSearchOnline {
+                color: #9fd4e2; background: transparent; border: 1px solid transparent;
+                padding: 2px 5px; border-radius: 4px; min-height: 0;
+            }
+            QPushButton#skyAtlasSearchClose { font-size: 17px; padding: 0; }
+            QPushButton#skyAtlasSearchClose:hover, QPushButton#skyAtlasSearchOnline:hover,
+            QPushButton#skyAtlasSearchClose:focus, QPushButton#skyAtlasSearchOnline:focus {
+                background: #203440; border-color: #557e8d;
+            }
+            QPushButton#skyAtlasSearchOnline:disabled { color: #7c90a0; }
             QLineEdit#skyAtlasSearchInput {
                 color: #edf6ff; background: #192632; border: 1px solid #43596c;
                 border-radius: 5px; padding: 5px 7px; min-height: 24px;
@@ -164,7 +208,7 @@ class SkyAtlasSearchDialog(QDialog):
             }
             QLineEdit#skyAtlasSearchInput:focus { border-color: #86cfdf; }
             QListWidget#skyAtlasSearchResults {
-                background: #101925; border: 1px solid #324554; border-radius: 5px; padding: 2px;
+                background: #101925; border: none; padding: 0;
                 outline: none;
             }
             QListWidget#skyAtlasSearchResults::item { border: 1px solid transparent; border-radius: 4px; }
@@ -176,16 +220,25 @@ class SkyAtlasSearchDialog(QDialog):
         """)
         self._show_empty_prompt()
         self.setTabOrder(self._search_input, self._results_list)
-        self.setTabOrder(self._results_list, close_button)
+        self.setTabOrder(self._results_list, self._hash_button)
+        self.setTabOrder(self._hash_button, close_button)
 
     def _fit_results(self, count: int) -> None:
         self._results_list.setVisible(count > 0)
+        self._status_label.setVisible(count == 0)
+        self._count_label.setVisible(count > 0)
         self._keyboard_hint.setVisible(count > 0)
         if count:
-            height = min(count, 5) * self._results_list.sizeHintForRow(0) + 8
+            self._count_label.setText(f"{count} match{'es' if count != 1 else ''}")
+            height = min(count, 5) * self._results_list.sizeHintForRow(0) + 2 * self._results_list.frameWidth()
             self._results_list.setFixedHeight(min(height, max(80, self.screen().availableGeometry().height() - 200)))
-        self.layout().activate()
-        self.adjustSize()
+        self._content_layout.invalidate()
+        self._content_layout.activate()
+        if self._content_layout.hasHeightForWidth():
+            height = self._content_layout.totalHeightForWidth(self.width())
+        else:
+            height = self._content_layout.totalSizeHint().height()
+        self.setFixedHeight(height)
         if self.isVisible():
             screen = self.screen().availableGeometry()
             if self.frameGeometry().bottom() > screen.bottom():
@@ -219,6 +272,7 @@ class SkyAtlasSearchDialog(QDialog):
         return payload if isinstance(payload, SkyAtlasObject) else None
 
     def set_query(self, query: str) -> None:
+        self._hash_button.setEnabled(bool(query.strip()))
         self._debounce.stop()
         self._search_input.blockSignals(True)
         self._search_input.setText(query)
@@ -231,11 +285,7 @@ class SkyAtlasSearchDialog(QDialog):
         self._apply_results(stripped, tuple(self._search_callback(stripped)))
 
     def center_on_widget(self, widget: QWidget) -> None:
-        host = widget.window() if widget is not None else None
-        frame = host.frameGeometry() if host is not None else widget.frameGeometry()
-        dialog_size = self.frameGeometry().size()
-        if dialog_size.width() < 200 or dialog_size.height() < 200:
-            dialog_size = self.size()
+        frame = widget.window().frameGeometry()
         top_left = frame.center() - self.rect().center()
         self.move(top_left)
 
@@ -268,6 +318,7 @@ class SkyAtlasSearchDialog(QDialog):
 
     def _on_query_changed(self, query: str) -> None:
         stripped = str(query or "").strip()
+        self._hash_button.setEnabled(bool(stripped))
         self._debounce.stop()
         if not stripped:
             self._search_token += 1
@@ -277,24 +328,36 @@ class SkyAtlasSearchDialog(QDialog):
         self._applied_query = ""
         self._results_list.clear()
         self._status_label.setText("Searching…")
+        self._fit_results(0)
         self._debounce.start()
 
-    def _dispatch_search(self) -> None:
+    def _dispatch_search(self, *, online: bool = False) -> None:
+        self._debounce.stop()
         query = str(self._search_input.text() or "").strip()
         if not query:
             self._show_empty_prompt()
             return
         self._search_token += 1
         token = self._search_token
-        callback = self._search_callback
+        callback = search_hash_pn_online if online else self._search_callback
+        if online:
+            self._results = ()
+            self._applied_query = query
+            self._results_list.clear()
+            self._hash_button.setEnabled(False)
+            self._status_label.setText("Searching HASH PN online…")
+            self._fit_results(0)
         bridge = self._bridge
 
         def _run() -> None:
             try:
                 results = tuple(callback(query))
-            except Exception:
-                results = ()
-            bridge.completed.emit(token, query, results)
+            except Exception as exc:
+                results = str(exc) if online else ()
+            try:
+                bridge.completed.emit(token, query, results)
+            except RuntimeError:
+                pass  # The search window closed during the request.
 
         self._executor.submit(_run)
 
@@ -302,6 +365,11 @@ class SkyAtlasSearchDialog(QDialog):
         if token != self._search_token:
             return
         if str(query or "").strip() != str(self._search_input.text() or "").strip():
+            return
+        self._hash_button.setEnabled(bool(query))
+        if isinstance(results, str):
+            self._status_label.setText(results)
+            self._fit_results(0)
             return
         payload = results if isinstance(results, tuple) else ()
         self._apply_results(str(query), payload)
@@ -311,11 +379,10 @@ class SkyAtlasSearchDialog(QDialog):
         self._results = tuple(results)
         self._results_list.clear()
         if not self._results:
-            self._fit_results(0)
             self._status_label.setText(f"No objects match “{self._applied_query}”.")
+            self._fit_results(0)
             return
         count = len(self._results)
-        self._status_label.setText(f"{count} match{'es' if count != 1 else ''}  ·  most relevant first")
         for sky_object in self._results:
             item = QListWidgetItem(self._format_result_text(sky_object))
             item.setData(Qt.ItemDataRole.UserRole, sky_object)
@@ -326,7 +393,7 @@ class SkyAtlasSearchDialog(QDialog):
     def _format_result_text(self, sky_object: SkyAtlasObject) -> str:
         title = format_sky_atlas_search_result_title(sky_object)
         details: list[str] = []
-        catalog = str(sky_object.catalog or "").strip()
+        catalog = sky_atlas_search_catalog_caption(sky_object)
         if catalog:
             details.append(catalog)
         if sky_object.magnitude is not None:

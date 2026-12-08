@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import csv
+import gzip
+from io import BytesIO
 import json
 import math
 import re
@@ -40,7 +42,7 @@ _HASH_PN_VIZIER_CATALOG = "V/163/pnmain"
 _DEFAULT_SCIENTIFIC_STAR_MAGNITUDE_LIMIT = 9.5
 _HIPPARCOS_PRACTICAL_MAGNITUDE_LIMIT = 12.0
 _TYCHO_PRACTICAL_MAGNITUDE_LIMIT = 12.5
-_MAX_SKY_ATLAS_STAR_MAGNITUDE_LIMIT = 15.0
+_MAX_IN_MEMORY_STAR_MAGNITUDE = 15.0
 SKY_ATLAS_WIDE_FIELD_STAR_MAGNITUDE = 5.0
 SKY_ATLAS_STARTUP_STAR_MAGNITUDE = 6.5
 _STARTUP_CACHE_FALLBACK_SLACK_MAG = 1.0
@@ -71,6 +73,8 @@ _DEEP_SKY_CATALOG_COLORS = {
     "RCW": "#fdba74",
     "HASH PN": "#5eead4",
 }
+SKY_ATLAS_NAMED_MARKER_GROUP = "Special names"
+SKY_ATLAS_MARKER_COLORS = {SKY_ATLAS_NAMED_MARKER_GROUP: "#ffdc64", **_DEEP_SKY_CATALOG_COLORS}
 _HASH_PN_SKIP_STATUSES = frozenset({"Q", "TEST"})
 _HASH_PN_STATUS_TYPES: dict[str, str] = {
     "T": "Planetary Nebula",
@@ -88,6 +92,15 @@ _HASH_PN_STATUS_TYPES: dict[str, str] = {
     "G?": "Galaxy",
 }
 _HIPPARCOS_IDENTIFIER_PATTERN = re.compile(r"^HIP\s*(\d+)\b", flags=re.IGNORECASE)
+_GREEK_LETTERS = dict(zip(
+    "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega".split(),
+    "αβγδεζηθικλμνξοπρστυφχψω",
+    strict=True,
+))
+_BAYER_DESIGNATION = re.compile(
+    r"(" + "|".join((*_GREEK_LETTERS, *_GREEK_LETTERS.values())) + r")([\d¹²³]*)\s+(.+?)(\s+[A-D])?", re.I,
+)
+_TYCHO_FIELD_IDENTIFIER = re.compile(r"TYC [0-9]+-[0-9]+-[0-9]+")
 _MESSIER_PATTERN = re.compile(r"^(?:MESSIER|M)\s*0*(\d+)\b", flags=re.IGNORECASE)
 _NGC_PATTERN = re.compile(r"^NGC\s*0*(\d+[A-Za-z]?)\b", flags=re.IGNORECASE)
 _IC_PATTERN = re.compile(r"^IC\s*0*(\d+[A-Za-z]?)\b", flags=re.IGNORECASE)
@@ -171,6 +184,22 @@ class SkyAtlasObject:
     searchable: bool = True
     label_visible: bool = True
     selectable: bool = True
+    designation_label: str = ""
+
+    @property
+    def display_name(self) -> str:
+        if self.object_type.casefold() == "star":
+            return self.designation_label or sky_atlas_bayer_designation(self.name) or self.name
+        return self.name
+
+    @property
+    def map_label(self) -> tuple[int, str]:
+        if self.designation_label:
+            return 4, self.designation_label
+        tier, label = sky_atlas_label_name(self.name, self.aliases)
+        if tier == 0 and self.object_type.casefold() == "star":
+            label = sky_atlas_bayer_designation(label) or label
+        return tier, label
 
     @property
     def search_text(self) -> str:
@@ -205,6 +234,8 @@ def load_sky_atlas_objects(
             _load_packaged_messier_objects(),
         )
     if cache_dir is None:
+        if "NGC" in catalogs:
+            packaged_objects = _merge_packaged_targets_with_deep_sky_objects(packaged_objects, _load_packaged_ngc_objects())
         if star_magnitude_achieved is not None:
             star_magnitude_achieved.clear()
             star_magnitude_achieved.append(0.0)
@@ -241,7 +272,7 @@ def load_sky_atlas_objects(
     except SkyAtlasCatalogCancelled:
         raise
     except Exception:
-        deep_sky_objects = ()
+        deep_sky_objects = _load_packaged_ngc_objects() if "NGC" in catalogs else ()
     if deep_sky_objects:
         packaged_objects = _merge_packaged_targets_with_deep_sky_objects(packaged_objects, deep_sky_objects)
     return filter_sky_atlas_objects_by_deep_sky_catalogs(
@@ -336,7 +367,38 @@ def _load_scientific_sky_atlas_star_objects(
     cancel_check: CancelCheck | None = None,
 ) -> tuple[tuple[SkyAtlasObject, ...], float]:
     catalog_root = sky_atlas_catalog_root(cache_dir)
-    requested_limit = max(1.0, min(_MAX_SKY_ATLAS_STAR_MAGNITUDE_LIMIT, float(maximum_magnitude)))
+    if maximum_magnitude > _MAX_IN_MEMORY_STAR_MAGNITUDE:
+        # Deep Gaia stars are installed on disk. The canvas requests just its visible field.
+        from photometry_app.core.sky_atlas_gaia_tiles import ensure_sections, installed_sections
+        from photometry_app.core.sky_atlas_star_field import cached_star_field_covers_limit, usable_gaia_array
+
+        target = min(18.0, round(maximum_magnitude, 1))
+        base_cached = cached_star_field_covers_limit(cache_dir, _TYCHO_PRACTICAL_MAGNITUDE_LIMIT)
+        base = SKY_ATLAS_STARTUP_STAR_MAGNITUDE if base_cached else _TYCHO_PRACTICAL_MAGNITUDE_LIMIT
+        stars, achieved = _load_scientific_sky_atlas_star_objects(
+            cache_dir, maximum_magnitude=base, download_if_missing=download_if_missing,
+            progress_callback=progress_callback, cancel_check=cancel_check)
+        if not base_cached:
+            if achieved < _TYCHO_PRACTICAL_MAGNITUDE_LIMIT:
+                return stars, achieved
+            # Keep only the startup sky resident during the long Gaia transfer.
+            del stars
+            stars, _ = _load_scientific_sky_atlas_star_objects(
+                cache_dir, maximum_magnitude=SKY_ATLAS_STARTUP_STAR_MAGNITUDE,
+                download_if_missing=False, cancel_check=cancel_check)
+        previous = usable_gaia_array(catalog_root, target)
+        depth = previous[1] if previous else _TYCHO_PRACTICAL_MAGNITUDE_LIMIT
+        if download_if_missing:
+            try:
+                ensure_sections(catalog_root, depth, target, progress_callback, cancel_check)
+            except SkyAtlasCatalogCancelled:
+                raise
+            except (OSError, RuntimeError, ValueError, KeyError, csv.Error) as exc:
+                raise SkyAtlasStarCatalogError(f"Gaia download failed: {exc}") from exc
+        for _, end, _ in installed_sections(catalog_root, depth, target):
+            depth = end
+        return stars, min(depth, target)
+    requested_limit = max(1.0, min(_MAX_IN_MEMORY_STAR_MAGNITUDE, float(maximum_magnitude)))
     merged: list[SkyAtlasObject] = []
     achieved_limit = 0.0
     hip_error = None
@@ -641,8 +703,23 @@ def all_sky_atlas_deep_sky_catalogs() -> frozenset[str]:
 
 def format_sky_atlas_search_result_title(sky_object: SkyAtlasObject) -> str:
     object_type = str(sky_object.object_type or "").strip() or "Object"
-    name = str(sky_object.name or "").strip() or object_type
+    name = sky_object.display_name.strip() or object_type
     return f"{object_type}  {name}"
+
+
+def sky_atlas_search_catalog_caption(sky_object: SkyAtlasObject) -> str:
+    """Show a recognizable catalog number alongside a named deep-sky result."""
+    if sky_object.catalog in _DEEP_SKY_CATALOG_COLORS and sky_object.map_label[0] == 0:
+        identifiers = (_canonical_identifier(value) for value in (sky_object.name, *sky_object.aliases))
+        return min((value for value in identifiers if value), key=_identifier_sort_key, default=sky_object.catalog)
+    return sky_object.catalog
+
+
+def sky_atlas_marker_color(sky_object: SkyAtlasObject, colors: dict[str, str]) -> str:
+    if sky_object.catalog == "Solar System" or sky_object.object_type.casefold() == "star":
+        return sky_object.color
+    group = SKY_ATLAS_NAMED_MARKER_GROUP if sky_object.map_label[0] == 0 else sky_object.catalog
+    return colors.get(group, sky_object.color)
 
 
 def load_sky_atlas_search_objects(
@@ -665,8 +742,10 @@ def load_sky_atlas_search_objects(
                 download_if_missing=False,
             )
         except Exception:
-            cached_catalogs = ()
-        merged = _merge_sky_atlas_search_objects(merged, cached_catalogs)
+            cached_catalogs = _load_packaged_ngc_objects()
+    else:
+        cached_catalogs = _load_packaged_ngc_objects()
+    merged = _merge_sky_atlas_search_objects(merged, cached_catalogs)
     searchable_displayed = tuple(
         item
         for item in displayed_objects
@@ -818,16 +897,19 @@ def _load_cached_scientific_star_objects(cache_path: Path, maximum_magnitude: fl
 def _cached_star_from_entry(entry: dict) -> SkyAtlasObject:
     raw_name = str(entry.get("name", "")).strip()
     base_aliases = tuple(str(alias).strip() for alias in entry.get("aliases", []) if str(alias).strip())
-    hip_number = _extract_hip_identifier(raw_name, base_aliases)
-    proper_names = () if hip_number is None else _load_packaged_star_name_aliases().get(hip_number, ())
-    display_name, resolved_aliases = _resolve_sky_atlas_name_and_aliases(
-        raw_name,
-        base_aliases,
-        object_type=str(entry.get("type", "Star")).strip() or "Star",
-        preferred_name_candidates=proper_names,
-    )
-    has_actual_name = any(_is_actual_name_candidate(name) for name in proper_names)
-    return SkyAtlasObject(
+    hip_number = None
+    if not base_aliases and _TYCHO_FIELD_IDENTIFIER.fullmatch(raw_name):
+        # Ordinary Tycho rows already carry their final designation and have no HIP crossmatch.
+        display_name, resolved_aliases, has_actual_name = raw_name, (), False
+    else:
+        hip_number = _extract_hip_identifier(raw_name, base_aliases)
+        proper_names = () if hip_number is None else _load_packaged_star_name_aliases().get(hip_number, ())
+        display_name, resolved_aliases = _resolve_sky_atlas_name_and_aliases(
+            raw_name, base_aliases, object_type=str(entry.get("type", "Star")).strip() or "Star",
+            preferred_name_candidates=proper_names,
+        )
+        has_actual_name = any(_is_actual_name_candidate(name) for name in proper_names)
+    star = SkyAtlasObject(
         name=display_name,
         object_type=str(entry.get("type", "Star")).strip() or "Star",
         ra_deg=_normalized_ra_deg(float(entry["ra_deg"])),
@@ -842,6 +924,7 @@ def _cached_star_from_entry(entry: dict) -> SkyAtlasObject:
         label_visible=bool(entry.get("label_visible", False)) or has_actual_name,
         selectable=bool(entry.get("selectable", False)),
     )
+    return _with_constellation_designation(star, hip_number)
 
 
 def _store_startup_star_catalog_cache(
@@ -957,22 +1040,28 @@ def _download_tycho2_star_objects(maximum_magnitude: float) -> tuple[SkyAtlasObj
         hip = _optional_int(row["HIP"]) if "HIP" in colnames else None
         bt_mag = _optional_float(row["BTmag"]) if "BTmag" in colnames else None
         bv_index = None if bt_mag is None else bt_mag - magnitude
-        objects.append(
-            SkyAtlasObject(
-                name=name,
-                object_type="Star",
-                ra_deg=_normalized_ra_deg(ra_deg),
-                dec_deg=max(-90.0, min(90.0, dec_deg)),
-                magnitude=magnitude,
-                catalog="Tycho-2",
-                aliases=(name,) if hip is None else (name, f"HIP {hip}"),
-                color=_color_from_bv_index(bv_index),
-                description="Tycho-2 star catalog",
-                searchable=False,
-                label_visible=False,
-                selectable=magnitude <= 6.0,
+        aliases = (name,) if hip is None else (name, f"HIP {hip}")
+        proper_names = _load_packaged_star_name_aliases().get(hip, ()) if hip is not None else ()
+        has_actual_name = any(_is_actual_name_candidate(alias) for alias in proper_names)
+        if has_actual_name:
+            name, aliases = _resolve_sky_atlas_name_and_aliases(
+                name, aliases, object_type="Star", preferred_name_candidates=proper_names,
             )
+        star = SkyAtlasObject(
+            name=name,
+            object_type="Star",
+            ra_deg=_normalized_ra_deg(ra_deg),
+            dec_deg=max(-90.0, min(90.0, dec_deg)),
+            magnitude=magnitude,
+            catalog="Tycho-2",
+            aliases=aliases,
+            color=_color_from_bv_index(bv_index),
+            description="Tycho-2 star catalog",
+            searchable=has_actual_name,
+            label_visible=has_actual_name,
+            selectable=magnitude <= 6.0,
         )
+        objects.append(_with_constellation_designation(star, hip))
     return tuple(objects)
 
 
@@ -1309,22 +1398,21 @@ def _download_hipparcos_star_objects(maximum_magnitude: float) -> tuple[SkyAtlas
             preferred_name_candidates=preferred_names,
         )
         has_actual_name = any(_is_actual_name_candidate(name) for name in preferred_names)
-        objects.append(
-            SkyAtlasObject(
-                name=display_name,
-                object_type="Star",
-                ra_deg=_normalized_ra_deg(ra_deg),
-                dec_deg=max(-90.0, min(90.0, dec_deg)),
-                magnitude=magnitude,
-                catalog="Hipparcos",
-                aliases=resolved_aliases,
-                color=_color_from_bv_index(_optional_float(row["B-V"]) if "B-V" in colnames else None),
-                description="Hipparcos scientific star catalog",
-                searchable=has_actual_name,
-                label_visible=has_actual_name,
-                selectable=magnitude <= 4.5,
-            )
+        star = SkyAtlasObject(
+            name=display_name,
+            object_type="Star",
+            ra_deg=_normalized_ra_deg(ra_deg),
+            dec_deg=max(-90.0, min(90.0, dec_deg)),
+            magnitude=magnitude,
+            catalog="Hipparcos",
+            aliases=resolved_aliases,
+            color=_color_from_bv_index(_optional_float(row["B-V"]) if "B-V" in colnames else None),
+            description="Hipparcos scientific star catalog",
+            searchable=has_actual_name,
+            label_visible=has_actual_name,
+            selectable=magnitude <= 4.5,
         )
+        objects.append(_with_constellation_designation(star, hip_value))
     return tuple(objects)
 
 
@@ -1397,8 +1485,12 @@ def _load_or_download_deep_sky_catalog(
             return packaged
     cache_path = _deep_sky_catalog_cache_path(cache_dir, catalog_name)
     cached_objects = _load_cached_deep_sky_objects(cache_path, catalog_name)
-    if cached_objects is not None:
+    if cached_objects:
         return cached_objects
+    if catalog_name == "NGC":
+        packaged = _load_packaged_ngc_objects()
+        if packaged:
+            return packaged
     if not download_if_missing:
         return ()
     try:
@@ -1447,6 +1539,17 @@ def _load_packaged_messier_objects() -> tuple[SkyAtlasObject, ...]:
     return tuple(sorted(objects, key=lambda item: (_magnitude_sort_key(item.magnitude), item.name.casefold())))
 
 
+@lru_cache(maxsize=1)
+def _load_packaged_ngc_objects() -> tuple[SkyAtlasObject, ...]:
+    resource = resources.files("photometry_app").joinpath("data/sky_atlas_ngc.json.gz")
+    try:
+        with resource.open("rb") as source, gzip.open(source, "rt", encoding="utf-8") as stream:
+            payload = json.load(stream)
+    except (OSError, EOFError, json.JSONDecodeError):
+        return ()
+    return _deep_sky_objects_from_entries(payload["objects"], "NGC")
+
+
 def _load_cached_deep_sky_objects(cache_path: Path, catalog_name: str) -> tuple[SkyAtlasObject, ...] | None:
     if not cache_path.exists():
         return None
@@ -1461,8 +1564,12 @@ def _load_cached_deep_sky_objects(cache_path: Path, catalog_name: str) -> tuple[
     if str(payload.get("catalog", "")).strip() != catalog_name:
         cache_path.unlink(missing_ok=True)
         return None
+    return _deep_sky_objects_from_entries(payload.get("objects", []), catalog_name)
+
+
+def _deep_sky_objects_from_entries(entries: list[dict], catalog_name: str) -> tuple[SkyAtlasObject, ...]:
     objects: list[SkyAtlasObject] = []
-    for entry in payload.get("objects", []):
+    for entry in entries:
         objects.append(
             SkyAtlasObject(
                 name=str(entry.get("name", "")).strip() or catalog_name,
@@ -1829,21 +1936,39 @@ def _rcw_object_from_row(row: Any) -> SkyAtlasObject | None:
 
 
 def _download_hash_pn_objects() -> tuple[SkyAtlasObject, ...]:
-    vizier = Vizier(columns=["**"], row_limit=-1)
-    vizier.ROW_LIMIT = -1
-    try:
-        result = cast(Any, vizier).get_catalogs(_HASH_PN_VIZIER_CATALOG)
-    except Exception as exc:  # pragma: no cover
-        raise RuntimeError(f"HASH PN catalog download failed: {exc}") from exc
-    if not result:
+    return _query_hash_pn_vizier({}, "unlimited")
+
+
+def search_hash_pn_online(query: str) -> tuple[SkyAtlasObject, ...]:
+    query = query.strip()
+    if not query:
         return ()
-    objects: list[SkyAtlasObject] = []
-    for table in result:
-        for row in table:
-            parsed = _hash_pn_object_from_row(row)
-            if parsed is not None:
-                objects.append(parsed)
-    return tuple(objects)
+    number = re.fullmatch(r"(?:HASH\s*(?:PN\s*)?)?(\d+)", query, re.I)
+    png = re.fullmatch(r"(?:PN\s*G\s*)?(\d{1,3}\.\d[+\-]\d{1,2}\.\d)", query, re.I)
+    if number:
+        filters = {"HASH": str(int(number[1]))}
+    elif png:
+        filters = {"PNG": png[1]}
+    else:
+        name = re.sub(r"(?<=[A-Za-z])[\s-]*(?=\d)", "*", query)
+        filters = {"Name": name}
+    return _query_hash_pn_vizier(filters, "60")
+
+
+def _query_hash_pn_vizier(filters: dict[str, str], limit: str) -> tuple[SkyAtlasObject, ...]:
+    from astropy.io.votable import parse_single_table
+
+    params = {"-source": _HASH_PN_VIZIER_CATALOG, "-out": "HASH,PNG,RAJ2000,DEJ2000,Name,PNstat",
+              "-out.max": limit, **filters}
+    for host in ("vizier.cfa.harvard.edu", "vizier.cds.unistra.fr"):
+        try:
+            response = requests.get(f"https://{host}/viz-bin/votable", params=params, timeout=(5, 20))
+            response.raise_for_status()
+            table = parse_single_table(BytesIO(response.content)).to_table(use_names_over_ids=True)
+            return tuple(obj for row in table if (obj := _hash_pn_object_from_row(row)) is not None)
+        except (requests.RequestException, ValueError) as exc:
+            last_error = exc
+    raise RuntimeError("HASH PN lookup failed. Check the connection and try again.") from last_error
 
 
 def _hash_pn_object_from_row(row: Any) -> SkyAtlasObject | None:
@@ -1904,6 +2029,7 @@ def _hash_pn_usual_name(row: Any) -> str:
     return ""
 
 
+@lru_cache(maxsize=8192)
 def _is_hash_or_png_label(value: str) -> bool:
     compact = re.sub(r"[\s\-_]", "", str(value or "")).casefold()
     if compact.startswith("hash") and compact[4:].isdigit():
@@ -2118,6 +2244,45 @@ def _angular_separation_deg(ra_a_deg: float, dec_a_deg: float, ra_b_deg: float, 
 
 
 @lru_cache(maxsize=1)
+def _constellation_designations() -> dict[str, str]:
+    path = resources.files("photometry_app").joinpath("data/constellations.json")
+    with path.open(encoding="utf-8") as stream:
+        entries = (feature["properties"] for feature in json.load(stream)["features"])
+        return {spelling.casefold(): entry["desig"] for entry in entries
+                for spelling in (entry["gen"], entry["desig"])}
+
+
+@lru_cache(maxsize=4096)
+def sky_atlas_bayer_designation(name: str) -> str | None:
+    match = _BAYER_DESIGNATION.fullmatch(name)
+    if not match:
+        return None
+    greek, number, constellation, component = match.groups()
+    abbreviation = _constellation_designations().get(constellation.casefold())
+    if not abbreviation:
+        return None
+    symbol = _GREEK_LETTERS.get(greek.casefold(), greek.casefold())
+    number = number.translate(str.maketrans("¹²³", "123"))
+    return f"{symbol}{number} {abbreviation}{(component or '').upper()}"
+
+
+@lru_cache(maxsize=1)
+def _star_designations_by_hip() -> dict[int, str]:
+    path = resources.files("photometry_app").joinpath("data/sky_atlas_star_designations.json.gz")
+    with path.open("rb") as stream, gzip.open(stream, "rt", encoding="utf-8") as catalog:
+        return {int(hip): label for hip, label in json.load(catalog)["by_hip"].items()}
+
+
+def _with_constellation_designation(star: SkyAtlasObject, hip: int | None) -> SkyAtlasObject:
+    if hip is None:
+        return star
+    designation = _star_designations_by_hip().get(hip)
+    if not designation or star.map_label[0] == 0:
+        return star
+    return replace(star, designation_label=designation, label_visible=True)
+
+
+@lru_cache(maxsize=1)
 def _load_packaged_star_name_aliases() -> dict[int, tuple[str, ...]]:
     data_path = resources.files("photometry_app").joinpath("data/sky_atlas_star_names.json")
     payload = json.loads(data_path.read_text(encoding="utf-8"))
@@ -2246,6 +2411,23 @@ def _actual_name_sort_key(value: str) -> tuple[int, int, str]:
     component_penalty = 1 if re.search(r"\b[A-D]$", normalized) else 0
     generic_penalty = 1 if any(token in normalized.casefold() for token in (" north ", " south ", " major", " minor")) else 0
     return (component_penalty + generic_penalty, len(normalized), normalized.casefold())
+
+
+@lru_cache(maxsize=8192)
+def sky_atlas_label_name(name: str, aliases: tuple[str, ...]) -> tuple[int, str]:
+    """Choose the map label and its layout tier, retaining primary names within a tier."""
+    best = (4, name)
+    for candidate in (name, *aliases):
+        designation, remainder = _split_leading_catalog_designation(candidate)
+        if (remainder and _is_actual_name_candidate(remainder)
+                and any(char.isalpha() for char in remainder)
+                and not re.fullmatch(r"[A-Za-z][A-Za-z.\- ]*\d+[A-Za-z]?", remainder)):
+            return 0, remainder
+        if designation is not None:
+            tier = min(4, 1 + _identifier_sort_key(designation)[0])
+            if tier < best[0]:
+                best = tier, designation
+    return best
 
 
 def _identifier_sort_key(value: str) -> tuple[int, int, str]:

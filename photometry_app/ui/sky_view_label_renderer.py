@@ -1,7 +1,7 @@
-"""GPU-instanced overlay labels and marker circles for Sky Atlas.
+"""GPU-instanced overlay labels and object markers for Sky Atlas.
 
 Whole strings are rasterized into a CPU font atlas and drawn as one quad each.
-Object circles use a separate instanced ring shader. QPainter remains the fallback.
+Object symbols share one instanced draw. QPainter remains the fallback.
 """
 
 from __future__ import annotations
@@ -9,12 +9,15 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
+from enum import IntEnum
+from functools import lru_cache
+from importlib import resources
 from time import perf_counter
 from typing import Sequence
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRect, QRectF
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPen
 from PySide6.QtOpenGL import (
     QOpenGLBuffer,
     QOpenGLFunctions_2_0,
@@ -26,7 +29,7 @@ _LOGGER = logging.getLogger(__name__)
 
 _LABEL_INSTANCE_FLOATS = 12
 _LABEL_INSTANCE_STRIDE = _LABEL_INSTANCE_FLOATS * 4
-_MARKER_INSTANCE_FLOATS = 12
+_MARKER_INSTANCE_FLOATS = 13
 _MARKER_INSTANCE_STRIDE = _MARKER_INSTANCE_FLOATS * 4
 _EMPTY_LABELS = np.zeros((0, _LABEL_INSTANCE_FLOATS), dtype=np.float32)
 _EMPTY_MARKERS = np.zeros((0, _MARKER_INSTANCE_FLOATS), dtype=np.float32)
@@ -61,6 +64,7 @@ _GL_RGBA8 = 0x8058
 _GL_UNSIGNED_BYTE = 0x1401
 _GL_FALSE = 0
 _GL_LINEAR = 0x2601
+_GL_LINEAR_MIPMAP_LINEAR = 0x2703
 _GL_CLAMP_TO_EDGE = 0x812F
 _GL_TEXTURE_MIN_FILTER = 0x2801
 _GL_TEXTURE_MAG_FILTER = 0x2800
@@ -87,9 +91,47 @@ class GpuLabelDraw:
     baseline: bool = True
 
 
+class MarkerShape(IntEnum):
+    CIRCLE = 0
+    GALAXY = 1
+    NEBULA = 2
+    CLUSTER = 3
+
+
+@lru_cache(maxsize=1)
+def _marker_sheet() -> QImage:
+    asset = resources.files("photometry_app").joinpath("data/sky_atlas_markers.png")
+    image = QImage.fromData(asset.read_bytes())
+    if image.isNull() or image.width() != 3 * image.height():
+        raise ValueError("Invalid Sky Atlas marker sheet")
+    return image.convertToFormat(QImage.Format.Format_RGBA8888)
+
+
+@lru_cache(maxsize=64)
+def _tinted_marker_sheet(rgb: int) -> QImage:
+    image = _marker_sheet().copy()
+    painter = QPainter(image)
+    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+    painter.fillRect(image.rect(), QColor.fromRgb(rgb))
+    painter.end()
+    return image
+
+
+@lru_cache(maxsize=128)
+def sky_marker_shape(object_type: str) -> MarkerShape:
+    kind = object_type.casefold()
+    if "cluster" in kind or kind in {"gb", "c+n", "cl+n", "gc", "oc"}:
+        return MarkerShape.CLUSTER
+    if "galax" in kind or kind == "gx":
+        return MarkerShape.GALAXY
+    if "nebula" in kind or kind in {"hii region", "supernova remnant", "nb", "pl"}:
+        return MarkerShape.NEBULA
+    return MarkerShape.CIRCLE
+
+
 @dataclass(frozen=True, slots=True)
 class GpuMarkerDraw:
-    """Screen-space circle: filled disc plus a stroked rim."""
+    """Screen-space catalog symbol or interaction ring."""
 
     x: float
     y: float
@@ -97,6 +139,23 @@ class GpuMarkerDraw:
     fill: QColor
     edge: QColor
     stroke: float = 1.4
+    shape: MarkerShape = MarkerShape.CIRCLE
+
+    def paint(self, painter: QPainter) -> None:
+        if self.shape != MarkerShape.CIRCLE:
+            sheet = _tinted_marker_sheet(self.edge.rgb())
+            tile = sheet.height()
+            target = QRectF(self.x - self.radius, self.y - self.radius, 2 * self.radius, 2 * self.radius)
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.setOpacity(painter.opacity() * self.edge.alphaF())
+            painter.drawImage(target, sheet, QRectF((self.shape - 1) * tile, 0, tile, tile))
+            painter.restore()
+            return
+        r = max(0.5, self.radius - self.stroke / 2)
+        painter.setPen(QPen(self.edge, self.stroke))
+        painter.setBrush(self.fill)
+        painter.drawEllipse(QPointF(self.x, self.y), r, r)
 
 
 @dataclass(slots=True)
@@ -157,9 +216,9 @@ class FontAtlas:
         self._cursor_y = _SPRITE_GAP
         self._shelf_height = 0
         self._full = False
-        self._dirty = True
         self.image = QImage(self.width, self.height, QImage.Format.Format_RGBA8888)
         self.image.fill(0)
+        self.dirty_rect = self.image.rect()
 
     @property
     def glyph_count(self) -> int:
@@ -200,13 +259,8 @@ class FontAtlas:
         self._cursor_y = _SPRITE_GAP
         self._shelf_height = 0
         self._full = False
-        self._dirty = True
         self.image.fill(0)
-
-    def take_dirty(self) -> bool:
-        dirty = self._dirty
-        self._dirty = False
-        return dirty
+        self.dirty_rect = self.image.rect()
 
     def _rasterize_and_pack(self, font: QFont, text: str) -> _Sprite | None:
         metrics = self.metrics(font)
@@ -222,10 +276,12 @@ class FontAtlas:
             self._full = True
             return None
         atlas_x, atlas_y = placed
+        bounds = QRect(atlas_x, atlas_y, pixel_width, pixel_height)
         painter = QPainter(self.image)
         try:
+            painter.setClipRect(bounds)
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-            painter.fillRect(QRect(atlas_x, atlas_y, pixel_width, pixel_height), QColor(0, 0, 0, 0))
+            painter.fillRect(bounds, QColor(0, 0, 0, 0))
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
             painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
             painter.setFont(font)
@@ -236,7 +292,7 @@ class FontAtlas:
             )
         finally:
             painter.end()
-        self._dirty = True
+        self.dirty_rect = self.dirty_rect.united(bounds.intersected(self.image.rect()))
         return _Sprite(atlas_x, atlas_y, pixel_width, pixel_height, _SPRITE_PAD, ascent)
 
     def _allocate(self, width: int, height: int) -> tuple[int, int] | None:
@@ -254,17 +310,11 @@ class FontAtlas:
         return placed
 
 
-def _qimage_rgba(image: QImage) -> np.ndarray:
-    converted = image.convertToFormat(QImage.Format.Format_RGBA8888)
-    height = int(converted.height())
-    width = int(converted.width())
-    stride = int(converted.bytesPerLine())
-    pointer = converted.constBits()
-    try:
-        raw = np.frombuffer(pointer, dtype=np.uint8, count=stride * height).reshape(height, stride)
-    except TypeError:
-        raw = np.frombuffer(bytes(pointer), dtype=np.uint8, count=stride * height).reshape(height, stride)
-    return np.ascontiguousarray(raw[:, : width * 4].reshape(height, width, 4))
+def _atlas_upload_pixels(image: QImage, rect: QRect) -> np.ndarray:
+    # The atlas is RGBA8888. Pack only the requested rows in GL's bottom-up order.
+    rows = np.frombuffer(image.constBits(), dtype=np.uint8).reshape(image.height(), image.bytesPerLine())
+    region = rows[rect.y():rect.y() + rect.height(), 4 * rect.x():4 * (rect.x() + rect.width())]
+    return np.ascontiguousarray(region[::-1].reshape(rect.height(), rect.width(), 4))
 
 
 class SkyViewLabelRenderer:
@@ -318,6 +368,7 @@ attribute vec2 a_corner;
 attribute vec2 a_center;
 attribute float a_radius;
 attribute float a_stroke;
+attribute float a_shape;
 attribute vec4 a_fill;
 attribute vec4 a_edge;
 
@@ -326,6 +377,7 @@ uniform vec4 u_viewport_rect;
 varying vec2 v_offset_px;
 varying float v_radius;
 varying float v_stroke;
+varying float v_shape;
 varying vec4 v_fill;
 varying vec4 v_edge;
 
@@ -341,6 +393,7 @@ void main() {
     v_offset_px = a_corner * extent;
     v_radius = a_radius;
     v_stroke = a_stroke;
+    v_shape = a_shape;
     v_fill = a_fill;
     v_edge = a_edge;
 }
@@ -348,13 +401,23 @@ void main() {
 
     _MARKER_FRAGMENT_SHADER = """
 #version 120
+uniform sampler2D u_markers;
 varying vec2 v_offset_px;
 varying float v_radius;
 varying float v_stroke;
+varying float v_shape;
 varying vec4 v_fill;
 varying vec4 v_edge;
 
 void main() {
+    if (v_shape > 0.5) {
+        vec2 uv = v_offset_px / (2.0 * v_radius) + 0.5;
+        if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) discard;
+        uv = vec2((v_shape - 1.0 + uv.x) / 3.0, 1.0 - uv.y);
+        float alpha = texture2D(u_markers, uv).a * v_edge.a;
+        gl_FragColor = vec4(v_edge.rgb, alpha);
+        return;
+    }
     float dist = length(v_offset_px);
     float aa = 1.15;
     float outer = max(v_radius, 0.5);
@@ -391,6 +454,7 @@ void main() {
         self._label_instance_capacity = 0
         self._marker_instance_capacity = 0
         self._texture_id = 0
+        self._marker_texture_id = 0
         self._gl_vao_id = 0
         self._use_instancing = False
 
@@ -426,6 +490,7 @@ void main() {
                 raise RuntimeError("required OpenGL instancing or VAO functions are unavailable")
             self._use_instancing = True
             self._create_atlas_texture()
+            self._marker_texture_id = self._create_texture(_marker_sheet(), mipmaps=True)
             self._restore_qt_unpack(self._gl)
             self._ensure_vao_bound()
             self._release_vao_binding()
@@ -455,12 +520,14 @@ void main() {
             except Exception:
                 pass
             self._gl_vao_id = 0
-        if self._texture_id and self._gl is not None:
+        textures = [texture for texture in (self._texture_id, self._marker_texture_id) if texture]
+        if textures and self._gl is not None:
             try:
-                self._gl.glDeleteTextures(1, [int(self._texture_id)])
+                self._gl.glDeleteTextures(len(textures), textures)
             except Exception:
                 pass
             self._texture_id = 0
+            self._marker_texture_id = 0
         for program in (self._label_program, self._marker_program):
             if program is None:
                 continue
@@ -541,6 +608,7 @@ void main() {
             data[index, 9] = edge[1]
             data[index, 10] = edge[2]
             data[index, 11] = edge[3]
+            data[index, 12] = marker.shape
         return data
 
     def _collect_label_rows(
@@ -757,6 +825,8 @@ void main() {
             "a_center": program.attributeLocation("a_center"),
             "a_radius": program.attributeLocation("a_radius"),
             "a_stroke": program.attributeLocation("a_stroke"),
+            "a_shape": program.attributeLocation("a_shape"),
+            "u_markers": program.uniformLocation("u_markers"),
             "a_fill": program.attributeLocation("a_fill"),
             "a_edge": program.attributeLocation("a_edge"),
             "u_viewport_rect": program.uniformLocation("u_viewport_rect"),
@@ -787,6 +857,10 @@ void main() {
         return buffer
 
     def _create_atlas_texture(self) -> None:
+        self._texture_id = self._create_texture(self.atlas.image)
+        self.atlas.dirty_rect = QRect()
+
+    def _create_texture(self, image: QImage, *, mipmaps: bool = False) -> int:
         gl = self._gl
         if gl is None:
             raise RuntimeError("OpenGL bindings unavailable while creating label atlas")
@@ -795,26 +869,26 @@ void main() {
         if texture_id <= 0:
             raise RuntimeError(f"glGenTextures returned invalid id {texture_id}")
         gl.glBindTexture(_GL_TEXTURE_2D, texture_id)
-        gl.glTexParameteri(_GL_TEXTURE_2D, _GL_TEXTURE_MIN_FILTER, _GL_LINEAR)
+        gl.glTexParameteri(_GL_TEXTURE_2D, _GL_TEXTURE_MIN_FILTER, _GL_LINEAR_MIPMAP_LINEAR if mipmaps else _GL_LINEAR)
         gl.glTexParameteri(_GL_TEXTURE_2D, _GL_TEXTURE_MAG_FILTER, _GL_LINEAR)
         gl.glTexParameteri(_GL_TEXTURE_2D, _GL_TEXTURE_WRAP_S, _GL_CLAMP_TO_EDGE)
         gl.glTexParameteri(_GL_TEXTURE_2D, _GL_TEXTURE_WRAP_T, _GL_CLAMP_TO_EDGE)
         self._reset_unpack(gl)
-        zeros = np.zeros((self.atlas.height, self.atlas.width, 4), dtype=np.uint8)
         gl.glTexImage2D(
             _GL_TEXTURE_2D,
             0,
             _GL_RGBA8,
-            self.atlas.width,
-            self.atlas.height,
+            image.width(),
+            image.height(),
             0,
             _GL_RGBA,
             _GL_UNSIGNED_BYTE,
-            zeros,
+            _atlas_upload_pixels(image, image.rect()),
         )
+        if mipmaps:
+            gl.glGenerateMipmap(_GL_TEXTURE_2D)
         gl.glBindTexture(_GL_TEXTURE_2D, 0)
-        self._texture_id = texture_id
-        self.atlas._dirty = True
+        return texture_id
 
     def _probe_instancing(self) -> bool:
         try:
@@ -860,26 +934,27 @@ void main() {
     def _upload_atlas(self, gl) -> None:
         if self._texture_id <= 0:
             raise RuntimeError("label atlas texture is unavailable")
-        if not self.atlas.take_dirty():
+        region = self.atlas.dirty_rect
+        if region.isEmpty():
             return
         functions = self._functions
         assert functions is not None
-        flipped = self.atlas.image.mirrored(False, True)
-        pixels = _qimage_rgba(flipped)
+        pixels = _atlas_upload_pixels(self.atlas.image, region)
         functions.glActiveTexture(_GL_TEXTURE0)
         functions.glBindTexture(_GL_TEXTURE_2D, int(self._texture_id))
         self._reset_unpack(gl)
         gl.glTexSubImage2D(
             _GL_TEXTURE_2D,
             0,
-            0,
-            0,
-            self.atlas.width,
-            self.atlas.height,
+            region.x(),
+            self.atlas.height - region.y() - region.height(),
+            region.width(),
+            region.height(),
             _GL_RGBA,
             _GL_UNSIGNED_BYTE,
             pixels,
         )
+        self.atlas.dirty_rect = QRect()
 
     @staticmethod
     def _reset_unpack(gl) -> None:
@@ -949,6 +1024,9 @@ void main() {
         self._ensure_vao_bound()
         try:
             self._marker_program.bind()
+            functions.glActiveTexture(_GL_TEXTURE0)
+            functions.glBindTexture(_GL_TEXTURE_2D, self._marker_texture_id)
+            functions.glUniform1i(locations["u_markers"], 0)
             functions.glUniform4f(
                 locations["u_viewport_rect"],
                 float(viewport_rect.x()),
@@ -968,10 +1046,11 @@ void main() {
                 ("a_stroke", 1, 12),
                 ("a_fill", 4, 16),
                 ("a_edge", 4, 32),
+                ("a_shape", 1, 48),
             )
             self._bind_attributes(self._marker_program, locations, gl, specs, _MARKER_INSTANCE_STRIDE)
             gl.glDrawArraysInstanced(_GL_TRIANGLES, 0, 6, int(count))
-            self._disable_attributes(self._marker_program, locations, gl, ("a_center", "a_radius", "a_stroke", "a_fill", "a_edge"))
+            self._disable_attributes(self._marker_program, locations, gl, tuple(name for name, _, _ in specs))
             self._marker_program.disableAttributeArray(corner_loc)
             gl.glVertexAttribDivisor(int(corner_loc), 0)
             self._marker_instance_buffer.release()

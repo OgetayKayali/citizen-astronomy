@@ -1,4 +1,4 @@
-"""Offline deep-sky catalog lookups for the assistant: packaged Messier, globular clusters, and cached NGC."""
+"""Offline deep-sky lookups using packaged and locally cached catalogs."""
 
 from __future__ import annotations
 

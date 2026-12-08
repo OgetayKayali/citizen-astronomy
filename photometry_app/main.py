@@ -269,7 +269,10 @@ def main() -> int:
 
         window = MainWindow()
 
-        window.showMaximized()
+        if window.isFullScreen():
+            window.show()
+        else:
+            window.showMaximized()
 
         return app.exec()
 

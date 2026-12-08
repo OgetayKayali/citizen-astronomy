@@ -1,0 +1,17 @@
+constellations.json
+constellations.lines.json
+earth_blue_marble.jpg
+earth_blue_marble.txt
+exoclock_transits.json
+globular_clusters.json
+horizon_meadow.webp
+location_map.mbtiles
+location_map.txt
+milky_way_diffuse.png
+sky_atlas_bright_objects.json
+sky_atlas_markers.png
+sky_atlas_messier.json
+sky_atlas_ngc.json.gz
+sky_atlas_star_designations.json.gz
+sky_atlas_star_names.json
+transit_limb_darkening.csv

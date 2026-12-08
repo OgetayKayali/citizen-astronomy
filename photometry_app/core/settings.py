@@ -64,7 +64,7 @@ def resolve_astrostack_parallel_workers(settings: AppSettings | None) -> int:
     return resolve_shared_parallel_workers(settings)
 
 
-DEFAULT_SKY_ATLAS_STAR_MAGNITUDE_LIMIT = 9.5
+DEFAULT_SKY_ATLAS_STAR_MAGNITUDE_LIMIT = 12.0
 DEFAULT_ASTROMETRY_TIMEOUT_SECONDS = 300
 MIN_ASTROMETRY_TIMEOUT_SECONDS = 30
 MAX_ASTROMETRY_TIMEOUT_SECONDS = 3600
@@ -849,6 +849,7 @@ class AppSettings:
     sky_atlas_star_brightness: float = 1.0
 
     sky_atlas_star_size: float = 1.0
+    sky_atlas_marker_color_overrides: dict[str, str] = field(default_factory=dict)
 
     sky_atlas_star_magnitude_size_contrast: float = 1.0
 
@@ -1413,7 +1414,7 @@ def _settings_from_payload(payload: dict[str, object], config_path: Path, use_la
     )
 
     sky_atlas_star_magnitude_limit = (
-        _coerce_optional_float(payload.get("sky_atlas_star_magnitude_limit"), minimum=3.0, maximum=15.0)
+        _coerce_optional_float(payload.get("sky_atlas_star_magnitude_limit"), minimum=3.0, maximum=18.0)
         or DEFAULT_SKY_ATLAS_STAR_MAGNITUDE_LIMIT
     )
 
@@ -2074,7 +2075,7 @@ def _settings_from_payload(payload: dict[str, object], config_path: Path, use_la
         sky_explorer_stroke_opacity=_coerce_sky_explorer_opacity(payload.get("sky_explorer_stroke_opacity"), default=1.0),
         sky_explorer_overlay_outline_color=_coerce_hex_color(payload.get("sky_explorer_overlay_outline_color"), default="#111827"),
         sky_explorer_overlay_outline_width=_coerce_sky_explorer_overlay_outline_width(payload.get("sky_explorer_overlay_outline_width", 1.2)),
-        sky_explorer_object_group_color_overrides=_coerce_sky_explorer_object_group_color_overrides(payload.get("sky_explorer_object_group_color_overrides")),
+        sky_explorer_object_group_color_overrides=_coerce_color_overrides(payload.get("sky_explorer_object_group_color_overrides")),
         sky_explorer_object_type_color_overrides=_coerce_sky_explorer_object_type_color_overrides(payload.get("sky_explorer_object_type_color_overrides")),
         sky_explorer_object_type_text_color_overrides=_coerce_sky_explorer_object_type_text_color_overrides(payload.get("sky_explorer_object_type_text_color_overrides")),
         sky_explorer_object_type_font_overrides=_coerce_sky_explorer_object_type_font_overrides(payload.get("sky_explorer_object_type_font_overrides")),
@@ -2335,6 +2336,7 @@ def _settings_from_payload(payload: dict[str, object], config_path: Path, use_la
         sky_atlas_star_brightness=sky_atlas_star_brightness,
 
         sky_atlas_star_size=sky_atlas_star_size,
+        sky_atlas_marker_color_overrides=_coerce_color_overrides(payload.get("sky_atlas_marker_color_overrides")),
 
         sky_atlas_star_magnitude_size_contrast=sky_atlas_star_magnitude_size_contrast,
 
@@ -2806,7 +2808,7 @@ def _settings_payload(settings: AppSettings, config_base_path: Path) -> dict[str
         "sky_explorer_stroke_opacity": _coerce_sky_explorer_opacity(settings.sky_explorer_stroke_opacity, default=1.0),
         "sky_explorer_overlay_outline_color": _coerce_hex_color(settings.sky_explorer_overlay_outline_color, default="#111827"),
         "sky_explorer_overlay_outline_width": _coerce_sky_explorer_overlay_outline_width(settings.sky_explorer_overlay_outline_width),
-        "sky_explorer_object_group_color_overrides": _coerce_sky_explorer_object_group_color_overrides(settings.sky_explorer_object_group_color_overrides),
+        "sky_explorer_object_group_color_overrides": _coerce_color_overrides(settings.sky_explorer_object_group_color_overrides),
         "sky_explorer_object_type_color_overrides": _sky_explorer_object_type_color_overrides_to_payload(settings.sky_explorer_object_type_color_overrides),
         "sky_explorer_object_type_text_color_overrides": _coerce_sky_explorer_object_type_text_color_overrides(settings.sky_explorer_object_type_text_color_overrides),
         "sky_explorer_object_type_font_overrides": _coerce_sky_explorer_object_type_font_overrides(settings.sky_explorer_object_type_font_overrides),
@@ -3094,9 +3096,10 @@ def _settings_payload(settings: AppSettings, config_base_path: Path) -> dict[str
         "sky_atlas_atmosphere_enabled": bool(settings.sky_atlas_atmosphere_enabled),
         "sky_atlas_observed_sun": bool(settings.sky_atlas_observed_sun),
         "sky_atlas_bortle_class": max(1, min(9, int(settings.sky_atlas_bortle_class))),
-        "sky_atlas_star_magnitude_limit": max(3.0, min(15.0, float(settings.sky_atlas_star_magnitude_limit))),
+        "sky_atlas_star_magnitude_limit": max(3.0, min(18.0, float(settings.sky_atlas_star_magnitude_limit))),
         "sky_atlas_star_brightness": max(0.35, min(2.0, float(settings.sky_atlas_star_brightness))),
         "sky_atlas_star_size": max(0.4, min(2.5, float(settings.sky_atlas_star_size))),
+        "sky_atlas_marker_color_overrides": _coerce_color_overrides(settings.sky_atlas_marker_color_overrides),
         "sky_atlas_star_magnitude_size_contrast": max(
             0.0, min(2.0, float(settings.sky_atlas_star_magnitude_size_contrast))
         ),
@@ -3813,7 +3816,7 @@ def _coerce_sky_explorer_opacity(value: object, *, default: float) -> float:
     return min(1.0, max(0.0, numeric))
 
 
-def _coerce_sky_explorer_object_group_color_overrides(value: object) -> dict[str, str]:
+def _coerce_color_overrides(value: object) -> dict[str, str]:
     if not isinstance(value, dict):
         return {}
     overrides: dict[str, str] = {}

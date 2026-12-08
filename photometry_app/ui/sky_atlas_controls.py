@@ -1,7 +1,10 @@
 """Shared presentation for the Catalogs dialog and Appearance popup."""
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QComboBox, QGridLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QPixmap
+from PySide6.QtWidgets import QApplication, QColorDialog, QComboBox, QGridLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+
+from photometry_app.core.sky_atlas import SKY_ATLAS_MARKER_COLORS, SKY_ATLAS_NAMED_MARKER_GROUP
 
 
 class AtlasPanelComboBox(QComboBox):
@@ -70,3 +73,61 @@ def settings_page() -> tuple[QWidget, QVBoxLayout]:
     layout.setContentsMargins(8, 12, 8, 6)
     layout.setSpacing(9)
     return page, layout
+
+
+class AtlasMarkerColorsPage(QWidget):
+    colorsChanged = Signal(object)
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("atlasPage")
+        layout = QVBoxLayout(self)
+        layout.addWidget(panel_heading("Named deep-sky objects"))
+        self._buttons = {}
+        grid = QGridLayout()
+        for group in SKY_ATLAS_MARKER_COLORS:
+            button = QPushButton(group)
+            button.setAccessibleName(f"{group} marker color")
+            button.clicked.connect(lambda checked=False, key=group: self._choose_color(key))
+            self._buttons[group] = button
+            if group == SKY_ATLAS_NAMED_MARKER_GROUP:
+                layout.addWidget(button)
+            else:
+                row, column = divmod(grid.count(), 2)
+                grid.addWidget(button, row, column)
+        layout.addWidget(panel_heading("Catalog numbers"))
+        layout.addLayout(grid)
+        self._restore = QPushButton("Restore default colors")
+        self._restore.clicked.connect(lambda: self._apply({}))
+        layout.addWidget(self._restore)
+        layout.addStretch(1)
+        self._overrides = None
+        self.set_overrides({})
+
+    def set_overrides(self, overrides: dict[str, str]) -> None:
+        if overrides == self._overrides:
+            return
+        self._overrides = dict(overrides)
+        for group, button in self._buttons.items():
+            color = QColor(overrides.get(group, SKY_ATLAS_MARKER_COLORS[group]))
+            swatch = QPixmap(16, 16)
+            swatch.fill(color)
+            button.setIcon(QIcon(swatch))
+            button.setToolTip(f"{group} · {color.name().upper()}")
+        self._restore.setEnabled(bool(overrides))
+
+    def _choose_color(self, group: str) -> None:
+        default = SKY_ATLAS_MARKER_COLORS[group]
+        selected = QColorDialog.getColor(QColor(self._overrides.get(group, default)), self, f"{group} marker color")
+        if selected.isValid():
+            overrides = dict(self._overrides)
+            if selected.name() == default:
+                overrides.pop(group, None)
+            else:
+                overrides[group] = selected.name()
+            self._apply(overrides)
+
+    def _apply(self, overrides: dict[str, str]) -> None:
+        if overrides != self._overrides:
+            self.set_overrides(overrides)
+            self.colorsChanged.emit(overrides)

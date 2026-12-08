@@ -177,14 +177,14 @@ class SkyAtlasSettingsDialog(QDialog):
 
         self._star_magnitude_limit_slider, star_mag_row, self._star_magnitude_limit_value = self._magnitude_slider_row(
             minimum=30,
-            maximum=150,
+            maximum=180,
             value=int(round(settings.star_magnitude_limit * 10.0)),
             decimals=1,
         )
         layout.addWidget(
             self._setting_block(
                 "Limiting magnitude",
-                "Fainter stars fade out beyond this value. Up to 15.0 is supported.",
+                "Fainter stars fade out beyond this value. Download stars through Gaia G magnitude 18.0.",
                 star_mag_row,
             )
         )

@@ -15,8 +15,9 @@ from photometry_app.ui.sky_atlas_object_card import ObjectNightPanel, _highest_p
 
 @pytest.mark.parametrize(("name", "aliases", "kind", "title", "identifiers"), [
     ("Vega", ("Alpha Lyrae", "α Lyr", "HD 172167", "hd 172167"), "Star",
-     "Vega (Alpha Lyrae)", ("HD 172167",)),
-    ("Arcturus", ("Alpha Boötis", "α Boo"), "Star", "Arcturus (Alpha Boötis)", ()),
+     "Vega (α Lyr)", ("HD 172167",)),
+    ("Arcturus", ("Alpha Boötis", "α Boo"), "Star", "Arcturus (α Boo)", ()),
+    ("Theta1 Orionis C", ("θ1 Ori C", "HIP 26221"), "Star", "θ1 Ori C", ("HIP 26221",)),
     ("α CMa", ("Alpha Canis Majoris", "HIP 32349"), "Star", "α CMa", ("HIP 32349",)),
     ("Carina Nebula", ("Eta Carinae Nebula",), "Nebula", "Carina Nebula", ("Eta Carinae Nebula",)),
 ])

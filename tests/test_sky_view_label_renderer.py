@@ -2,17 +2,21 @@ from __future__ import annotations
 
 import os
 import unittest
+from unittest.mock import Mock
 
+import numpy as np
 from PySide6.QtCore import QRectF
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QColor, QFont, QImage, QPainter
 from PySide6.QtWidgets import QApplication
 
 from photometry_app.ui.sky_view_label_renderer import (
     FontAtlas,
     GpuLabelDraw,
     GpuMarkerDraw,
+    MarkerShape,
     SkyViewLabelRenderer,
     font_atlas_key,
+    sky_marker_shape,
 )
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -57,6 +61,44 @@ class SkyViewLabelRendererTests(unittest.TestCase):
         self.assertGreater(opaque, 30)
         self.assertGreater(columns_with_ink, 8)
 
+    def test_partial_uploads_reconstruct_the_full_gl_texture(self) -> None:
+        atlas = self.renderer.atlas = FontAtlas(width=144, height=160)
+        gl = self.renderer._gl = Mock()
+        gl.glGenTextures.return_value = 1
+        self.renderer._functions = Mock()
+        atlas.sprite(self.font, "Vega")
+        self.renderer._create_atlas_texture()
+        texture = gl.glTexImage2D.call_args.args[-1].copy()
+
+        def check_texture():
+            rows = np.frombuffer(atlas.image.constBits(), dtype=np.uint8).reshape(texture.shape)
+            np.testing.assert_array_equal(texture, rows[::-1])
+
+        def apply_update(_target, _level, x, y, width, height, _fmt, _type, pixels):
+            texture[y:y + height, x:x + width] = pixels
+
+        check_texture()
+        atlas.sprite(self.font, "Altair")
+        atlas.sprite(self.font, "Betelgeuse")
+        gl.glTexSubImage2D.side_effect = RuntimeError("transfer failed")
+        with self.assertRaises(RuntimeError):
+            self.renderer._upload_atlas(gl)
+        gl.glTexSubImage2D.side_effect = apply_update
+        self.renderer._upload_atlas(gl)
+        _, _, _, _, width, height, *_ = gl.glTexSubImage2D.call_args.args
+        self.assertLess(width * height, atlas.width * atlas.height)
+        check_texture()
+
+        gl.glTexSubImage2D.reset_mock()
+        atlas.sprite(self.font, "Altair")
+        self.renderer._upload_atlas(gl)
+        gl.glTexSubImage2D.assert_not_called()
+        atlas.reset()
+        atlas.sprite(self.font, "M31")
+        self.renderer._upload_atlas(gl)
+        self.assertEqual(gl.glTexSubImage2D.call_args.args[2:6], (0, 0, atlas.width, atlas.height))
+        check_texture()
+
     def test_pack_instances_draws_one_shadow_and_one_text_quad(self) -> None:
         labels = (
             GpuLabelDraw(
@@ -97,6 +139,11 @@ class SkyViewLabelRendererTests(unittest.TestCase):
         self.assertGreater(float(top_left[0, 1]), float(baseline[0, 1]))
 
     def test_pack_marker_instances_keeps_center_and_colors(self) -> None:
+        for kind, shape in (("Galaxy", MarkerShape.GALAXY), ("Planetary Nebula", MarkerShape.NEBULA),
+                            ("HII Region", MarkerShape.NEBULA), ("Open Cluster", MarkerShape.CLUSTER),
+                            ("GB", MarkerShape.CLUSTER), ("C+N", MarkerShape.CLUSTER), ("-", MarkerShape.CIRCLE)):
+            with self.subTest(kind=kind):
+                self.assertEqual(sky_marker_shape(kind), shape)
         markers = (
             GpuMarkerDraw(
                 x=40.0,
@@ -105,10 +152,12 @@ class SkyViewLabelRendererTests(unittest.TestCase):
                 fill=QColor(80, 200, 180, 40),
                 edge=QColor(80, 200, 180, 160),
                 stroke=1.5,
+                shape=MarkerShape.GALAXY,
             ),
         )
         instances = self.renderer.pack_marker_instances(markers)
-        self.assertEqual(instances.shape, (1, 12))
+        self.assertEqual(instances.shape, (1, 13))
+        self.assertEqual(instances[0, 12], MarkerShape.GALAXY)
         self.assertAlmostEqual(float(instances[0, 0]), 40.0)
         self.assertAlmostEqual(float(instances[0, 1]), 55.0)
         self.assertAlmostEqual(float(instances[0, 2]), 6.5)
@@ -121,6 +170,24 @@ class SkyViewLabelRendererTests(unittest.TestCase):
         self.assertFalse(self.renderer.available)
         self.assertFalse(self.renderer.draw(labels, QRectF(0.0, 0.0, 800.0, 600.0)))
         self.assertEqual(self.renderer.metrics.backend, "cpu")
+
+    def test_fallback_draws_distinct_tinted_symbols_with_an_open_nebula(self) -> None:
+        masks = {}
+        for shape in (MarkerShape.GALAXY, MarkerShape.NEBULA, MarkerShape.CLUSTER):
+            image = QImage(32, 32, QImage.Format.Format_RGBA8888)
+            image.fill(0)
+            painter = QPainter(image)
+            try:
+                GpuMarkerDraw(16, 16, 16, QColor("white"), QColor(255, 0, 0, 170), shape=shape).paint(painter)
+            finally:
+                painter.end()
+            pixels = np.frombuffer(image.constBits(), dtype=np.uint8).reshape(32, 32, 4)
+            self.assertAlmostEqual(int(pixels[:, :, 3].max()), 170, delta=1)
+            self.assertFalse(np.any(pixels[:, :, 1:3]))
+            masks[shape] = pixels[:, :, 3].copy()
+        self.assertGreater(masks[MarkerShape.GALAXY][16, 16], 120)
+        self.assertEqual(masks[MarkerShape.NEBULA][16, 16], 0)
+        self.assertEqual(len({mask.tobytes() for mask in masks.values()}), 3)
 
     def test_shaders_sample_atlas_in_one_instanced_pass(self) -> None:
         self.assertIn("attribute vec2 a_origin;", SkyViewLabelRenderer._VERTEX_SHADER)

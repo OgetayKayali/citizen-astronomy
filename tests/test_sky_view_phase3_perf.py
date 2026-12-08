@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import os
 import unittest
+from datetime import UTC, datetime
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QPoint, QPointF, QRectF
-from PySide6.QtGui import QColor, QFont
+import numpy as np
+from PySide6.QtGui import QColor, QFont, QImage, QPainter
 from PySide6.QtWidgets import QApplication
 from unittest.mock import MagicMock, patch
 
@@ -18,6 +20,101 @@ _APP = QApplication.instance() or QApplication([])
 
 
 class SkyViewPhase3PerfBehaviorTests(unittest.TestCase):
+    def test_number_only_catalog_labels_follow_zoom_and_selection(self) -> None:
+        widget = _SkyAtlasViewWidget()
+        try:
+            widget._object_label_magnitude_limit = 16
+            bright = SkyAtlasObject("NGC 1", "Galaxy", 0, 0, 6, "NGC")
+            faint = SkyAtlasObject("NGC 5637", "Galaxy", 0, 0, 14, "NGC")
+            unknown = SkyAtlasObject("IC 2", "Nebula", 0, 0, None, "IC")
+            named = SkyAtlasObject("Ring Nebula", "Planetary Nebula", 0, 0, 8.8, "NGC")
+            widget._field_width_deg = 78
+            self.assertEqual([widget._should_label_object(o) for o in (bright, faint, unknown, named)],
+                             [True, False, False, True])
+            widget._selected_object = unknown
+            self.assertTrue(widget._should_label_object(unknown))
+            widget._selected_object = None
+            widget._field_width_deg = 12
+            self.assertTrue(widget._should_label_object(unknown))
+            self.assertTrue(widget._should_label_object(faint))
+            widget._object_label_magnitude_limit = 8
+            self.assertFalse(widget._should_label_object(faint))
+        finally:
+            widget.close()
+
+    def test_cached_star_designations_enter_as_the_field_narrows(self) -> None:
+        from photometry_app.core.sky_atlas import _cached_star_from_entry
+        from photometry_app.ui.sky_atlas_object_card import object_names
+
+        def cached(hip, mag):
+            return _cached_star_from_entry(dict(name=f"HIP {hip}", ra_deg=0, dec_deg=0, magnitude=mag))
+
+        bayer = cached(112440, 3.97)
+        flamsteed = cached(105502, 4.08)
+        proper = cached(113963, 2.49)
+        self.assertEqual([star.map_label for star in (bayer, flamsteed, proper)],
+                         [(4, "λ Peg"), (4, "1 Peg"), (0, "Markab")])
+        self.assertEqual(object_names(bayer), ("λ Peg", ("HIP 112440",)))
+        self.assertTrue(all(star.label_visible for star in (bayer, flamsteed, proper)))
+        self.assertFalse(cached(17, 6).label_visible)
+
+        widget = _SkyAtlasViewWidget()
+        try:
+            for fov, expected in [(60, (False, False, True)), (35, (True, False, True)),
+                                  (15, (True, True, True))]:
+                widget._field_width_deg = fov
+                self.assertEqual(tuple(widget._should_label_object(star) for star in (bayer, flamsteed, proper)),
+                                 expected)
+        finally:
+            widget.close()
+
+    def test_interactive_paint_releases_waiting_worker_on_error(self) -> None:
+        widget = _SkyAtlasViewWidget()
+        try:
+            with patch.object(widget, "_field_future", MagicMock()), \
+                 patch.object(widget, "_sky_view_interaction_state", return_value="drag"):
+                def fail():
+                    self.assertFalse(widget._field_paint_idle.is_set())
+                    raise RuntimeError("paint interrupted")
+
+                with patch.object(widget, "_paint_sky_frame", side_effect=fail), self.assertRaises(RuntimeError):
+                    widget.paintGL()
+            self.assertTrue(widget._field_paint_idle.is_set())
+        finally:
+            widget.close()
+
+    def test_centered_atmosphere_zoom_crop_matches_fresh_projection(self) -> None:
+        widget = _SkyAtlasViewWidget()
+        widget.set_observation_time(datetime(2026, 3, 20, 0, tzinfo=UTC))
+        widget.set_bortle_class(8)
+        rect = QRectF(0, 0, 640, 400)
+        direction = widget._horizon_vector_from_az_alt(110., 23.)
+        up = widget._camera_up_for_forward(direction)
+
+        def draw(zooming):
+            widget._ground_layer_interaction_defer_active = zooming
+            image = QImage(640, 400, QImage.Format.Format_RGBA8888)
+            image.fill(QColor(10, 20, 30))
+            with QPainter(image) as painter:
+                widget._draw_horizon_atmosphere(painter, rect)
+            return np.frombuffer(image.constBits(), np.uint8).copy().astype(np.int16)
+
+        widget._set_camera_orientation_state(direction, up, 12.)
+        draw(True)
+        texture = widget._atmosphere_image_cache_value
+        widget._set_camera_orientation_state(direction, up, 15.)
+        moving = draw(True)
+        self.assertIs(widget._atmosphere_image_cache_value, texture)
+        settled = draw(False)
+        self.assertGreater(np.ptp(settled[1::4]), 2)
+        self.assertLessEqual(int(np.max(np.abs(moving - settled))), 2)
+
+        widget._ground_layer_interaction_defer_active = True
+        direction = widget._horizon_vector_from_az_alt(110., 2.)
+        widget._set_camera_orientation_state(direction, widget._camera_up_for_forward(direction), 15.)
+        self.assertIsNone(widget._atmosphere_zoom_reference_width(rect))
+        widget.close()
+
     def test_unified_partition_skips_fast_star_groups(self) -> None:
         widget = _SkyAtlasViewWidget()
         widget._star_renderer._available = True
@@ -209,6 +306,7 @@ class SkyViewPhase3PerfBehaviorTests(unittest.TestCase):
 
         widget._drag_origin = QPoint(1, 1)
         drag_painter = MagicMock()
+        widget._build_object_label_candidates.reset_mock()
         widget._draw_object_overlays(
             drag_painter,
             rich,
@@ -217,6 +315,7 @@ class SkyViewPhase3PerfBehaviorTests(unittest.TestCase):
             ground_geometry=None,
             all_visible_objects=rich,
         )
+        self.assertEqual([call.args[-1] for call in drag_painter.drawText.call_args_list], ["Alpha", "Alpha"])
 
         widget._drag_origin = None
         stable_painter = MagicMock()
@@ -232,6 +331,106 @@ class SkyViewPhase3PerfBehaviorTests(unittest.TestCase):
         self.assertEqual(initial_painter.drawText.call_count, 2)
         self.assertEqual(drag_painter.drawText.call_count, 2)
         self.assertEqual(stable_painter.drawText.call_count, 2)
+
+        # After the previously drawn source pans offscreen, Beta must be measured
+        # and pass the normal collision checks in the very same moving frame.
+        widget._drag_origin = QPoint(1, 1)
+        replacement_painter = MagicMock()
+        widget._draw_object_overlays(replacement_painter, rich[1:], QRectF(0, 0, 200, 200),
+                                     draw_star_sprites=False, ground_geometry=None, all_visible_objects=rich[1:])
+        self.assertEqual([call.args[-1] for call in replacement_painter.drawText.call_args_list], ["Beta", "Beta"])
+
+    def test_cluster_label_clears_a_member_star_during_motion_and_after_release(self) -> None:
+        widget = _SkyAtlasViewWidget()
+        cluster = SkyAtlasObject(name="Pleiades", object_type="Open Cluster", ra_deg=56.75,
+                                 dec_deg=24.1167, magnitude=1.6, catalog="Messier")
+        member = SkyAtlasObject(name="Maia", object_type="Star", ra_deg=56.46, dec_deg=24.37,
+                                magnitude=3.9, catalog="Local", label_visible=False)
+        rich = [_SkyVisibleObject(cluster, 100, 100, 1, 1.6, 50)]
+        star = _SkyVisibleObject(member, 340, 93, 1, 3.9, 50)
+        image = QImage(400, 200, QImage.Format.Format_ARGB32)
+        painter = QPainter(image)
+        widget._paint_overlay_labels = MagicMock(return_value=1)
+
+        def label_origin():
+            widget._draw_object_overlays(painter, rich, QRectF(0, 0, 400, 200), draw_star_sprites=False,
+                                         ground_geometry=None, all_visible_objects=[*rich, star])
+            labels = widget._paint_overlay_labels.call_args.args[1]
+            self.assertEqual([label[2] for label in labels], ["Pleiades"])
+            return labels[0][1]
+
+        try:
+            initial = label_origin()
+            star.x = initial.x() + 1
+            widget._drag_origin = QPoint(10, 10)
+            moving = label_origin()
+            self.assertNotEqual(moving, initial)
+            widget._drag_origin = None
+            widget._ground_layer_interaction_defer_active = True
+            self.assertEqual(label_origin(), moving)
+            widget._ground_layer_interaction_defer_active = False
+            self.assertEqual(label_origin(), moving)
+
+            # The member no longer blocks the default slot. The cluster should
+            # keep the clear alternate slot as it pans, including on release.
+            widget._drag_origin = QPoint(10, 10)
+            star.x = 340
+            rich[0].x += 27
+            rich[0].y -= 5
+            expected = moving + QPointF(27, -5)
+            self.assertEqual(label_origin(), expected)
+            widget._drag_origin = None
+            self.assertEqual(label_origin(), expected)
+        finally:
+            painter.end()
+            widget.close()
+
+    def test_label_text_and_collision_winner_follow_catalog_priority(self) -> None:
+        widget = _SkyAtlasViewWidget()
+        image = QImage(300, 200, QImage.Format.Format_ARGB32)
+        painter = QPainter(image)
+        cases = (
+            ("IC 1", ("NGC 598", "M33", "Triangulum Galaxy"), "Triangulum Galaxy"),
+            ("NGC 7089", ("IC 2", "Messier 2"), "M2"),
+            ("IC 3", ("NGC 12",), "NGC 12"),
+            ("UGC 4", ("IC 4",), "IC 4"),
+            ("UGC 5", (), "UGC 5"),
+        )
+        candidates = []
+        bounds = QRectF(4, 4, 140, 20)
+        try:
+            for i, (name, aliases, expected) in enumerate(cases):
+                # Fainter magnitudes deliberately oppose the naming priority.
+                obj = SkyAtlasObject(name, "Galaxy", 1, 2, 9-i, "Local", aliases=aliases)
+                c, = widget._build_object_label_candidates(painter, obj, 9-i, hit_radius=10,
+                                                            x=100, y=80, is_star=False)
+                self.assertEqual(c[4], expected)
+                candidates.append((*c[:3], bounds, *c[4:]))
+            for i, (_, _, expected) in enumerate(cases):
+                result = widget._resolved_non_overlapping_object_label_candidates(
+                    list(reversed(candidates[i:])), rect=QRectF(0, 0, 148, 28), object_avoid_bounds={})
+                self.assertEqual([v[4] for v in result], [expected])
+        finally:
+            painter.end()
+            widget.close()
+
+    def test_long_label_can_tuck_under_its_marker_in_a_crowded_field(self) -> None:
+        widget = _SkyAtlasViewWidget()
+        galaxy = SkyAtlasObject("Triangulum Galaxy", "Galaxy", 23.46, 30.66, 5.7, "Messier")
+        marker = QRectF(83, 83, 34, 34)
+        # The wall blocks all rightward slots. The lower gap is wide enough
+        # for the text only when part of it extends back under the marker.
+        widget._grid_annotation_bounds = (QRectF(202, 0, 98, 200), QRectF(0, 0, 202, 80))
+        c = ((0, 2, -0.84, 5.7, 0, galaxy.name), QFont(), QPointF(120, 95),
+             QRectF(120, 80, 110, 20), galaxy.name, QColor("white"), QColor("black"), galaxy)
+        result = widget._resolved_non_overlapping_object_label_candidates(
+            [c], rect=QRectF(0, 0, 300, 200), object_avoid_bounds={galaxy: marker})
+        self.assertEqual(len(result), 1)
+        placed = result[0][3]
+        self.assertLess(placed.x(), c[3].x())
+        self.assertGreater(placed.top(), marker.bottom())
+        self.assertFalse(any(placed.intersects(b) for b in widget._grid_annotation_bounds))
+        widget.close()
 
     def test_legacy_fast_groups_can_be_rebuilt_for_visual_fallback(self) -> None:
         widget = _SkyAtlasViewWidget()

@@ -9655,7 +9655,9 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
     def test_mode_launcher_selection_opens_requested_mode(self) -> None:
 
-        self.window._handle_mode_launcher_selection(AppMode.HR_DIAGRAM)
+        self.window.show()
+        with patch.object(self.window, "_show_hr_diagram_prerequisites_warning"):
+            self.window._handle_mode_launcher_selection(AppMode.HR_DIAGRAM)
 
 
 
@@ -9663,6 +9665,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         self.assertIs(self.window._app_mode_stack.currentWidget(), self.window._hr_diagram_panel)
 
+        self.assertFalse(self.window.isFullScreen())
         self.assertTrue(self.window.menuBar().isVisible())
 
 
@@ -18013,10 +18016,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
             ),
         )
 
-        with (
-            patch("photometry_app.ui.main_window.load_sky_atlas_objects", return_value=scientific_objects),
-            patch.object(self.window, "showMaximized") as show_maximized,
-        ):
+        with patch("photometry_app.ui.main_window.load_sky_atlas_objects", return_value=scientific_objects):
 
             self.window._handle_app_mode_changed(AppMode.SKY_VIEW)
 
@@ -18074,9 +18074,8 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         QApplication.processEvents()
 
-        show_maximized.assert_called_once()
-
-        self.assertEqual(self.window._sky_view_full_screen_button.text(), "Full screen")
+        self.assertTrue(self.window.isFullScreen())
+        self.assertEqual(self.window._sky_view_full_screen_button.text(), "Exit full screen")
 
 
     def test_sky_atlas_restore_committed_magnitude_keeps_last_working_limit(self) -> None:
@@ -19021,6 +19020,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
             self.window._handle_app_mode_changed(AppMode.SKY_VIEW)
 
+        self.window.showNormal()
         created_dialogs: list[QDialog] = []
 
         class _FakeLocationDialog(QDialog):
@@ -19230,7 +19230,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         self.assertFalse(self.window._sky_view_object_panel.isHidden())
 
-        self.assertEqual(self.window._sky_view_object_name_label.text(), "Sirius (Alpha Canis Majoris)")
+        self.assertEqual(self.window._sky_view_object_name_label.text(), "Sirius (α CMa)")
 
         self.assertEqual(self.window._sky_view_object_type_pill.text(), "Star")
 
@@ -19272,7 +19272,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         self.assertFalse(self.window._sky_view_object_panel.isHidden())
 
-        self.assertEqual(self.window._sky_view_object_name_label.text(), "Betelgeuse (Alpha Orionis)")
+        self.assertEqual(self.window._sky_view_object_name_label.text(), "Betelgeuse (α Ori)")
 
         self.assertNotIn("Alpha Orionis", self.window._sky_view_object_catalog_label.text())
 
@@ -19336,7 +19336,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         self.window._handle_sky_view_canvas_object_info_changed(hovered_object)
 
-        self.assertEqual(self.window._sky_view_object_name_label.text(), "Rigel (Beta Orionis)")
+        self.assertEqual(self.window._sky_view_object_name_label.text(), "Rigel (β Ori)")
         self.assertNotIn("Beta Orionis", self.window._sky_view_object_catalog_label.text())
         self.assertEqual(self.window._sky_view_object_type_pill.text(), "Star")
 
@@ -24476,6 +24476,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
             self.window._handle_app_mode_changed(AppMode.SKY_VIEW)
 
+        self.window.showNormal()
         self.assertFalse(self.window._sky_view_equatorial_grid_button.isChecked())
 
         self.assertFalse(self.window._sky_view_alt_az_grid_button.isChecked())
@@ -24527,6 +24528,39 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
             self.assertFalse(self.window._sky_view_options_menu.isVisible())
 
 
+    def test_sky_view_marker_colors_apply_and_persist_from_appearance(self) -> None:
+        from photometry_app.ui.main_window import _SkyVisibleObject
+
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "photometry_app.core.settings._settings_config_path", return_value=Path(directory) / "settings.json"
+        ):
+            self.window._handle_mode_launcher_selection(AppMode.SKY_VIEW)
+            self.window._show_sky_view_options_popup()
+            page = self.window._sky_view_marker_colors_page
+            tabs = self.window._sky_view_appearance_tabs
+            tabs.setCurrentWidget(page)
+            self.assertEqual(tabs.tabText(tabs.currentIndex()), "Colors")
+            canvas = self.window._sky_view_canvas
+            def color(name, aliases=()):
+                obj = SkyAtlasObject(name, "Galaxy", 0, 0, 6, "NGC", aliases)
+                return canvas._gpu_marker_for_visible_object(_SkyVisibleObject(obj, 10, 10, 1, 6, 45)).edge.name()
+
+            page._restore.click()
+            self.assertEqual(color("NGC 224", ("Andromeda Galaxy",)), "#ffdc64")
+            self.assertEqual(color("NGC 5637"), "#93c5fd")
+            with patch("photometry_app.ui.sky_atlas_controls.QColorDialog.getColor",
+                       side_effect=[QColor("#e4678a"), QColor("#83ad85"), QColor()]):
+                page._buttons["Special names"].click()
+                page._buttons["NGC"].click()
+                page._buttons["Special names"].click()
+            self.assertEqual(color("NGC 224", ("Andromeda Galaxy",)), "#e4678a")
+            self.assertEqual(color("NGC 5637"), "#83ad85")
+            self.assertEqual(AppSettings.from_root(Path(directory)).sky_atlas_marker_color_overrides,
+                             {"Special names": "#e4678a", "NGC": "#83ad85"})
+            page._restore.click()
+            self.assertEqual(color("NGC 224", ("Andromeda Galaxy",)), "#ffdc64")
+            self.assertEqual(AppSettings.from_root(Path(directory)).sky_atlas_marker_color_overrides, {})
+
     def test_sky_view_options_popup_uses_overlay_host_in_full_screen(self) -> None:
 
         with patch("photometry_app.ui.main_window.load_sky_atlas_objects", return_value=load_local_sky_atlas_objects()):
@@ -24576,7 +24610,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
             self.window._handle_app_mode_changed(AppMode.SKY_VIEW)
 
-        self.window.showFullScreen()
+        self.window.show()
 
         self._app.processEvents()
 
@@ -24595,6 +24629,24 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         self.assertFalse(self.window.menuBar().isHidden())
 
         self.assertFalse(self.window.statusBar().isHidden())
+
+    def test_sky_view_launcher_full_screen_restores_maximized_window(self) -> None:
+        self.window.showMaximized()
+        with patch.object(self.window, "_prepare_sky_view_mode"):
+            self.window._open_mode_launcher_screen()
+            self.window._mode_launcher.mode_selected.emit(AppMode.SKY_VIEW)
+            self.assertTrue(self.window.isFullScreen())
+            self.window._sky_view_full_screen_button.click()
+            self.assertTrue(self.window.isMaximized())
+            self.assertFalse(self.window.isFullScreen())
+            self.window._apply_app_mode(AppMode.SKY_VIEW)
+            self.assertFalse(self.window.isFullScreen())
+            self.window._app_mode_sky_view_action.trigger()
+            self.assertTrue(self.window.isFullScreen())
+            self.window._open_mode_launcher_screen()
+            self.assertFalse(self.window.isFullScreen())
+            self.assertTrue(self.window.isMaximized())
+            self.assertTrue(self.window.menuBar().isHidden())
 
 
     def test_sky_view_footer_segments_show_simulated_utc_and_fixed_coordinate_precision(self) -> None:
@@ -26062,10 +26114,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
             ),
         )
 
-        with (
-            patch("photometry_app.ui.main_window.load_sky_atlas_objects", return_value=scientific_objects),
-            patch.object(self.window, "showMaximized"),
-        ):
+        with patch("photometry_app.ui.main_window.load_sky_atlas_objects", return_value=scientific_objects):
 
             self.window._handle_app_mode_changed(AppMode.SKY_VIEW)
 
@@ -26073,6 +26122,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         self.window._handle_app_mode_changed(AppMode.DIFFERENTIAL_PHOTOMETRY)
 
+        self.assertFalse(self.window.isFullScreen())
         self.assertFalse(self.window._sky_view_scientific_catalog_loaded)
 
 
@@ -63820,8 +63870,8 @@ class SkyViewMilkyWayTextureTest(unittest.TestCase):
                     with patch.object(window, "_start_sky_atlas_catalog_worker"):
                         window._handle_app_mode_changed(AppMode.SKY_VIEW)
                     canvas = window._sky_view_canvas
-                    self.assertIn("9.5", window._sky_view_star_settings_button.toolTip())
-                    self.assertEqual(canvas._star_magnitude_limit, 9.5)
+                    self.assertIn("12.0", window._sky_view_star_settings_button.toolTip())
+                    self.assertEqual(canvas._star_magnitude_limit, 12.0)
                     self.assertTrue(window._sky_view_milky_way_enabled_checkbox.isChecked())
                     self.assertEqual(window._sky_view_milky_way_resolution_combo.currentData(), "high")
                     self.assertEqual(window._sky_view_milky_way_tone_preset_combo.currentData(), "custom")

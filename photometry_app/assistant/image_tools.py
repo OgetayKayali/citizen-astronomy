@@ -314,7 +314,7 @@ def image_tools(catalog_cache_dir: Callable[[], Path | None] = lambda: None) -> 
                 result["unreadable_files"] = errors[:20]
         if more_files:
             result["note"] = f"Read the first {read} images only. Raise max_files or pick a subfolder to read more."
-        result["catalog_note"] = "Objects come from CAst's offline catalogs: Messier, globular clusters, and NGC when its cache is downloaded."
+        result["catalog_note"] = "CAst's offline catalogs include Messier, NGC, and globular clusters."
         return result
 
     def look_up(context: ToolContext, arguments: dict[str, object], _plan: ActionPlan | None) -> object:
@@ -326,7 +326,7 @@ def image_tools(catalog_cache_dir: Callable[[], Path | None] = lambda: None) -> 
         similar = sky.search(name)
         if similar:
             return {"match": None, "similar": [item.to_dict() for item in similar]}
-        return {"match": None, "note": "Not in CAst's offline catalogs (Messier, globular clusters, cached NGC)."}
+        return {"match": None, "note": "No match in CAst's offline catalogs."}
 
     folder_property = {"type": "string", "maxLength": 1000, "description": "Full folder path."}
     return (

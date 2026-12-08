@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from contextlib import closing
 from dataclasses import dataclass, replace
+from functools import lru_cache
 import json
 import logging
 import math
 from pathlib import Path
 import sqlite3
 from tempfile import NamedTemporaryFile
-from threading import Lock
+from threading import Event, Lock
 
 from ijson import JSONError
 try:
@@ -23,6 +24,7 @@ from photometry_app.core.sky_atlas import (
     _cached_star_from_entry, _gaia_object_from_record, cached_scientific_star_catalog_files,
 )
 from photometry_app.core.sky_atlas_catalog_storage import sky_atlas_catalog_root
+from photometry_app.core.sky_atlas_gaia_tiles import installed_sections, read_section
 
 log = logging.getLogger(__name__)
 _index_lock = Lock()
@@ -106,17 +108,26 @@ def _open_or_build_index(source: Path, limit: float) -> Path:
     return target
 
 
-def _named_field(path: Path, catalog_limit: float, field: StarField):
+@lru_cache(maxsize=16384)
+def _star_from_index_row(entry: str) -> SkyAtlasObject:
+    # Overlapping views return identical serialized rows. The full payload is the
+    # key so a changed catalog entry always produces a fresh immutable object.
+    return _cached_star_from_entry(json.loads(entry))
+
+
+def _named_field(path: Path, catalog_limit: float, field: StarField, cancel: Event | None = None):
     db_path = _field_index(path, catalog_limit)
     south, north, spans = field.bounds()
     with closing(sqlite3.connect(db_path)) as db:
         for band in range(math.floor(south), math.floor(north) + 1):
+            if cancel is not None and cancel.is_set():
+                return
             for west, east in spans:
                 for (entry,) in db.execute(
                     "SELECT entry FROM stars WHERE band=? AND ra BETWEEN ? AND ? "
                     "AND dec BETWEEN ? AND ? AND mag<=?", (band, west, east, south, north, field.limit)
                 ):
-                    yield _cached_star_from_entry(json.loads(entry))
+                    yield _star_from_index_row(entry)
 
 
 def _gaia_field(path: Path, field: StarField):
@@ -130,6 +141,18 @@ def _gaia_field(path: Path, field: StarField):
         yield _gaia_object_from_record(record)
 
 
+def usable_gaia_array(root: Path, requested: float):
+    candidate = _best_available_gaia_npy_cache(root, requested)
+    if candidate:
+        try:
+            rows = np.load(candidate[0], mmap_mode="r", allow_pickle=False)
+            if len(rows) and {"source_id", "ra_deg", "dec_deg", "magnitude", "bp_rp"}.issubset(rows.dtype.names or ()):
+                return candidate
+        except (ValueError, OSError, EOFError):
+            pass
+    return None
+
+
 def cached_star_field_covers_limit(cache_dir: Path, requested: float) -> bool:
     """Only report an installed depth when every required tier can be read."""
     root = sky_atlas_catalog_root(cache_dir)
@@ -138,15 +161,12 @@ def cached_star_field_covers_limit(cache_dir: Path, requested: float) -> bool:
         tiers.append(("tycho2", min(requested, 12.5)))
     try:
         if requested > 12.5:
-            gaia = _best_available_gaia_npy_cache(root, requested)
-            if gaia is None:
+            gaia = usable_gaia_array(root, requested)
+            depth = gaia[1] if gaia else 12.5
+            for _, end, _ in installed_sections(root, depth, requested):
+                depth = end
+            if depth < requested:
                 tiers.append(("gaia_dr3", requested))
-            elif gaia[1] < requested:
-                return False
-            else:
-                rows = np.load(gaia[0], mmap_mode="r", allow_pickle=False)
-                if not len(rows) or not {"source_id", "ra_deg", "dec_deg", "magnitude", "bp_rp"}.issubset(rows.dtype.names or ()):
-                    return False
         for catalog, limit in tiers:
             best = _best_available_named_star_catalog_cache(root, catalog, limit)
             if best is None or best[1] < limit:
@@ -158,24 +178,34 @@ def cached_star_field_covers_limit(cache_dir: Path, requested: float) -> bool:
     return True
 
 
-def read_cached_star_field(cache_dir: Path, field: StarField) -> tuple[SkyAtlasObject, ...]:
+def read_cached_star_field(cache_dir: Path, field: StarField, *, cancel: Event | None = None) -> tuple[SkyAtlasObject, ...]:
+    if cancel is not None and cancel.is_set():
+        return ()
     sources = cached_scientific_star_catalog_files(cache_dir, field.limit)
-    catalogs = [_named_field(path, limit, field) for _, path, limit in sources]
+    catalogs = [_named_field(path, limit, field, cancel) for _, path, limit in sources]
     if field.limit > 12.5:
         root = sky_atlas_catalog_root(cache_dir)
-        gaia = _best_available_gaia_npy_cache(root, field.limit)
+        gaia = usable_gaia_array(root, field.limit)
+        depth = 12.5
         if gaia:
             catalogs.append(_gaia_field(gaia[0], field))
+            depth = gaia[1]
         else:
             older = _best_available_named_star_catalog_cache(root, "gaia_dr3", field.limit)
             if older:
-                catalogs.append(_named_field(older[0], older[1], field))
+                catalogs.append(_named_field(older[0], older[1], field, cancel))
+        for lower, upper, directory in installed_sections(root, depth, field.limit):
+            catalogs.append(read_section(directory, lower, upper, field))
     stars = []
     aliases = set()
     coordinates = set()
     for catalog in catalogs:
+        if cancel is not None and cancel.is_set():
+            return ()
         try:
-            for star in catalog:
+            for index, star in enumerate(catalog):
+                if index % 256 == 0 and cancel is not None and cancel.is_set():
+                    return ()
                 key = (round(star.ra_deg, 4), round(star.dec_deg, 4))
                 names = {star.name, *star.aliases}
                 if key in coordinates or names & aliases:

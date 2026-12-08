@@ -37,8 +37,8 @@ datas = [
     data_file("textures/moon_lroc_color_16bit_srgb_8k.tif", "textures"),
     data_file("textures/moon_ldem_16.tif", "textures"),
 ]
-datas += data_tree("guides", "guides")
-datas += data_tree("photometry_app/data", "photometry_app/data")
+datas += [data_file(f"photometry_app/data/{name}", "photometry_app/data")
+          for name in (ROOT / "packaging/public_app_data.txt").read_text().splitlines()]
 datas += data_tree("assets/moon_tiles", "assets/moon_tiles")
 datas += data_tree("photometry_app/native/galaxy_merger", "photometry_app/native/galaxy_merger")
 _mode_launcher_assets = ROOT / "assets" / "mode_launcher"

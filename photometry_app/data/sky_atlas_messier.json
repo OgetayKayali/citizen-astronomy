@@ -336,8 +336,8 @@
         "Messier 21",
         "NGC 6531"
       ],
-      "ra_deg": 271.15,
-      "dec_deg": -22.5,
+      "ra_deg": 271.035833,
+      "dec_deg": -22.505,
       "magnitude": 6.5,
       "color": "#a7f3d0",
       "constellation": "Sgr",
@@ -530,8 +530,8 @@
         "Messier 33",
         "NGC 598"
       ],
-      "ra_deg": 23.475,
-      "dec_deg": 30.65,
+      "ra_deg": 23.462069,
+      "dec_deg": 30.660175,
       "magnitude": 5.7,
       "color": "#a7f3d0",
       "constellation": "Tri",

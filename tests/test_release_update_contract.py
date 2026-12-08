@@ -38,6 +38,19 @@ def _pep440_version(semantic_version: str) -> str:
 
 
 class ReleaseUpdateContractTest(unittest.TestCase):
+    def test_public_atlas_data_is_consistent_between_builds(self) -> None:
+        public = set((ROOT / "packaging/public_app_data.txt").read_text().splitlines())
+        self.assertTrue({"sky_atlas_ngc.json.gz", "sky_atlas_messier.json"}.issubset(public))
+        self.assertTrue(all((ROOT / "photometry_app/data" / name).is_file() for name in public))
+        project = tomllib.loads((ROOT / "pyproject.toml").read_text())
+        files = project["tool"]["setuptools"]["package-data"]["photometry_app"]
+        self.assertEqual(public, {path.removeprefix("data/") for path in files if path.startswith("data/")})
+        self.assertEqual({name for name in public if name.endswith(".jpg")}, {"earth_blue_marble.jpg"})
+        for spec in ROOT.glob("Citizen*.spec"):
+            text = spec.read_text()
+            self.assertIn("packaging/public_app_data.txt", text)
+            self.assertNotIn('data_tree("guides"', text)
+
     def test_runtime_package_and_velopack_versions_are_synchronized(self) -> None:
         project = tomllib.loads(
             (ROOT / "pyproject.toml").read_text(encoding="utf-8")

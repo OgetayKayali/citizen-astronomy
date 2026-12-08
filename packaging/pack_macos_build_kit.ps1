@@ -43,11 +43,10 @@ $RequiredPaths = @(
     "packaging\MACOS_UNSIGNED.md",
     "packaging\MACOS_UNSIGNED_NOTICE.txt",
     "packaging\fixtures",
-    "guides",
+    "packaging\public_app_data.txt",
     "assets\citizen_astronomy.ico",
     "assets\mode_launcher",
     "assets\moon_tiles",
-    "photometry_app\data",
     "textures\milky_way_tiles_32k_padded_lzw_benchmark",
     "textures\moon_lroc_color_16bit_srgb_8k.tif",
     "textures\moon_ldem_16.tif",
@@ -60,6 +59,9 @@ $RequiredPaths = @(
     "build.md",
     "version.md"
 )
+
+$RequiredPaths += Get-Content -LiteralPath (Join-Path $RepoRoot "packaging\public_app_data.txt") |
+    ForEach-Object { "photometry_app\data\$_" }
 
 function Get-PathSizeBytes([string]$Path) {
     if (-not (Test-Path $Path)) { return 0 }
@@ -126,7 +128,11 @@ function Copy-KitItem([string]$Relative) {
     }
     if ((Get-Item $source).PSIsContainer) {
         Write-Host "Copying directory $Relative ..."
-        & robocopy $source $destination /E /NFL /NDL /NJH /NJS /nc /ns /np /R:1 /W:1 | Out-Null
+        $excludeDirs = @()
+        if ($Relative -eq "photometry_app") {
+            $excludeDirs = @("/XD", (Join-Path $source "data"), "__pycache__")
+        }
+        & robocopy $source $destination /E /NFL /NDL /NJH /NJS /nc /ns /np /R:1 /W:1 @excludeDirs | Out-Null
         $code = $LASTEXITCODE
         if ($code -ge 8) {
             throw "robocopy failed for $Relative (exit $code)"

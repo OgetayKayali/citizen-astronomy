@@ -60,7 +60,7 @@ Private alpha-review packaging audit. Reviewers must not need Python, pip, Qt, a
 
 ### Documentation and version
 
-- `README.md`, `guides/` (mode guides + `themes_layout_ui.md`)
+- `README.md` ships with the application. The website guides and work-in-progress photographic atlas assets stay in the source workspace. Public application data is listed in `packaging/public_app_data.txt`.
 
 ### Icons
 

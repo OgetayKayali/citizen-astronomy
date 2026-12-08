@@ -584,11 +584,15 @@ float luminance_debug_alpha(vec3 rgb) {
 void main() {
     vec2 sampled_uv = vec2(0.0);
     vec4 source_color = sample_source_color(sampled_uv);
+    vec3 rgb = apply_tone_controls(source_color.rgb);
+    float alpha = u_alpha_mode >= 0.5 ? luminance_debug_alpha(rgb) : structure_preserving_alpha(source_color, rgb);
+    if (u_debug_output_mode < 0.5 && u_debug_override_enabled < 0.5) {
+        gl_FragColor = vec4(rgb, alpha);
+        return;
+    }
     vec2 global_uv = vec2(0.0);
     float dec_deg = 0.0;
     compute_global_texture_uv(global_uv, dec_deg);
-    vec3 rgb = apply_tone_controls(source_color.rgb);
-    float alpha = u_alpha_mode >= 0.5 ? luminance_debug_alpha(rgb) : structure_preserving_alpha(source_color, rgb);
     vec2 debug_local_uv = clamp(sampled_uv, vec2(0.0), vec2(1.0));
     vec2 debug_global_uv = clamp(global_uv, vec2(0.0), vec2(1.0));
     vec3 debug_raw_rgb = clamp(source_color.rgb, vec3(0.0), vec3(1.0));

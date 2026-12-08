@@ -443,12 +443,12 @@ class SkyAtlasDeepSkyFilterTest(unittest.TestCase):
     def test_deep_sky_catalog_cache_round_trip(self) -> None:
         downloaded = (
             SkyAtlasObject(
-                name="NGC 7000",
+                name="IC 10",
                 object_type="Nebula",
                 ra_deg=314.0,
                 dec_deg=44.0,
                 magnitude=4.0,
-                catalog="NGC",
+                catalog="IC",
             ),
         )
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -459,19 +459,37 @@ class SkyAtlasDeepSkyFilterTest(unittest.TestCase):
             ) as download_catalog:
                 loaded = load_sky_atlas_deep_sky_objects(
                     cache_root,
-                    enabled_catalogs={"NGC"},
+                    enabled_catalogs={"IC"},
                     download_if_missing=True,
                 )
-            download_catalog.assert_called_once_with("NGC")
-            self.assertEqual(loaded[0].name, "NGC 7000")
+            download_catalog.assert_called_once_with("IC")
+            self.assertEqual(loaded[0].name, "IC 10")
             with patch("photometry_app.core.sky_atlas._download_deep_sky_catalog_objects") as download_again:
                 cached = load_sky_atlas_deep_sky_objects(
                     cache_root,
-                    enabled_catalogs={"NGC"},
+                    enabled_catalogs={"IC"},
                     download_if_missing=True,
                 )
             download_again.assert_not_called()
-            self.assertEqual(cached[0].name, "NGC 7000")
+            self.assertEqual(cached[0].name, "IC 10")
+
+    def test_fresh_install_displays_and_searches_packaged_ngc_offline(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "photometry_app.core.sky_atlas._download_deep_sky_catalog_objects"
+        ) as download:
+            root = Path(directory)
+            catalog = load_sky_atlas_deep_sky_objects(root, enabled_catalogs={"NGC"}, download_if_missing=True)
+            self.assertEqual(len(catalog), 7840)
+            for cache in (root, None):
+                with self.subTest(cache=cache):
+                    shown = load_sky_atlas_objects(cache)
+                    galaxy = next(item for item in shown if item.name == "NGC 7331")
+                    self.assertTrue(galaxy.label_visible and galaxy.selectable)
+                    hidden = load_sky_atlas_objects(cache, enabled_deep_sky_catalogs={"Messier"})
+                    self.assertNotIn(galaxy, hidden)
+                    search = load_sky_atlas_search_objects(cache, displayed_objects=hidden)
+                    self.assertIn(galaxy, search_sky_atlas_objects(search, "NGC 7331"))
+            download.assert_not_called()
 
     def test_discovery_catalogs_are_optional_and_normalized(self) -> None:
         self.assertIn("HASH PN", SKY_ATLAS_DEEP_SKY_CATALOG_NAMES)
@@ -719,6 +737,36 @@ class SkyAtlasSearchDialogTest(unittest.TestCase):
         self.assertEqual(dialog.results, ())
         self.assertEqual(calls, [])
         dialog.close()
+
+    def test_visible_palette_shrinks_when_results_narrow(self) -> None:
+        from photometry_app.ui.sky_atlas_search_dialog import SkyAtlasSearchDialog
+
+        crab = SkyAtlasObject(name="Crab Nebula", object_type="Supernova Remnant", catalog="Messier",
+                              aliases=("M1",), ra_deg=83.63, dec_deg=22.01, magnitude=8.4)
+        matches = {"many": (crab,) * 12, "crab": (crab,)}
+        dialog = SkyAtlasSearchDialog(lambda query: matches.get(query, ()))
+        self.addCleanup(dialog.close)
+        dialog.show()
+        dialog.set_query("many")
+        self._app.processEvents()
+        broad_height = dialog.height()
+        self.assertGreater(dialog._results_list.verticalScrollBar().maximum(), 0)
+        dialog.set_query("crab")
+        self._app.processEvents()
+        single_height = dialog.height()
+        self.assertGreaterEqual(broad_height - single_height, 3 * dialog._results_list.sizeHintForRow(0))
+        self.assertEqual(dialog._count_label.text(), "1 match")
+        self.assertTrue(dialog._status_label.isHidden())
+        self.assertIn("M1", dialog._results_list.item(0).text())
+        self.assertEqual(dialog._results_list.verticalScrollBar().maximum(), 0)
+        gap = dialog._results_list.y() - dialog.search_input.geometry().bottom() - 1
+        self.assertLessEqual(gap, dialog._content_layout.spacing())
+        dialog.set_query("missing")
+        self.assertTrue(dialog._status_label.isVisible())
+        self.assertTrue(dialog._results_list.isHidden())
+        self.assertLess(dialog.height(), single_height)
+        dialog.set_query("crab")
+        self.assertEqual(dialog.height(), single_height)
 
 
 if __name__ == "__main__":

@@ -58,8 +58,8 @@ if ICON_ICNS.is_file():
     datas.append(data_file(str(ICON_ICNS.relative_to(ROOT)), "assets"))
 if (ROOT / "photometry_app/native/libcast_stellar_lab.dylib").is_file():
     datas.append(data_file("photometry_app/native/libcast_stellar_lab.dylib", "photometry_app/native"))
-datas += data_tree("guides", "guides")
-datas += data_tree("photometry_app/data", "photometry_app/data")
+datas += [data_file(f"photometry_app/data/{name}", "photometry_app/data")
+          for name in (ROOT / "packaging/public_app_data.txt").read_text().splitlines()]
 datas += data_tree("assets/moon_tiles", "assets/moon_tiles")
 _mode_launcher_assets = ROOT / "assets" / "mode_launcher"
 if _mode_launcher_assets.is_dir():

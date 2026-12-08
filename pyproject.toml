@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "citizen-photometry"
-version = "0.1.1a23"
+version = "0.1.1a24"
 description = "Desktop tool for citizen-science photometry from FITS image series."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -43,8 +43,32 @@ gpu = [
 [project.scripts]
 citizen-photometry = "photometry_app.main:main"
 
+[tool.setuptools]
+include-package-data = false
+
 [tool.setuptools.packages.find]
 include = ["photometry_app*"]
 
 [tool.setuptools.package-data]
-photometry_app = ["data/*.json", "data/transit_limb_darkening.csv", "data/location_map.mbtiles", "data/location_map.txt", "data/earth_blue_marble.jpg", "data/earth_blue_marble.txt", "data/milky_way_diffuse.png", "data/horizon_meadow.webp", "native/cast_stellar_lab.dll", "native/libcast_stellar_lab.so", "native/libcast_stellar_lab.dylib"]
+photometry_app = [
+    "data/constellations.json",
+    "data/constellations.lines.json",
+    "data/earth_blue_marble.jpg",
+    "data/earth_blue_marble.txt",
+    "data/exoclock_transits.json",
+    "data/globular_clusters.json",
+    "data/horizon_meadow.webp",
+    "data/location_map.mbtiles",
+    "data/location_map.txt",
+    "data/milky_way_diffuse.png",
+    "data/sky_atlas_bright_objects.json",
+    "data/sky_atlas_messier.json",
+    "data/sky_atlas_markers.png",
+    "data/sky_atlas_ngc.json.gz",
+    "data/sky_atlas_star_designations.json.gz",
+    "data/sky_atlas_star_names.json",
+    "data/transit_limb_darkening.csv",
+    "native/cast_stellar_lab.dll",
+    "native/libcast_stellar_lab.so",
+    "native/libcast_stellar_lab.dylib",
+]
