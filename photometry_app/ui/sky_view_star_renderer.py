@@ -83,6 +83,7 @@ from PySide6.QtOpenGL import (
 )
 
 from photometry_app.core.settings import DEFAULT_SKY_ATLAS_STAR_MAGNITUDE_LIMIT
+from photometry_app.ui.gl_runtime import configure_pyopengl, get_gl_integerv, gl_debug_errors_enabled
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -404,7 +405,7 @@ float smooth_curve(float value) {
 
 """ + _SCINTILLATION + """
 
-float extinction_for_altitude(float altitude_deg) {
+float extinction_for_altitude(float altitude_deg, float sin_alt) {
     if (u_atmosphere_enabled < 0.5) {
         return 1.0;
     }
@@ -412,12 +413,13 @@ float extinction_for_altitude(float altitude_deg) {
         return u_ground_enabled > 0.5 ? 0.0 : 0.16;
     }
     float altitude = clamp(altitude_deg, 0.2, 89.9);
+    float sin_clamped = clamp(sin_alt, 0.00349065, 0.9999985);
     float secz = 1.0 / (
-        sin(radians(altitude))
+        sin_clamped
         + 0.50572 * pow(altitude + 6.07995, -1.6364)
     );
     float extinction_mag = clamp(0.12 * (secz - 1.0), 0.0, 1.4);
-    return clamp(pow(10.0, -0.4 * extinction_mag), 0.18, 1.0);
+    return clamp(exp2(-1.328771238 * extinction_mag), 0.18, 1.0);
 }
 
 void hide_star() {
@@ -439,9 +441,9 @@ void main() {
         hide_star();
         return;
     }
-    float altitude_deg = degrees(asin(clamp(horizon.z, -1.0, 1.0)));
     bool selected = u_selected_star_id > 0.5 && abs(a_star_id - u_selected_star_id) < 0.25;
-    if (u_ground_enabled > 0.5 && altitude_deg < -0.9 && !selected) {
+    // sin(-0.9 deg) = -0.015707317; cull below-ground stars before calling asin().
+    if (u_ground_enabled > 0.5 && horizon.z < -0.015707317 && !selected) {
         hide_star();
         return;
     }
@@ -467,17 +469,15 @@ void main() {
         return;
     }
 
-    float angular_distance = acos(cos_distance);
-    float sin_distance = sin(angular_distance);
-    float projection_scale = abs(sin_distance) > 1.0e-7
+    float cr = dot(horizon, u_camera_right);
+    float cu = dot(horizon, u_camera_up);
+    float sin_distance = length(vec2(cr, cu));
+    float angular_distance = atan(sin_distance, cos_distance);
+    float projection_scale = sin_distance > 1.0e-7
         ? angular_distance / sin_distance
         : 1.0;
-    float x_normalized = (
-        projection_scale * dot(horizon, u_camera_right)
-    ) / max(u_half_width_rad, 1.0e-7);
-    float y_normalized = (
-        projection_scale * dot(horizon, u_camera_up)
-    ) / max(u_half_height_rad, 1.0e-7);
+    float x_normalized = (projection_scale * cr) / max(u_half_width_rad, 1.0e-7);
+    float y_normalized = (projection_scale * cu) / max(u_half_height_rad, 1.0e-7);
     if (
         abs(x_normalized) > u_projection_margin
         || abs(y_normalized) > u_projection_margin
@@ -486,16 +486,18 @@ void main() {
         return;
     }
 
+    float altitude_deg = degrees(asin(clamp(horizon.z, -1.0, 1.0)));
     float contrast = clamp(u_magnitude_contrast, 0.4, 2.0);
     float adaptation = max(0.0, u_visible_magnitude_limit - 5.0);
     float display_mag = a_magnitude - adaptation;
     float magnitude_slope = 0.08 + 0.03 * contrast;
-    float luminosity = 5.0 * pow(10.0, -magnitude_slope * display_mag);
+    // log2(10) = 3.321928095
+    float luminosity = 5.0 * exp2((-3.321928095 * magnitude_slope) * display_mag);
     float compact_intensity = luminosity;
-    float size_flux = pow(10.0, -0.4 * display_mag * (0.32 + 0.28 * contrast));
+    float size_flux_pow = exp2(max(-29.89735285, (-0.372055947 * display_mag) * (0.32 + 0.28 * contrast)));
     float fov_scale = clamp(u_fov_size_scale, 0.25, 1.25);
     float raw_logical = (
-        1.65 + 4.35 * pow(max(size_flux, 1.0e-9), 0.28)
+        1.65 + 4.35 * size_flux_pow
     ) * clamp(u_star_size, 0.4, 2.5) * fov_scale;
     float raw_physical = raw_logical * u_dpr;
     float omit_physical = max(0.22 * u_dpr, u_faint_omit_radius_px * u_dpr * fov_scale);
@@ -519,7 +521,7 @@ void main() {
         radius_physical = compress_at + sqrt(radius_physical - compress_at);
     }
     float radius = radius_physical / max(u_dpr, 1.0e-7);
-    float extinction = extinction_for_altitude(altitude_deg);
+    float extinction = extinction_for_altitude(altitude_deg, horizon.z);
     float intensity_scale = visibility * extinction * u_moon_dim * clamp(u_star_brightness, 0.35, 2.0);
     float intensity = compact_intensity * intensity_scale;
 
@@ -615,6 +617,10 @@ uniform float u_exposure;
 varying vec2 v_uv;
 void main() {
     vec3 hdr = texture2D(u_hdr, v_uv).rgb;
+    if (hdr.r + hdr.g + hdr.b <= 0.0) {
+        gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
     vec3 mapped = 1.0 - exp(-hdr * u_exposure);
     // Output additive contribution in approximately display-referred space.
     gl_FragColor = vec4(mapped, 1.0);
@@ -984,6 +990,16 @@ void main() {
             visible=intensity > 1.0e-5,
         )
 
+    def compact_radius_for_magnitude(self, magnitude: float, *, visibility: float = 1.0) -> float:
+        """Zero-allocation logical compact radius lookup for hit-testing and label avoidance."""
+        sample = self._sample_magnitude_lut(float(magnitude))
+        if not sample.visible or sample.compact_radius_px <= 0.0:
+            return 0.0
+        visibility_clamped = max(0.0, min(1.0, float(visibility)))
+        if sample.compact_intensity * visibility_clamped <= 1.0e-5:
+            return 0.0
+        return sample.compact_radius_px
+
     def pack_instances(
         self,
         stars: Sequence[StarInstanceInput],
@@ -1119,11 +1135,12 @@ void main() {
         previous_texture_2d = self._get_integerv(gl, _GL_TEXTURE_BINDING_2D, 1)[0]
         previous_array_buffer = self._get_integerv(gl, _GL_ARRAY_BUFFER_BINDING, 1)[0]
         previous_framebuffer = self._get_integerv(gl, _GL_FRAMEBUFFER_BINDING, 1)[0]
-        blend_enabled = bool(gl.glIsEnabled(_GL_BLEND))
-        depth_enabled = bool(gl.glIsEnabled(_GL_DEPTH_TEST))
-        cull_enabled = bool(gl.glIsEnabled(_GL_CULL_FACE))
-        scissor_enabled = bool(gl.glIsEnabled(_GL_SCISSOR_TEST))
-        srgb_enabled = bool(gl.glIsEnabled(_GL_FRAMEBUFFER_SRGB))
+        is_enabled = getattr(functions, "glIsEnabled", gl.glIsEnabled)
+        blend_enabled = bool(is_enabled(_GL_BLEND))
+        depth_enabled = bool(is_enabled(_GL_DEPTH_TEST))
+        cull_enabled = bool(is_enabled(_GL_CULL_FACE))
+        scissor_enabled = bool(is_enabled(_GL_SCISSOR_TEST))
+        srgb_enabled = bool(is_enabled(_GL_FRAMEBUFFER_SRGB))
         depth_mask = self._get_boolean(gl, _GL_DEPTH_WRITEMASK)
         blend_src = self._get_integerv(gl, _GL_BLEND_SRC, 1)[0]
         blend_dst = self._get_integerv(gl, _GL_BLEND_DST, 1)[0]
@@ -1509,6 +1526,7 @@ void main() {
 
     @staticmethod
     def _import_opengl():
+        configure_pyopengl()
         from OpenGL import GL
 
         return GL
@@ -1956,11 +1974,33 @@ void main() {
         if gl is None:
             raise RuntimeError("OpenGL bindings unavailable while creating star VAO")
 
+        if self._gl_vao_id:
+            if gl_debug_errors_enabled():
+                stale_errors = self._consume_gl_errors()
+                if stale_errors:
+                    first_observation = not self._preexisting_gl_errors
+                    self._preexisting_gl_errors = tuple(dict.fromkeys((*self._preexisting_gl_errors, *stale_errors)))
+                    if first_observation:
+                        _LOGGER.warning(
+                            "StarRenderer found pre-existing OpenGL error(s) before a VAO operation: %s",
+                            ", ".join(f"0x{error:04x}" for error in stale_errors),
+                        )
+                gl.glBindVertexArray(int(self._gl_vao_id))
+                bind_errors = self._consume_gl_errors()
+                if bind_errors:
+                    raise RuntimeError(
+                        "OpenGL error(s) binding star VAO: "
+                        + ", ".join(f"0x{error:04x}" for error in bind_errors)
+                    )
+            else:
+                gl.glBindVertexArray(int(self._gl_vao_id))
+            return
+
         # PyOpenGL checks the complete context error state after a wrapped call.
         # Qt or another earlier GL operation can leave an unrelated error
         # pending, which previously made a successful glGenVertexArrays look
         # like it failed. Preserve that evidence, clear the boundary, and
-        # validate the VAO calls against a clean error state.
+        # validate the one-time VAO creation against a clean error state.
         stale_errors = self._consume_gl_errors()
         if stale_errors:
             first_observation = not self._preexisting_gl_errors
@@ -1970,16 +2010,6 @@ void main() {
                     "StarRenderer found pre-existing OpenGL error(s) before a VAO operation: %s",
                     ", ".join(f"0x{error:04x}" for error in stale_errors),
                 )
-
-        if self._gl_vao_id:
-            gl.glBindVertexArray(int(self._gl_vao_id))
-            bind_errors = self._consume_gl_errors()
-            if bind_errors:
-                raise RuntimeError(
-                    "OpenGL error(s) binding star VAO: "
-                    + ", ".join(f"0x{error:04x}" for error in bind_errors)
-                )
-            return
 
         vao_id = 0
         try:
@@ -2102,6 +2132,8 @@ void main() {
         return tuple(errors)
 
     def _check_gl_error(self, context: str) -> None:
+        if not gl_debug_errors_enabled():
+            return
         errors = self._consume_gl_errors()
         if errors:
             formatted = ", ".join(f"0x{error:04x}" for error in errors)
@@ -2109,20 +2141,7 @@ void main() {
 
     @staticmethod
     def _get_integerv(gl, enum_value, count: int) -> list[int]:
-        from OpenGL.raw.GL.VERSION.GL_1_1 import arrays as _arrays  # noqa: F401
-
-        values = (gl.constants.GLint * count)() if hasattr(gl, "constants") else None
-        try:
-            result = gl.glGetIntegerv(enum_value)
-            if isinstance(result, (list, tuple)):
-                return [int(v) for v in result[:count]]
-            return [int(result)]
-        except Exception:
-            import ctypes
-
-            arr = (ctypes.c_int * count)()
-            gl.glGetIntegerv(enum_value, arr)
-            return [int(arr[i]) for i in range(count)]
+        return get_gl_integerv(gl, enum_value, count)
 
     @staticmethod
     def _get_boolean(gl, enum_value) -> bool:
@@ -2141,20 +2160,31 @@ class StarHitGrid:
     def __init__(self, cell_size_px: float = 20.0) -> None:
         self.cell_size_px = max(8.0, float(cell_size_px))
         self._cells: dict[tuple[int, int], list[tuple[float, float, float, object]]] = {}
+        self._large_items: list[tuple[float, float, float, object]] = []
 
     def clear(self) -> None:
         self._cells.clear()
+        self._large_items.clear()
 
     def insert(self, x: float, y: float, radius: float, payload: object) -> None:
-        cell = self._cell_key(x, y)
-        self._cells.setdefault(cell, []).append((float(x), float(y), float(radius), payload))
+        item = (float(x), float(y), float(radius), payload)
+        if item[2] > self.cell_size_px:
+            self._large_items.append(item)
+            return
+        cell = self._cell_key(item[0], item[1])
+        self._cells.setdefault(cell, []).append(item)
 
     def query(self, x: float, y: float) -> list[tuple[float, float, float, object]]:
         cx, cy = self._cell_key(x, y)
         hits: list[tuple[float, float, float, object]] = []
+        cells = self._cells
         for ox in (-1, 0, 1):
             for oy in (-1, 0, 1):
-                hits.extend(self._cells.get((cx + ox, cy + oy), ()))
+                bucket = cells.get((cx + ox, cy + oy))
+                if bucket:
+                    hits.extend(bucket)
+        if self._large_items:
+            hits.extend(self._large_items)
         return hits
 
     def _cell_key(self, x: float, y: float) -> tuple[int, int]:

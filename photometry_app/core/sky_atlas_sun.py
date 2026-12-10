@@ -111,36 +111,45 @@ def lighting(alt, bortle, atmosphere):
 
 
 def daylight_rgb(up, cos_sun, altitude, light, exposure_gain=1.):
-    """Display RGB from a clear-sky single-scattering approximation."""
-    mu = np.clip(up, 0, 1)
-    cosine = np.clip(cos_sun, -1, 1)
+    """Display RGB from a clear-sky single-scattering approximation (float32 fast path)."""
+    mu = np.clip(np.asarray(up, dtype=np.float32), np.float32(0.0), np.float32(1.0))
+    cosine = np.clip(np.asarray(cos_sun, dtype=np.float32), np.float32(-1.0), np.float32(1.0))
     # Rayleigh phase and wavelength dependence, plus forward aerosol scattering.
-    rayleigh = .75*(1+cosine**2)
-    g = .76
-    aerosol = (1-g*g)/(1+g*g-2*g*cosine)**1.5
-    horizon = np.exp(-mu*5)
-    solar_color = np.array(solar_transmission(altitude))
-    solar_color /= solar_color.max()
-    reddening = math.exp(-max(0., altitude)/10)
+    rayleigh = np.float32(0.75) * (np.float32(1.0) + cosine * cosine)
+    g = np.float32(0.76)
+    g2 = g * g
+    denom = np.maximum(np.float32(1.0e-6), np.float32(1.0) + g2 - (np.float32(2.0) * g) * cosine)
+    aerosol = (np.float32(1.0) - g2) / (denom * np.sqrt(denom))
+    horizon = np.exp(mu * np.float32(-5.0))
+    solar_color = np.asarray(solar_transmission(altitude), dtype=np.float32)
+    solar_color = solar_color / np.maximum(solar_color.max(), np.float32(1.0e-7))
+    log_solar = np.log(np.maximum(solar_color, np.float32(1.0e-7)))
+    reddening = np.float32(math.exp(-max(0., altitude) / 10.))
     # Twilight has blue multiply scattered light even after direct sunlight vanishes.
-    blue = np.array([(.46/.65)**4, (.46/.55)**4, 1.])
+    blue = np.array([(0.46 / 0.65) ** 4, (0.46 / 0.55) ** 4, 1.0], dtype=np.float32)
     # At grazing incidence both the incoming and the outgoing optical paths
     # redden the circumsolar horizon. Shorter paths overhead stay blue.
-    forward = np.exp(-3*(1-cosine))
-    grazing = math.exp(-(max(0., altitude)/12)**2)*np.exp(-4*mu)
-    path = (grazing*(.2+.8*forward))[...,None]
-    radiance = rayleigh[...,None]*blue*(.62+.45*horizon[...,None]) * solar_color**(3*path)
-    radiance += (.035 + .22*horizon)[...,None]*(.4+.6*solar_color)
-    beam = solar_color**(1+2*path)
-    radiance += (.045*aerosol + horizon*(.3+3.3*reddening)*((cosine+1)/2)**3)[...,None]*beam
+    forward = np.exp(np.float32(-3.0) * (np.float32(1.0) - cosine))
+    grazing = np.float32(math.exp(-(max(0., altitude) / 12.) ** 2)) * np.exp(mu * np.float32(-4.0))
+    path = (grazing * (np.float32(0.2) + np.float32(0.8) * forward))[..., None]
+    solar_path = np.exp(path * log_solar)
+    solar_path2 = solar_path * solar_path
+    solar_path3 = solar_path2 * solar_path
+    radiance = (rayleigh * (np.float32(0.62) + np.float32(0.45) * horizon))[..., None] * blue * solar_path3
+    radiance += (np.float32(0.035) + np.float32(0.22) * horizon)[..., None] * (np.float32(0.4) + np.float32(0.6) * solar_color)
+    beam = solar_color * solar_path2
+    cos_half = (cosine + np.float32(1.0)) * np.float32(0.5)
+    cos_half3 = cos_half * cos_half * cos_half
+    radiance += (np.float32(0.045) * aerosol + horizon * (np.float32(0.3) + np.float32(3.3) * reddening) * cos_half3)[..., None] * beam
     # A narrow aerosol lobe keeps the brightest warm sky tied to the
     # solar direction even when the disk itself is outside the viewport.
-    aureole = np.exp(-(1-cosine)/.014)*math.exp(-max(0., -altitude)/2)
-    radiance += (2.1*aureole)[...,None]*beam
+    aureole = np.exp((cosine - np.float32(1.0)) * np.float32(1.0 / 0.014)) * np.float32(math.exp(-max(0., -altitude) / 2.))
+    radiance += (np.float32(2.1) * aureole)[..., None] * beam
     # Log-like exposure adaptation across the day/night luminance range.
-    exposure = min(1.05, .093*math.log1p(light.solar*65))
-    exposed = radiance*exposure*exposure_gain
-    return np.rint(255*(exposed/(1+exposed))**(1/2.2)).clip(0,255).astype(np.uint8)
+    exposure = np.float32(min(1.05, 0.093 * math.log1p(light.solar * 65.)) * exposure_gain)
+    exposed = radiance * exposure
+    mapped = np.maximum(np.float32(0.0), exposed / (np.float32(1.0) + exposed))
+    return np.rint(np.float32(255.0) * np.power(mapped, np.float32(1.0 / 2.2))).clip(0, 255).astype(np.uint8)
 
 
 @dataclass(frozen=True)

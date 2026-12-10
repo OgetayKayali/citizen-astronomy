@@ -101,6 +101,15 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(normalize_astrometry_timeout_seconds("600"), 600)
         self.assertEqual(resolve_astrometry_timeout_seconds(None), DEFAULT_ASTROMETRY_TIMEOUT_SECONDS)
 
+    def test_settings_round_trip_preserves_comparison_pair_method(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            settings = AppSettings.defaults(root)
+            self.assertEqual(settings.comparison_pair_method, "catalog")
+            settings.comparison_pair_method = "field_scatter"
+            settings.save(root)
+            self.assertEqual(AppSettings.from_root(root).comparison_pair_method, "field_scatter")
+
     def test_settings_round_trip_preserves_astrometry_timeout_seconds(self) -> None:
         from dataclasses import replace
 

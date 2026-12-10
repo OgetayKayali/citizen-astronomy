@@ -231,6 +231,10 @@ def main() -> int:
 
         _configure_qt_application_attributes()
 
+        from photometry_app.ui.gl_runtime import configure_pyopengl
+
+        configure_pyopengl()
+
         # Must run before importing discovery/catalogs/astroquery/pyvo: those
         # packages can request optional Astropy data files during import.
         _install_astropy_pkgdata_fallback()

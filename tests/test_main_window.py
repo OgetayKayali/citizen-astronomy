@@ -18899,6 +18899,106 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         self.assertEqual(widget._horizon_collect_cache_key(), first_cache_key)
         self.assertNotEqual((visible_object.x, visible_object.y), first_position)
 
+    def test_sky_view_m42_texture_follows_catalog_and_preserves_surrounding_sky(self) -> None:
+        widget = _SkyAtlasViewWidget()
+        widget.set_atmosphere_enabled(False)
+        widget.set_objects(load_local_sky_atlas_objects())
+        widget._set_camera_state(83.8221, -5.3911, 7.5)
+        background = QColor("#18243a")
+        target = QImage(700, 480, QImage.Format.Format_ARGB32_Premultiplied)
+        scene = widget._build_sky_view_render_scene(QRectF(target.rect()), [], {}, [], [], timing_enabled=False)
+
+        def render():
+            target.fill(background)
+            painter = QPainter(target)
+            widget._draw_deep_sky_images(painter, scene)
+            painter.end()
+
+        render()
+        self.assertGreater(target.pixelColor(350, 240).red(), background.red() + 40)
+        self.assertEqual(target.pixelColor(100, 100), background)
+        self.assertEqual(target.pixelColor(600, 380), background)
+        widget.set_objects([])
+        render()
+        self.assertEqual(target.pixelColor(350, 240), background)
+        widget.close()
+
+    def test_sky_view_m31_and_m110_share_a_registered_texture(self) -> None:
+        widget = _SkyAtlasViewWidget()
+        widget.set_atmosphere_enabled(False)
+        widget.set_objects(load_local_sky_atlas_objects())
+        widget._set_camera_state(10.6847, 41.2692, 6.0)
+        target = QImage(900, 640, QImage.Format.Format_ARGB32_Premultiplied)
+        target.fill(QColor("#102030"))
+        rect = QRectF(target.rect())
+        scene = widget._build_sky_view_render_scene(rect, [], {}, [], [], timing_enabled=False)
+        painter = QPainter(target)
+        widget._draw_deep_sky_images(painter, scene)
+        painter.end()
+
+        self.assertEqual(set(widget._deep_sky_textures), {"m31_andromeda.jpg"})
+        self.assertGreater(target.pixelColor(450, 320).red(), 150)
+        project = widget._make_equatorial_projector(rect, 1.0)
+        for ra, dec in ((10.6743, 40.8653), (10.0919, 41.6853)):  # M32 and M110
+            x, y = project(ra, dec)
+            self.assertGreater(target.pixelColor(round(x), round(y)).red(), 65)
+        self.assertEqual(target.pixelColor(5, 5), QColor("#102030"))
+        widget.close()
+
+    def test_sky_view_m8_and_m20_share_light_at_both_catalog_positions(self) -> None:
+        widget = _SkyAtlasViewWidget()
+        widget.set_atmosphere_enabled(False)
+        widget.set_objects(load_sky_atlas_objects(None, enabled_deep_sky_catalogs={"Messier"}))
+        widget._set_camera_state(270.8, -23.72, 4.5)
+        image = QImage(800, 560, QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(QColor("#102030"))
+        rect = QRectF(image.rect())
+        scene = widget._build_sky_view_render_scene(rect, [], {}, [], [], timing_enabled=False)
+        painter = QPainter(image)
+        widget._draw_deep_sky_images(painter, scene)
+        painter.end()
+        self.assertEqual(set(widget._deep_sky_textures), {"m8_lagoon.jpg", "m21_cluster.jpg"})
+        project = widget._make_equatorial_projector(rect, 1.0)
+        for ra, dec in ((270.925, -24.38), (270.63, -23.03)):
+            x, y = project(ra, dec)
+            self.assertGreater(image.pixelColor(round(x), round(y)).red(), 85)
+        # Resolved cluster light around the M21 marker, north of the Lagoon crop.
+        x, y = map(round, project(271.035833, -22.505))
+        bright = sum(image.pixelColor(i, j).red() > 55
+                     for i in range(x-12, x+13) for j in range(y-12, y+13))
+        self.assertGreater(bright, 8)
+        self.assertEqual(image.pixelColor(0, 0), QColor("#102030"))
+        widget.close()
+
+    def test_sky_view_horsehead_and_flame_draw_a_single_shared_field(self) -> None:
+        objects = load_local_sky_atlas_objects()
+        horsehead = next(obj for obj in objects if "B33" in obj.aliases)
+        flame = next(obj for obj in objects if "NGC 2024" in (obj.name, *obj.aliases))
+        widget = _SkyAtlasViewWidget()
+        widget.set_atmosphere_enabled(False)
+        widget._set_camera_state(horsehead.ra_deg, horsehead.dec_deg, 3.8)
+        rect = QRectF(0, 0, 760, 500)
+        scene = widget._build_sky_view_render_scene(rect, [], {}, [], [], timing_enabled=False)
+        background = QColor("#102030")
+
+        def render(catalog):
+            widget.set_objects(catalog)
+            image = QImage(760, 500, QImage.Format.Format_ARGB32_Premultiplied)
+            image.fill(background)
+            painter = QPainter(image)
+            widget._draw_deep_sky_images(painter, scene)
+            painter.end()
+            return image
+
+        image = render([flame])
+        self.assertEqual(image, render([horsehead]))
+        self.assertEqual(image, render([flame, horsehead]))
+        self.assertEqual(set(widget._deep_sky_textures), {"horsehead.jpg"})
+        self.assertGreater(image.pixelColor(380, 250).red(), background.red() + 10)
+        self.assertEqual(image.pixelColor(0, 0), background)
+        self.assertEqual(render([]).pixelColor(380, 250), background)
+        widget.close()
+
     def test_sky_view_custom_overlay_quad_transform_maps_all_corners(self) -> None:
 
         source_points = (
@@ -20015,11 +20115,12 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         widget.resize(640, 420)
 
-        widget._set_camera_state(0.0, 0.0, 0.9)
+        widget._set_camera_state(0.0, 0.0, 0.5)
 
         self.assertFalse(widget._is_moon_focus_active())
-        self.assertEqual(widget._minimum_field_width_deg(), 2.0)
-        self.assertGreaterEqual(widget._field_width_deg, 2.0)
+        self.assertEqual(widget._minimum_field_width_deg(), widget._SKY_VIEW_MIN_FIELD_WIDTH_DEG)
+        self.assertEqual(widget._minimum_field_width_deg(), 1.0)
+        self.assertGreaterEqual(widget._field_width_deg, 1.0)
 
     def test_sky_view_moon_focus_zoom_limit_activates_when_camera_centered_on_moon(self) -> None:
 
@@ -23535,13 +23636,14 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
     def test_sky_view_space_tracks_selected_object_until_camera_pan(self) -> None:
         canvas = self.window._sky_view_canvas
+        self.assertFalse(hasattr(self.window, "_sky_view_track_button"))
         star = SkyAtlasObject("Tracked star", "Star", 80, -5, 6, "Local")
         canvas.set_objects((star,))
         canvas.set_selected_object(star)
         start = datetime(2026, 12, 6, 4, tzinfo=UTC)
         canvas.set_observation_time(start)
         QTest.keyClick(canvas, Qt.Key.Key_Space)
-        self.assertTrue(self.window._sky_view_track_button.isChecked())
+        self.assertTrue(canvas._tracking_selected)
         canvas._target_field_width_deg = canvas._field_width_deg / 2
         zoom = canvas._target_field_width_deg
         for hours in (3, -2):
@@ -23550,12 +23652,12 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
             self.assertAlmostEqual(canvas._center_dec_deg, star.dec_deg)
             self.assertEqual(canvas._target_field_width_deg, zoom)
         canvas._apply_drag_rotation(24, 3, canvas._view_rect())
-        self.assertFalse(self.window._sky_view_track_button.isChecked())
+        self.assertFalse(canvas._tracking_selected)
         self.assertIs(canvas.selected_object(), star)
         forward = canvas._camera_forward
         canvas.set_observation_time(start)
         self.assertEqual(canvas._camera_forward, forward)
-        self.window._sky_view_track_button.click()
+        canvas.set_tracking_selected(True)
         self.assertTrue(canvas._tracking_selected)
         canvas.set_selected_object(canvas.solar_object())
         self.assertFalse(canvas._tracking_selected)
@@ -23564,7 +23666,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         self.assertAlmostEqual(canvas._center_ra_deg, canvas.solar_object().ra_deg)
         self.assertAlmostEqual(canvas._center_dec_deg, canvas.solar_object().dec_deg)
         canvas.set_selected_object(None)
-        self.assertFalse(self.window._sky_view_track_button.isChecked())
+        self.assertFalse(canvas._tracking_selected)
 
 
     def test_sky_view_projection_is_curved_even_before_full_sky(self) -> None:
@@ -62327,14 +62429,15 @@ class SkyViewMilkyWayTextureTest(unittest.TestCase):
     def test_milky_way_render_mode_normalizes_user_choices(self) -> None:
 
         self.assertEqual(_SkyAtlasViewWidget._normalize_milky_way_render_mode(None), "full")
-        self.assertEqual(_SkyAtlasViewWidget._normalize_milky_way_render_mode("Basic Milky Way"), "basic")
-        self.assertEqual(_SkyAtlasViewWidget._normalize_milky_way_render_mode("single-texture"), "basic")
+        self.assertEqual(_SkyAtlasViewWidget._normalize_milky_way_render_mode("Basic Milky Way"), "full")
+        self.assertEqual(_SkyAtlasViewWidget._normalize_milky_way_render_mode("single-texture"), "full")
         self.assertEqual(_SkyAtlasViewWidget._normalize_milky_way_render_mode("Fully Milky Way"), "full")
         self.assertEqual(_SkyAtlasViewWidget._normalize_milky_way_render_mode("Diffuse Milky Way"), "full")
         self.assertEqual(_SkyAtlasViewWidget._normalize_milky_way_render_mode("full_texture"), "full")
         self.assertEqual(_SkyAtlasViewWidget._normalize_milky_way_render_mode("High Detail Milky Way"), "advanced_high_detail")
         self.assertEqual(_SkyAtlasViewWidget._normalize_milky_way_render_mode("advanced-32k"), "advanced_high_detail")
-        self.assertEqual(_SkyAtlasViewWidget._normalize_milky_way_render_mode("unexpected"), "advanced")
+        self.assertEqual(_SkyAtlasViewWidget._normalize_milky_way_render_mode("advanced"), "advanced_high_detail")
+        self.assertEqual(_SkyAtlasViewWidget._normalize_milky_way_render_mode("unexpected"), "full")
 
     def test_diffuse_milky_way_uses_one_bundled_texture_and_fades_with_zoom(self) -> None:
         widget = _SkyAtlasViewWidget()
@@ -63216,6 +63319,7 @@ class SkyViewMilkyWayTextureTest(unittest.TestCase):
                     active_source_level="L0",
                     asset=MilkyWayTilePyramidAsset(manifest=manifest, path=manifest_path),
                 )
+                widget._milky_way_high_detail_asset_info = widget._milky_way_asset_info
                 widget._milky_way_source_image = MagicMock(return_value=None)
                 widget._milky_way_source_image_cache_key = None
                 widget._milky_way_manifest_base_image_cache_key = None
@@ -63230,7 +63334,7 @@ class SkyViewMilkyWayTextureTest(unittest.TestCase):
                     field_height_deg=widget._field_height_deg(rect),
                     milky_way_enabled=True,
                     milky_way_opacity=0.8,
-                    milky_way_render_mode="advanced",
+                    milky_way_render_mode="advanced_high_detail",
                     milky_way_resolution_mode="high",
                     milky_way_flip_horizontal=False,
                 )
@@ -63306,6 +63410,7 @@ class SkyViewMilkyWayTextureTest(unittest.TestCase):
                     active_source_level="L0",
                     asset=MilkyWayTilePyramidAsset(manifest=manifest, path=manifest_path),
                 )
+                widget._milky_way_high_detail_asset_info = widget._milky_way_asset_info
                 widget._milky_way_source_image = MagicMock(return_value=None)
                 widget._milky_way_source_image_cache_key = None
                 widget._milky_way_manifest_base_image_cache_key = None
@@ -63321,7 +63426,7 @@ class SkyViewMilkyWayTextureTest(unittest.TestCase):
                     field_height_deg=widget._field_height_deg(rect),
                     milky_way_enabled=True,
                     milky_way_opacity=0.8,
-                    milky_way_render_mode="advanced",
+                    milky_way_render_mode="advanced_high_detail",
                     milky_way_resolution_mode="high",
                 )
 

@@ -25,6 +25,13 @@ from PySide6.QtOpenGL import (
     QOpenGLShaderProgram,
 )
 
+from photometry_app.ui.gl_runtime import (
+    configure_pyopengl,
+    get_gl_integerv,
+    gl_debug_errors_enabled,
+    set_alpha_preserving_blend,
+)
+
 _LOGGER = logging.getLogger(__name__)
 
 _LABEL_INSTANCE_FLOATS = 12
@@ -568,7 +575,7 @@ void main() {
         if not labels:
             return _EMPTY_LABELS.copy()
         rows = self._collect_label_rows(labels)
-        if not rows and self.atlas.is_full:
+        if self.atlas.is_full:
             self.atlas.reset()
             rows = self._collect_label_rows(labels)
         if not rows:
@@ -707,11 +714,12 @@ void main() {
         previous_active_texture = self._get_integerv(gl, _GL_ACTIVE_TEXTURE, 1)[0]
         previous_texture_2d = self._get_integerv(gl, _GL_TEXTURE_BINDING_2D, 1)[0]
         previous_array_buffer = self._get_integerv(gl, _GL_ARRAY_BUFFER_BINDING, 1)[0]
-        blend_enabled = bool(gl.glIsEnabled(_GL_BLEND))
-        depth_enabled = bool(gl.glIsEnabled(_GL_DEPTH_TEST))
-        cull_enabled = bool(gl.glIsEnabled(_GL_CULL_FACE))
-        scissor_enabled = bool(gl.glIsEnabled(_GL_SCISSOR_TEST))
-        srgb_enabled = bool(gl.glIsEnabled(_GL_FRAMEBUFFER_SRGB))
+        is_enabled = getattr(functions, "glIsEnabled", gl.glIsEnabled)
+        blend_enabled = bool(is_enabled(_GL_BLEND))
+        depth_enabled = bool(is_enabled(_GL_DEPTH_TEST))
+        cull_enabled = bool(is_enabled(_GL_CULL_FACE))
+        scissor_enabled = bool(is_enabled(_GL_SCISSOR_TEST))
+        srgb_enabled = bool(is_enabled(_GL_FRAMEBUFFER_SRGB))
         depth_mask = self._get_boolean(gl, _GL_DEPTH_WRITEMASK)
         blend_src = self._get_integerv(gl, _GL_BLEND_SRC, 1)[0]
         blend_dst = self._get_integerv(gl, _GL_BLEND_DST, 1)[0]
@@ -724,7 +732,7 @@ void main() {
             functions.glDisable(_GL_CULL_FACE)
             functions.glDisable(_GL_SCISSOR_TEST)
             functions.glEnable(_GL_BLEND)
-            functions.glBlendFunc(_GL_SRC_ALPHA, _GL_ONE_MINUS_SRC_ALPHA)
+            set_alpha_preserving_blend(functions, gl)
             functions.glBlendEquation(_GL_FUNC_ADD)
             upload_start = perf_counter()
             if label_instances.shape[0] > 0:
@@ -789,6 +797,7 @@ void main() {
 
     @staticmethod
     def _import_opengl():
+        configure_pyopengl()
         from OpenGL import GL
 
         return GL
@@ -1079,21 +1088,30 @@ void main() {
         gl = self._gl
         if gl is None:
             raise RuntimeError("OpenGL bindings unavailable while creating label VAO")
+        if self._gl_vao_id:
+            if gl_debug_errors_enabled():
+                stale_errors = self._consume_gl_errors()
+                if stale_errors:
+                    _LOGGER.debug(
+                        "SkyViewLabelRenderer cleared pre-existing OpenGL error(s) before VAO bind: %s",
+                        ", ".join(f"0x{error:04x}" for error in stale_errors),
+                    )
+                gl.glBindVertexArray(int(self._gl_vao_id))
+                bind_errors = self._consume_gl_errors()
+                if bind_errors:
+                    raise RuntimeError(
+                        "OpenGL error(s) binding label VAO: "
+                        + ", ".join(f"0x{error:04x}" for error in bind_errors)
+                    )
+            else:
+                gl.glBindVertexArray(int(self._gl_vao_id))
+            return
         stale_errors = self._consume_gl_errors()
         if stale_errors:
             _LOGGER.debug(
                 "SkyViewLabelRenderer cleared pre-existing OpenGL error(s) before VAO bind: %s",
                 ", ".join(f"0x{error:04x}" for error in stale_errors),
             )
-        if self._gl_vao_id:
-            gl.glBindVertexArray(int(self._gl_vao_id))
-            bind_errors = self._consume_gl_errors()
-            if bind_errors:
-                raise RuntimeError(
-                    "OpenGL error(s) binding label VAO: "
-                    + ", ".join(f"0x{error:04x}" for error in bind_errors)
-                )
-            return
         generated = gl.glGenVertexArrays(1)
         vao_id = int(generated[0] if isinstance(generated, (list, tuple)) else generated)
         if vao_id <= 0:
@@ -1132,17 +1150,7 @@ void main() {
 
     @staticmethod
     def _get_integerv(gl, enum_value, count: int) -> list[int]:
-        try:
-            result = gl.glGetIntegerv(enum_value)
-            if isinstance(result, (list, tuple)):
-                return [int(value) for value in result[:count]]
-            return [int(result)]
-        except Exception:
-            import ctypes
-
-            array = (ctypes.c_int * count)()
-            gl.glGetIntegerv(enum_value, array)
-            return [int(array[index]) for index in range(count)]
+        return get_gl_integerv(gl, enum_value, count)
 
     @staticmethod
     def _get_boolean(gl, enum_value) -> bool:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 from itertools import islice
 import math
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -13,19 +14,28 @@ import requests
 from photometry_app.core.sky_atlas import (
     _GAIA_FLATHUB_ENDPOINT, _GAIA_STREAM_CONNECT_TIMEOUT_SEC, _GAIA_STREAM_READ_TIMEOUT_SEC,
     _SKY_ATLAS_HTTP_USER_AGENT, _count_gaia_flathub_stars, _gaia_cache_dtype,
-    _gaia_object_from_record, _raise_if_catalogue_cancelled,
+    _gaia_object_from_record, _gaia_objects_from_structured_array, _raise_if_catalogue_cancelled,
 )
 
 
 def installed_sections(root: Path, lower: float, limit: float):
     """Yield contiguous completed magnitude sections, preferring a deeper overlap."""
     sections = []
-    for marker in root.glob("gaia_tiles_*_*/complete"):
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        entries = []
+    for entry in entries:
+        name = entry.name
+        if not name.startswith("gaia_tiles_") or not entry.is_dir():
+            continue
+        if not os.path.isfile(os.path.join(entry.path, "complete")):
+            continue
         try:
-            start, end = (int(x) / 10 for x in marker.parent.name.split("_")[-2:])
+            start, end = (int(x) / 10 for x in name.split("_")[-2:])
         except ValueError:
             continue
-        sections.append((start, -end, marker.parent))
+        sections.append((start, -end, Path(entry.path)))
     for start, neg_end, directory in sorted(sections):
         if lower >= limit or start > lower:
             break
@@ -109,11 +119,15 @@ def ensure_sections(root, lower, limit, progress, cancel):
         lower = upper
 
 
-def read_section(directory, lower, upper, field):
+def read_section(directory, lower, upper, field, *, cancel=None, checkpoint=None):
     south, north, spans = field.bounds()
     for dec in range(min(35, int((south + 90) / 5)), min(35, int((north + 90) / 5)) + 1):
         for west, east in spans:
             for ra in range(int(west / 5), min(71, int(east / 5)) + 1):
+                if cancel is not None and cancel.is_set():
+                    return
+                if checkpoint is not None:
+                    checkpoint()
                 tile = directory / f"{dec * 72 + ra}.bin"
                 if not tile.is_file():
                     continue
@@ -121,5 +135,13 @@ def read_section(directory, lower, upper, field):
                 mask = ((stars["ra_deg"] >= west) & (stars["ra_deg"] <= east)
                         & (stars["dec_deg"] >= south) & (stars["dec_deg"] <= north)
                         & (stars["magnitude"] > lower) & (stars["magnitude"] <= upper))
-                for record in stars[mask]:
-                    yield _gaia_object_from_record(record)
+                matched = stars[mask]
+                if len(matched) == 0:
+                    continue
+                for idx, star in enumerate(_gaia_objects_from_structured_array(matched)):
+                    if idx and (idx & 127) == 0:
+                        if cancel is not None and cancel.is_set():
+                            return
+                        if checkpoint is not None:
+                            checkpoint()
+                    yield star

@@ -87,6 +87,16 @@ docs/recovery_audit_*.md
 docs/codebase_map_printable.*
 docs/Doc_*.md
 docs/screenshots/sky_view_milky_way_*.png
+docs/photometry-references/aavso/
+docs/photometry-references/benchmark/
+docs/photometry-references/four-field-comparison/
+docs/photometry-references/paper/
+docs/photometry-references/referee-revision/
+docs/photometry-references/scientific-revision/
+docs/photometry-references/software/
+docs/photometry-references/software-introduction/
+docs/photometry-references/*.pdf
+docs/photometry-references/*.zip
 
 # Local GitHub download / usage reports (do not publish)
 usage_stats/

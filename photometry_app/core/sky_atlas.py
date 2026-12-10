@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import base64
 import csv
 import gzip
 from io import BytesIO
 import json
 import math
+import os
 import re
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -13,7 +16,7 @@ from importlib import resources
 from pathlib import Path
 from time import perf_counter, sleep
 from typing import Any, cast
-from urllib.parse import quote_plus
+from urllib.parse import quote, quote_plus
 
 import requests
 from astroquery.exceptions import TableParseError
@@ -582,38 +585,37 @@ def _best_available_named_star_catalog_cache(
     catalog_key: str,
     maximum_magnitude: float,
 ) -> tuple[Path, float] | None:
-    if not catalog_root.exists():
+    try:
+        entries = list(os.scandir(catalog_root))
+    except OSError:
         return None
     requested_limit = float(maximum_magnitude)
     best_path: Path | None = None
     best_limit = float("-inf")
+    fallback_path: Path | None = None
+    fallback_limit = float("-inf")
     prefix = f"{catalog_key}_vmag_le_"
-    for candidate_path in catalog_root.glob(f"{prefix}*.json"):
-        suffix = candidate_path.stem.removeprefix(prefix).replace("p", ".")
+    for entry in entries:
+        name = entry.name
+        if not name.startswith(prefix) or not name.endswith(".json"):
+            continue
+        suffix = name[len(prefix) : -5].replace("p", ".")
         try:
             candidate_limit = float(suffix)
         except ValueError:
             continue
-        if candidate_limit + 1.0e-6 < requested_limit:
-            continue
-        if best_path is None or candidate_limit < best_limit:
-            best_path = candidate_path
-            best_limit = candidate_limit
-    if best_path is None:
-        for candidate_path in catalog_root.glob(f"{prefix}*.json"):
-            suffix = candidate_path.stem.removeprefix(prefix).replace("p", ".")
-            try:
-                candidate_limit = float(suffix)
-            except ValueError:
-                continue
-            if candidate_limit > requested_limit + 1.0e-6:
-                continue
-            if candidate_limit > best_limit:
-                best_path = candidate_path
+        if candidate_limit + 1.0e-6 >= requested_limit:
+            if best_path is None or candidate_limit < best_limit:
+                best_path = Path(entry.path)
                 best_limit = candidate_limit
-    if best_path is None:
-        return None
-    return best_path, best_limit
+        elif candidate_limit > fallback_limit:
+            fallback_path = Path(entry.path)
+            fallback_limit = candidate_limit
+    if best_path is not None:
+        return best_path, best_limit
+    if fallback_path is not None:
+        return fallback_path, fallback_limit
+    return None
 
 
 def _best_available_scientific_catalog_cache(
@@ -1114,38 +1116,37 @@ def _store_cached_gaia_npy(cache_path: Path, records) -> None:
 
 
 def _best_available_gaia_npy_cache(catalog_root: Path, maximum_magnitude: float) -> tuple[Path, float] | None:
-    if not catalog_root.exists():
+    try:
+        entries = list(os.scandir(catalog_root))
+    except OSError:
         return None
     requested_limit = float(maximum_magnitude)
     best_path: Path | None = None
     best_limit = float("-inf")
+    fallback_path: Path | None = None
+    fallback_limit = float("-inf")
     prefix = "gaia_dr3_vmag_le_"
-    for candidate_path in catalog_root.glob(f"{prefix}*.npy"):
-        suffix = candidate_path.stem.removeprefix(prefix).replace("p", ".")
+    for entry in entries:
+        name = entry.name
+        if not name.startswith(prefix) or not name.endswith(".npy"):
+            continue
+        suffix = name[len(prefix) : -4].replace("p", ".")
         try:
             candidate_limit = float(suffix)
         except ValueError:
             continue
-        if candidate_limit + 1.0e-6 < requested_limit:
-            continue
-        if best_path is None or candidate_limit < best_limit:
-            best_path = candidate_path
-            best_limit = candidate_limit
-    if best_path is None:
-        for candidate_path in catalog_root.glob(f"{prefix}*.npy"):
-            suffix = candidate_path.stem.removeprefix(prefix).replace("p", ".")
-            try:
-                candidate_limit = float(suffix)
-            except ValueError:
-                continue
-            if candidate_limit > requested_limit + 1.0e-6:
-                continue
-            if candidate_limit > best_limit:
-                best_path = candidate_path
+        if candidate_limit + 1.0e-6 >= requested_limit:
+            if best_path is None or candidate_limit < best_limit:
+                best_path = Path(entry.path)
                 best_limit = candidate_limit
-    if best_path is None:
-        return None
-    return best_path, best_limit
+        elif candidate_limit > fallback_limit:
+            fallback_path = Path(entry.path)
+            fallback_limit = candidate_limit
+    if best_path is not None:
+        return best_path, best_limit
+    if fallback_path is not None:
+        return fallback_path, fallback_limit
+    return None
 
 
 def _load_or_download_gaia_star_objects(
@@ -1231,6 +1232,38 @@ def _gaia_object_from_record(record) -> SkyAtlasObject:
         label_visible=False,
         selectable=False,
     )
+
+
+def _gaia_objects_from_structured_array(records: np.ndarray):
+    """Fast generator yielding SkyAtlasObject instances from a Gaia structured array."""
+    if len(records) == 0:
+        return
+    source_ids = records["source_id"].tolist()
+    ra_degs = records["ra_deg"].tolist()
+    dec_degs = records["dec_deg"].tolist()
+    magnitudes = records["magnitude"].tolist()
+    bp_rps = records["bp_rp"].tolist()
+    isfinite = math.isfinite
+    color_from_bv = _color_from_bv_index
+    obj_cls = SkyAtlasObject
+    for sid, ra, dec, mag, bp_rp in zip(source_ids, ra_degs, dec_degs, magnitudes, bp_rps):
+        name = f"Gaia DR3 {sid}" if sid and sid > 0 else "Gaia star"
+        resolved_mag = mag if (mag is not None and isfinite(mag)) else None
+        resolved_color = color_from_bv(bp_rp * 0.85 if (bp_rp is not None and isfinite(bp_rp)) else None)
+        yield obj_cls(
+            name=name,
+            object_type="Star",
+            ra_deg=ra % 360.0,
+            dec_deg=-90.0 if dec < -90.0 else (90.0 if dec > 90.0 else dec),
+            magnitude=resolved_mag,
+            catalog="Gaia DR3",
+            aliases=(name,),
+            color=resolved_color,
+            description="Gaia DR3 star catalog",
+            searchable=False,
+            label_visible=False,
+            selectable=False,
+        )
 
 
 def _gaia_object_from_csv_row(row: dict[str, str], fallback_index: int) -> SkyAtlasObject | None:
@@ -2101,6 +2134,61 @@ def sky_atlas_literature_links(sky_object: SkyAtlasObject) -> tuple[SkyAtlasLite
     return tuple(links)
 
 
+def _msgpack_encode_utf8_str(text: str) -> bytes:
+    raw = text.encode("utf-8")
+    length = len(raw)
+    if length <= 31:
+        return bytes([0xA0 | length]) + raw
+    if length <= 0xFF:
+        return bytes([0xD9, length]) + raw
+    if length <= 0xFFFF:
+        return b"\xDA" + length.to_bytes(2, "big") + raw
+    return b"\xDB" + length.to_bytes(4, "big") + raw
+
+
+def _encode_astrobin_search_params(model: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for key, value in model.items():
+        if value is None:
+            continue
+        encoded_value = (
+            json.dumps(value, separators=(",", ":"))
+            if isinstance(value, (dict, list))
+            else str(value)
+        )
+        parts.append(f"{quote(str(key), safe='')}={quote(encoded_value, safe='')}")
+    query_string = "&".join(parts)
+    compressed = zlib.compress(_msgpack_encode_utf8_str(query_string))
+    b64 = base64.b64encode(compressed).decode("ascii")
+    return quote(b64, safe="")
+
+
+def sky_atlas_astrobin_search_url(
+    ra_deg: float,
+    dec_deg: float,
+    field_width_deg: float,
+) -> str:
+    """Build an AstroBin search URL centered on (ra_deg, dec_deg) with radius = field_width_deg / 2."""
+    ra_minutes = round((float(ra_deg) % 360.0) * 4.0, 4)
+    dec_clamped = round(max(-90.0, min(90.0, float(dec_deg))), 4)
+    radius_deg = round(max(0.1, min(180.0, float(field_width_deg) * 0.5)), 2)
+    model = {
+        "text": {
+            "value": "",
+            "matchType": "ALL",
+            "onlySearchInTitlesAndDescriptions": False,
+        },
+        "coords": {
+            "raCenter": ra_minutes,
+            "decCenter": dec_clamped,
+            "radius": radius_deg,
+        },
+        "page": 1,
+        "pageSize": 100,
+    }
+    return f"https://app.astrobin.com/search?p={_encode_astrobin_search_params(model)}"
+
+
 def _hash_id_from_sky_object(sky_object: SkyAtlasObject) -> str | None:
     for candidate in (sky_object.name, *sky_object.aliases):
         match = _HASH_PN_PATTERN.match(str(candidate).strip())
@@ -2353,18 +2441,38 @@ def _resolve_sky_atlas_name_and_aliases(
     return display_name, resolved_aliases
 
 
+_LEADING_DESIGNATION_SPECS: tuple[tuple[str, re.Pattern[str], Callable[[str], str], int], ...] = (
+    ("M", _MESSIER_PATTERN, lambda text: f"M{text}", 0),
+    ("N", _NGC_PATTERN, lambda text: f"NGC {text.upper()}", 1),
+    ("I", _IC_PATTERN, lambda text: f"IC {text.upper()}", 2),
+    ("V", _VDB_PATTERN, lambda text: f"VdB {text.upper()}", 3),
+    ("B", _BARNARD_PATTERN, lambda text: f"Barnard {text.upper()}", 4),
+    ("S", _SH2_PATTERN, lambda text: f"Sh2-{text.upper()}", 5),
+    ("R", _RCW_PATTERN, lambda text: f"RCW {text.upper()}", 6),
+    ("H", _HASH_PN_PATTERN, lambda text: f"HASH {text}", 7),
+)
+_LEADING_BY_FIRST_CHAR: dict[str, tuple[tuple[re.Pattern[str], Callable[[str], str], int], ...]] = {
+    key: tuple((pat, fmt, prio) for k, pat, fmt, prio in _LEADING_DESIGNATION_SPECS if k == key)
+    for key in {k for k, _, _, _ in _LEADING_DESIGNATION_SPECS}
+}
+_OTHER_BY_FIRST_CHAR: dict[str, tuple[tuple[re.Pattern[str], str, int], ...]] = {
+    "H": _OTHER_IDENTIFIER_PATTERNS[0:3],
+    "B": _OTHER_IDENTIFIER_PATTERNS[3:4],
+    "C": _OTHER_IDENTIFIER_PATTERNS[4:6],
+    "S": _OTHER_IDENTIFIER_PATTERNS[6:7],
+    "G": _OTHER_IDENTIFIER_PATTERNS[7:8],
+    "L": _OTHER_IDENTIFIER_PATTERNS[8:10],
+}
+
+
 def _split_leading_catalog_designation(value: str) -> tuple[str | None, str]:
     normalized = str(value or "").strip()
-    for pattern, formatter, _priority in (
-        (_MESSIER_PATTERN, lambda text: f"M{text}", 0),
-        (_NGC_PATTERN, lambda text: f"NGC {text.upper()}", 1),
-        (_IC_PATTERN, lambda text: f"IC {text.upper()}", 2),
-        (_VDB_PATTERN, lambda text: f"VdB {text.upper()}", 3),
-        (_BARNARD_PATTERN, lambda text: f"Barnard {text.upper()}", 4),
-        (_SH2_PATTERN, lambda text: f"Sh2-{text.upper()}", 5),
-        (_RCW_PATTERN, lambda text: f"RCW {text.upper()}", 6),
-        (_HASH_PN_PATTERN, lambda text: f"HASH {text}", 7),
-    ):
+    if not normalized:
+        return None, normalized
+    specs = _LEADING_BY_FIRST_CHAR.get(normalized[0].upper())
+    if specs is None:
+        return None, normalized
+    for pattern, formatter, _priority in specs:
         match = pattern.match(normalized)
         if match is None:
             continue
@@ -2378,14 +2486,24 @@ def _canonical_identifier(value: str) -> str | None:
     normalized = str(value or "").strip()
     if not normalized:
         return None
-    leading_designation, remainder = _split_leading_catalog_designation(normalized)
-    if leading_designation is not None and not remainder:
-        return leading_designation
-    for pattern, formatter, _priority in _OTHER_IDENTIFIER_PATTERNS:
-        match = pattern.match(normalized)
-        if match is not None:
-            cleaned_value = re.sub(r"\s+", " ", match.group(1).strip()).strip()
-            return formatter.format(value=cleaned_value.upper() if formatter.startswith(("HR", "HD", "HIP", "SAO")) else cleaned_value)
+    first_char = normalized[0].upper()
+    leading_specs = _LEADING_BY_FIRST_CHAR.get(first_char)
+    if leading_specs is not None:
+        for pattern, formatter, _priority in leading_specs:
+            match = pattern.match(normalized)
+            if match is not None:
+                remainder = normalized[match.end() :].strip(" -:\u2013\u2014")
+                if not remainder:
+                    return formatter(match.group(1).strip())
+                break
+    other_specs = _OTHER_BY_FIRST_CHAR.get(first_char)
+    if other_specs is not None:
+        for pattern, formatter, _priority in other_specs:
+            match = pattern.match(normalized)
+            if match is not None:
+                raw_group = match.group(1).strip()
+                cleaned_value = re.sub(r"\s+", " ", raw_group).strip() if "  " in raw_group or "\t" in raw_group else raw_group
+                return formatter.format(value=cleaned_value.upper() if formatter.startswith(("HR", "HD", "HIP", "SAO")) else cleaned_value)
     return None
 
 
@@ -2432,25 +2550,19 @@ def sky_atlas_label_name(name: str, aliases: tuple[str, ...]) -> tuple[int, str]
 
 def _identifier_sort_key(value: str) -> tuple[int, int, str]:
     normalized = value.strip()
-    if _MESSIER_PATTERN.match(normalized):
-        return (0, len(normalized), normalized.casefold())
-    if _NGC_PATTERN.match(normalized):
-        return (1, len(normalized), normalized.casefold())
-    if _IC_PATTERN.match(normalized):
-        return (2, len(normalized), normalized.casefold())
-    if _VDB_PATTERN.match(normalized):
-        return (3, len(normalized), normalized.casefold())
-    if _BARNARD_PATTERN.match(normalized):
-        return (4, len(normalized), normalized.casefold())
-    if _SH2_PATTERN.match(normalized):
-        return (5, len(normalized), normalized.casefold())
-    if _RCW_PATTERN.match(normalized):
-        return (6, len(normalized), normalized.casefold())
-    if _HASH_PN_PATTERN.match(normalized):
-        return (7, len(normalized), normalized.casefold())
-    for pattern, _formatter, priority in _OTHER_IDENTIFIER_PATTERNS:
-        if pattern.match(normalized):
-            return (priority, len(normalized), normalized.casefold())
+    if not normalized:
+        return (99, 0, "")
+    first_char = normalized[0].upper()
+    leading_specs = _LEADING_BY_FIRST_CHAR.get(first_char)
+    if leading_specs is not None:
+        for pattern, _formatter, priority in leading_specs:
+            if pattern.match(normalized):
+                return (priority, len(normalized), normalized.casefold())
+    other_specs = _OTHER_BY_FIRST_CHAR.get(first_char)
+    if other_specs is not None:
+        for pattern, _formatter, priority in other_specs:
+            if pattern.match(normalized):
+                return (priority, len(normalized), normalized.casefold())
     return (99, len(normalized), normalized.casefold())
 
 
@@ -2489,31 +2601,40 @@ def _normalized_signed_catalog_identifier(value: str) -> str:
     return normalized.strip()
 
 
+_BV_COLOR_ANCHORS: tuple[tuple[float, tuple[int, int, int]], ...] = (
+    (-0.15, (176, 205, 255)),
+    (0.0, (213, 231, 255)),
+    (0.32, (247, 249, 255)),
+    (0.62, (255, 236, 198)),
+    (0.95, (255, 202, 141)),
+    (1.45, (255, 169, 103)),
+)
+
+
 def _color_from_bv_index(bv_index: float | None) -> str:
     if bv_index is None:
         return "#f8fbff"
-    anchors = (
-        (-0.15, (176, 205, 255)),
-        (0.0, (213, 231, 255)),
-        (0.32, (247, 249, 255)),
-        (0.62, (255, 236, 198)),
-        (0.95, (255, 202, 141)),
-        (1.45, (255, 169, 103)),
-    )
-    clamped_bv = max(float(anchors[0][0]), min(float(anchors[-1][0]), float(bv_index)))
-    for (lower_bv, lower_color), (upper_bv, upper_color) in zip(anchors, anchors[1:]):
-        if clamped_bv > upper_bv:
-            continue
-        if abs(upper_bv - lower_bv) <= 1.0e-9:
-            interpolation = 0.0
-        else:
-            interpolation = (clamped_bv - lower_bv) / (upper_bv - lower_bv)
-        red = int(round(lower_color[0] + (upper_color[0] - lower_color[0]) * interpolation))
-        green = int(round(lower_color[1] + (upper_color[1] - lower_color[1]) * interpolation))
-        blue = int(round(lower_color[2] + (upper_color[2] - lower_color[2]) * interpolation))
-        return f"#{red:02x}{green:02x}{blue:02x}"
-    red, green, blue = anchors[-1][1]
-    return f"#{red:02x}{green:02x}{blue:02x}"
+    bv = float(bv_index)
+    if bv <= -0.15:
+        return "#b0cdff"
+    if bv >= 1.45:
+        return "#ffa967"
+    if bv <= 0.0:
+        t = (bv + 0.15) / 0.15
+        r, g, b = 176 + 37 * t, 205 + 26 * t, 255.0
+    elif bv <= 0.32:
+        t = bv / 0.32
+        r, g, b = 213 + 34 * t, 231 + 18 * t, 255.0
+    elif bv <= 0.62:
+        t = (bv - 0.32) / 0.30
+        r, g, b = 247 + 8 * t, 249 - 13 * t, 255 - 57 * t
+    elif bv <= 0.95:
+        t = (bv - 0.62) / 0.33
+        r, g, b = 255.0, 236 - 34 * t, 198 - 57 * t
+    else:
+        t = (bv - 0.95) / 0.50
+        r, g, b = 255.0, 202 - 33 * t, 141 - 38 * t
+    return f"#{int(round(r)):02x}{int(round(g)):02x}{int(round(b)):02x}"
 
 
 def _optional_text(value: object) -> str:

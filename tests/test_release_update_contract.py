@@ -45,7 +45,18 @@ class ReleaseUpdateContractTest(unittest.TestCase):
         project = tomllib.loads((ROOT / "pyproject.toml").read_text())
         files = project["tool"]["setuptools"]["package-data"]["photometry_app"]
         self.assertEqual(public, {path.removeprefix("data/") for path in files if path.startswith("data/")})
-        self.assertEqual({name for name in public if name.endswith(".jpg")}, {"earth_blue_marble.jpg"})
+        self.assertEqual(
+            {name for name in public if name.endswith(".jpg")},
+            {
+                "earth_blue_marble.jpg",
+                "horsehead.jpg",
+                "m21_cluster.jpg",
+                "m31_andromeda.jpg",
+                "m33_triangulum.jpg",
+                "m42_nebula.jpg",
+                "m8_lagoon.jpg",
+            },
+        )
         for spec in ROOT.glob("Citizen*.spec"):
             text = spec.read_text()
             self.assertIn("packaging/public_app_data.txt", text)

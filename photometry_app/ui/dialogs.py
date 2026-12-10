@@ -144,6 +144,7 @@ from photometry_app.core.hr_motion_groups import HrMotionGroupSettings, hr_motio
 from photometry_app.core.models import CatalogStar, FileScanResult, ObjectScanSummary, ObservationMetadata, PhotometryApertureMode, VariableSelectionPreview, VariableStarDesignationFamily, VariableStarLimitMode, WcsStatus
 from photometry_app.core.plotting import AnnotatedImageDisplay, AnnotatedImageRenderSettings
 from photometry_app.core.sky_explorer import SKY_EXPLORER_LAYER_ORDER, sky_explorer_object_type_group_definitions
+from photometry_app.core.reference_pairs import PAIR_METHODS
 from photometry_app.core.settings import (
     AppSettings,
     DEFAULT_ASTROMETRY_TIMEOUT_SECONDS,
@@ -12496,6 +12497,13 @@ class SettingsDialog(QDialog):
         self._cache_dir_input = QLineEdit(str(settings.cache_dir))
         self._nearby_reference_count_input = QSpinBox()
         self._nearby_reference_count_input.setRange(1, 25)
+        self._comparison_pair_method = QComboBox()
+        for key, label in PAIR_METHODS.items():
+            self._comparison_pair_method.addItem(label, key)
+        self._comparison_pair_method.setCurrentIndex(max(0, self._comparison_pair_method.findData(settings.comparison_pair_method)))
+        self._comparison_pair_method.setToolTip("For automatic two-star ensembles. Rank pairs on the first half of each night and filter. Short runs use catalog selection.")
+        self._nearby_reference_count_input.valueChanged.connect(lambda count: self._comparison_pair_method.setEnabled(count == 2))
+        self._comparison_pair_method.setEnabled(settings.nearby_reference_count == 2)
         self._nearby_reference_count_input.setValue(settings.nearby_reference_count)
         self._shared_parallel_workers_input = QSpinBox()
         self._shared_parallel_workers_input.setRange(0, 32)
@@ -13563,6 +13571,7 @@ class SettingsDialog(QDialog):
 
         differential_photometry_form_layout = QFormLayout()
         differential_photometry_form_layout.addRow("Comparison Stars per Variable", self._nearby_reference_count_input)
+        differential_photometry_form_layout.addRow("Automatic pair selection", self._comparison_pair_method)
         differential_photometry_form_layout.addRow("Frame Edge Margin", self._frame_edge_margin_percent_input)
         differential_photometry_form_layout.addRow("Saturation Filter", self._saturation_filter_enabled_input)
         reference_magnitude_grid = QGridLayout()
@@ -14574,6 +14583,7 @@ class SettingsDialog(QDialog):
             show_discord_invite=self._show_discord_invite_input.isChecked(),
             keep_mode_state_on_switch=self._keep_mode_state_on_switch_input.isChecked(),
             nearby_reference_count=self._nearby_reference_count_input.value(),
+            comparison_pair_method=self._comparison_pair_method.currentData(),
             wcs_sanity_check_enabled=self._wcs_sanity_check_enabled_input.isChecked(),
             wcs_sanity_approval_percent=self._wcs_sanity_approval_percent_input.value(),
             wcs_sanity_probe_start_percent=self._wcs_sanity_probe_start_percent_input.value(),
@@ -14975,6 +14985,7 @@ class SettingsDialog(QDialog):
         self._keep_mode_state_on_switch_input.setChecked(bool(defaults.keep_mode_state_on_switch))
         self._cache_dir_input.setText(str(defaults.cache_dir))
         self._nearby_reference_count_input.setValue(defaults.nearby_reference_count)
+        self._comparison_pair_method.setCurrentIndex(max(0, self._comparison_pair_method.findData(defaults.comparison_pair_method)))
         self._wcs_sanity_check_enabled_input.setChecked(bool(defaults.wcs_sanity_check_enabled))
         self._wcs_sanity_edge_margin_percent_input.setValue(float(defaults.wcs_sanity_edge_margin_percent))
         self._wcs_sanity_approval_percent_input.setValue(float(getattr(defaults, "wcs_sanity_approval_percent", 90.0)))

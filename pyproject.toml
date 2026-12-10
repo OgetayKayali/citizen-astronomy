@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "citizen-photometry"
-version = "0.1.1a24"
+version = "0.1.1a25"
 description = "Desktop tool for citizen-science photometry from FITS image series."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -58,8 +58,14 @@ photometry_app = [
     "data/exoclock_transits.json",
     "data/globular_clusters.json",
     "data/horizon_meadow.webp",
+    "data/horsehead.jpg",
     "data/location_map.mbtiles",
     "data/location_map.txt",
+    "data/m21_cluster.jpg",
+    "data/m31_andromeda.jpg",
+    "data/m33_triangulum.jpg",
+    "data/m42_nebula.jpg",
+    "data/m8_lagoon.jpg",
     "data/milky_way_diffuse.png",
     "data/sky_atlas_bright_objects.json",
     "data/sky_atlas_messier.json",

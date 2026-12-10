@@ -365,8 +365,9 @@ def select_milky_way_level(
     field_width_deg: float,
     field_height_deg: float,
     resolution_mode: str,
+    max_width: int | None = None,
 ) -> MilkyWayManifestLevel:
-    sorted_levels = _sorted_allowed_levels(levels, resolution_mode)
+    sorted_levels = _sorted_allowed_levels(levels, resolution_mode, max_width=max_width)
     if not sorted_levels:
         raise ValueError("Milky Way levels must not be empty")
     target_ratio = _QUALITY_TARGETS.get(_normalize_resolution_mode(resolution_mode), 1.0)
@@ -392,8 +393,9 @@ def select_milky_way_level_with_hysteresis(
     resolution_mode: str,
     previous_level: int | None,
     hysteresis_ratio: float = 0.12,
+    max_width: int | None = None,
 ) -> MilkyWayManifestLevel:
-    sorted_levels = _sorted_allowed_levels(levels, resolution_mode)
+    sorted_levels = _sorted_allowed_levels(levels, resolution_mode, max_width=max_width)
     if not sorted_levels:
         raise ValueError("Milky Way levels must not be empty")
     candidate = select_milky_way_level(
@@ -403,6 +405,7 @@ def select_milky_way_level_with_hysteresis(
         field_width_deg=field_width_deg,
         field_height_deg=field_height_deg,
         resolution_mode=resolution_mode,
+        max_width=max_width,
     )
     if previous_level is None:
         return candidate
@@ -855,10 +858,18 @@ def _parse_content_region(value: Any, *, field_name: str) -> tuple[int, int, int
     return tuple(_require_positive_int(item, f"{field_name}[{index}]", allow_zero=True) for index, item in enumerate(value))
 
 
-def _sorted_allowed_levels(levels: Sequence[MilkyWayManifestLevel], resolution_mode: str) -> list[MilkyWayManifestLevel]:
+def _sorted_allowed_levels(
+    levels: Sequence[MilkyWayManifestLevel],
+    resolution_mode: str,
+    *,
+    max_width: int | None = None,
+) -> list[MilkyWayManifestLevel]:
     resolved_mode = _normalize_resolution_mode(resolution_mode)
     sorted_levels = sorted(levels, key=lambda item: item.width)
     width_cap = _LEVEL_WIDTH_CAPS.get(resolved_mode)
+    if max_width is not None:
+        resolved_max_width = max(1, int(max_width))
+        width_cap = resolved_max_width if width_cap is None else min(width_cap, resolved_max_width)
     if width_cap is None:
         return sorted_levels
     allowed = [level for level in sorted_levels if level.width <= width_cap]

@@ -23,6 +23,7 @@ class _Texture:
     pixels: Image.Image
     width: int
     padding: int
+    alpha: np.ndarray
 
 
 @lru_cache(maxsize=1)
@@ -41,7 +42,8 @@ def _panorama():
     wrapped.paste(texture.crop((width - padding, 0, width, height)), (0, 0))
     wrapped.paste(texture, (padding, 0))
     wrapped.paste(texture.crop((0, 0, padding, height)), (padding + width, 0))
-    return _Texture(wrapped, width, padding)
+    alpha = np.ascontiguousarray(np.asarray(wrapped, dtype=np.uint8)[:, :, 3])
+    return _Texture(wrapped, width, padding, alpha)
 
 
 def terrain_covers(direction):
@@ -59,10 +61,10 @@ def terrain_covers(direction):
     y = max(0.0, texture.pixels.height * (_TOP - altitude) / (_TOP - _BOTTOM) - 0.5)
     ix, iy = math.floor(x), math.floor(y)
     fx, fy = x - ix, y - iy
-    pixels = texture.pixels.load()
-    upper = (1 - fx) * pixels[ix, iy][3] + fx * pixels[ix + 1, iy][3]
-    lower = (1 - fx) * pixels[ix, iy + 1][3] + fx * pixels[ix + 1, iy + 1][3]
-    return (1 - fy) * upper + fy * lower >= 128
+    alpha = texture.alpha
+    upper = (1.0 - fx) * int(alpha[iy, ix]) + fx * int(alpha[iy, ix + 1])
+    lower = (1.0 - fx) * int(alpha[iy + 1, ix]) + fx * int(alpha[iy + 1, ix + 1])
+    return (1.0 - fy) * upper + fy * lower >= 128
 
 
 class HorizonLandscape:

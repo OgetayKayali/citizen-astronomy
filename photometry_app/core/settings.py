@@ -275,6 +275,8 @@ class AppSettings:
 
     variable_star_designation_filters: list[VariableStarDesignationFamily]
 
+    comparison_pair_method: str = "catalog"
+
     shared_parallel_workers: int = 0
 
     astrometry_timeout_seconds: int = DEFAULT_ASTROMETRY_TIMEOUT_SECONDS
@@ -1727,6 +1729,7 @@ def _settings_from_payload(payload: dict[str, object], config_path: Path, use_la
 
         assume_aligned_images=bool(payload.get("assume_aligned_images", False)),
 
+        comparison_pair_method=str(payload.get("comparison_pair_method", "catalog")),
         nearby_reference_count=max(1, int(payload.get("nearby_reference_count", DEFAULT_COMPS_PER_SET))),
 
         photometry_aperture_mode=photometry_aperture_mode,
@@ -2503,6 +2506,7 @@ def _settings_payload(settings: AppSettings, config_base_path: Path) -> dict[str
         "assume_aligned_images": settings.assume_aligned_images,
 
         "nearby_reference_count": settings.nearby_reference_count,
+        "comparison_pair_method": settings.comparison_pair_method,
 
         "photometry_aperture_mode": settings.photometry_aperture_mode.value,
 

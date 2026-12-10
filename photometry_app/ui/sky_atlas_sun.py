@@ -176,15 +176,20 @@ def lunar_surface_exposure(field_width):
     return surface_exposure(field_width / 3.)
 
 
-@lru_cache(maxsize=8)
-def _visible_disk_fraction(direction, altitude, radius):
-    # Integrate the compact glare source over the apparent disk as it sets
-    # behind the actual panorama. The sky's broad scattering persists.
+@lru_cache(maxsize=64)
+def _visible_disk_fraction_cached(dx, dy, dz, altitude, radius, terrain_fn_id):
+    _ = terrain_fn_id
     if altitude - radius >= 12.:
         return 1.
-    center = np.asarray(direction)
+    center = np.asarray((dx, dy, dz), dtype=np.float64)
+    norm = float(np.linalg.norm(center))
+    if norm > 1e-9:
+        center = center / norm
     horizontal = np.cross(center, (0., 0., 1.))
-    horizontal /= np.linalg.norm(horizontal)
+    h_norm = float(np.linalg.norm(horizontal))
+    if h_norm <= 1e-9:
+        return 1. if center[2] >= 0.0 else 0.0
+    horizontal /= h_norm
     vertical = np.cross(horizontal, center)
     visible = 0
     for i in range(24):
@@ -196,15 +201,41 @@ def _visible_disk_fraction(direction, altitude, radius):
     return visible/24
 
 
+def _visible_disk_fraction(direction, altitude, radius):
+    # Integrate the compact glare source over the apparent disk as it sets
+    # behind the actual panorama. The sky's broad scattering persists.
+    if altitude - radius >= 12.:
+        return 1.
+    return _visible_disk_fraction_cached(
+        round(float(direction[0]), 3),
+        round(float(direction[1]), 3),
+        round(float(direction[2]), 3),
+        round(float(altitude), 2),
+        round(float(radius), 3),
+        id(terrain_covers),
+    )
+
+
 def _sky_angles(scene, direction, w, h):
-    x = (np.arange(w,dtype='f')+.5-w/2)*math.radians(scene.field_width_deg)/w
-    y = (h/2-np.arange(h,dtype='f')-.5)[:,None]*math.radians(scene.field_height_deg)/h
-    distance = np.hypot(x,y)
-    a,b = np.cos(distance),np.sinc(distance/np.pi)
-    forward,right,up = scene.camera_forward,scene.camera_right,scene.camera_up
-    z = a*forward[2]+b*(x*right[2]+y*up[2])
-    cosine = a*np.dot(forward,direction)+b*(x*np.dot(right,direction)+y*np.dot(up,direction))
-    return z, np.clip(cosine, -1., 1.)
+    x = (np.arange(w, dtype=np.float32) + np.float32(0.5 - w / 2.0)) * np.float32(math.radians(scene.field_width_deg) / w)
+    y = (np.float32(h / 2.0 - 0.5) - np.arange(h, dtype=np.float32))[:, None] * np.float32(math.radians(scene.field_height_deg) / h)
+    distance = np.hypot(x, y)
+    a = np.cos(distance)
+    b = np.where(distance > np.float32(1.0e-5), np.sin(distance) / np.where(distance > np.float32(1.0e-5), distance, np.float32(1.0)), np.float32(1.0))
+    forward, right, up = scene.camera_forward, scene.camera_right, scene.camera_up
+    z = a * np.float32(forward[2]) + b * (x * np.float32(right[2]) + y * np.float32(up[2]))
+    fd = np.float32(forward[0] * direction[0] + forward[1] * direction[1] + forward[2] * direction[2])
+    rd = np.float32(right[0] * direction[0] + right[1] * direction[1] + right[2] * direction[2])
+    ud = np.float32(up[0] * direction[0] + up[1] * direction[1] + up[2] * direction[2])
+    cosine = a * fd + b * (x * rd + y * ud)
+    return z, np.clip(cosine, np.float32(-1.0), np.float32(1.0))
+
+
+def _rgb_array_to_rgba_qimage(rgb: np.ndarray, w: int, h: int) -> QImage:
+    rgba = np.empty((h, w, 4), dtype=np.uint8)
+    rgba[:, :, :3] = rgb
+    rgba[:, :, 3] = 255
+    return QImage(rgba.data, w, h, rgba.strides[0], QImage.Format.Format_RGBA8888).copy()
 
 
 class SolarRenderer:
@@ -219,22 +250,37 @@ class SolarRenderer:
         landscape_exposure = 1. - lunar_surface_exposure(field)
         w = max(24,min(180,round(rect.width()/7)))
         h = max(20,min(125,round(rect.height()/7)))
-        key = (w,h,scene.field_width_deg,scene.field_height_deg,scene.camera_forward,scene.camera_up,
-               tuple(round(v,4) for v in direction), round(light.sky*255))
+        key = (
+            w,
+            h,
+            round(scene.field_width_deg, 2),
+            round(scene.field_height_deg, 2),
+            tuple(round(v, 3) for v in scene.camera_forward),
+            tuple(round(v, 3) for v in scene.camera_up),
+            tuple(round(v, 3) for v in direction),
+            round(light.sky * 255),
+            round(landscape_exposure, 3),
+        )
         if key != self._moon_key:
             up, cosine = _sky_angles(scene, direction, w, h)
             # Broad molecular scattering and a narrower aerosol lobe. Evaluate
             # in sky coordinates so illumination persists when the Moon is offscreen.
-            horizon = np.exp(-4*np.maximum(0., up))
-            scatter = (.42+.18*cosine**2 + .50*np.exp(-5*(1-cosine)))*(1+.27*horizon)
-            sky = scatter[..., None] * np.array([34., 44., 62.])
+            horizon = np.exp(np.float32(-4.0) * np.maximum(np.float32(0.0), up))
+            scatter = (
+                np.float32(0.42)
+                + np.float32(0.18) * (cosine * cosine)
+                + np.float32(0.50) * np.exp(np.float32(-5.0) * (np.float32(1.0) - cosine))
+            ) * (np.float32(1.0) + np.float32(0.27) * horizon)
+            sky = scatter[..., None] * np.array([34.0, 44.0, 62.0], dtype=np.float32)
             # A forward-scattering aureole anchored to the Moon. Use chord
             # distance so its angular width stays consistent while panning.
-            half_width = 1. - math.cos(math.radians(7.))
-            aureole = (1. + (1. - cosine) / half_width) ** -1.5
-            sky += (landscape_exposure * aureole[..., None]) * np.array([71., 83., 99.])
-            rgb = np.rint(sky * light.sky).astype(np.uint8)
-            self._moon_sky = QImage(rgb.data,w,h,rgb.strides[0],QImage.Format.Format_RGB888).copy()
+            if landscape_exposure > 1.0e-6:
+                inv_half_width = np.float32(1.0 / max(1.0e-9, 1.0 - math.cos(math.radians(7.))))
+                aureole_base = np.float32(1.0) + (np.float32(1.0) - cosine) * inv_half_width
+                aureole = np.float32(1.0) / (aureole_base * np.sqrt(aureole_base))
+                sky += (np.float32(landscape_exposure) * aureole[..., None]) * np.array([71.0, 83.0, 99.0], dtype=np.float32)
+            rgb = np.rint(sky * np.float32(light.sky)).clip(0, 255).astype(np.uint8)
+            self._moon_sky = _rgb_array_to_rgba_qimage(rgb, w, h)
             self._moon_key = key
         painter.save()
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
@@ -283,7 +329,7 @@ class SolarRenderer:
             framing = math.exp(-.5*(separation/math.radians(scene.field_width_deg))**2)
             gain = 2**(-8.*surface_exposure(scene.field_width_deg)*framing)
             rgb = daylight_rgb(z,cosine,sun.altitude,light,gain)
-            self._sky = QImage(rgb.data,w,h,rgb.strides[0],QImage.Format.Format_RGB888).copy()
+            self._sky = _rgb_array_to_rgba_qimage(rgb, w, h)
             self._sky_key = key
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)

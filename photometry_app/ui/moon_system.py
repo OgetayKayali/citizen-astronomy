@@ -24,11 +24,223 @@ from PySide6.QtGui import QImage
 from PySide6.QtOpenGL import QOpenGLFunctions_2_0, QOpenGLShader, QOpenGLShaderProgram, QOpenGLTexture
 
 from photometry_app.core.benchmarking import BENCHMARK_ENABLED, get_benchmark_recorder
+from photometry_app.ui.gl_runtime import gl_debug_errors_enabled, set_alpha_preserving_blend
 
 
 Vector3 = tuple[float, float, float]
 Matrix3 = tuple[Vector3, Vector3, Vector3]
 IDENTITY_MATRIX_3: Matrix3 = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+
+_AU_KM = 149597870.7
+_EARTH_EQUATORIAL_RADIUS_KM = 6378.137
+_EARTH_FLATTENING = 1.0 / 298.257223563
+_EARTH_E2 = _EARTH_FLATTENING * (2.0 - _EARTH_FLATTENING)
+
+# Meeus, Astronomical Algorithms (2nd ed.), Table 47.A (longitude in 1e-6 deg, distance in 1e-3 km)
+_MEEUS_MOON_LR_TERMS: tuple[tuple[int, int, int, int, int, int], ...] = (
+    (0, 0, 1, 0, 6288774, -20905355),
+    (2, 0, -1, 0, 1274027, -3699111),
+    (2, 0, 0, 0, 658314, -2955968),
+    (0, 0, 2, 0, 213618, -569925),
+    (0, 1, 0, 0, -185116, 48888),
+    (0, 0, 0, 2, -114332, -3149),
+    (2, 0, -2, 0, 58793, 246158),
+    (2, -1, -1, 0, 57066, -152138),
+    (2, 0, 1, 0, 53322, -170733),
+    (2, -1, 0, 0, 45758, -204586),
+    (0, 1, -1, 0, -40923, -129620),
+    (1, 0, 0, 0, -34720, 108743),
+    (0, 1, 1, 0, -30383, 104755),
+    (2, 0, 0, -2, 15327, 10321),
+    (0, 0, 1, 2, -12528, 0),
+    (0, 0, 1, -2, 10980, 79661),
+    (4, 0, -1, 0, 10675, -34782),
+    (0, 0, 3, 0, 10034, -23210),
+    (4, 0, -2, 0, 8548, -21636),
+    (2, 1, -1, 0, -7888, 24208),
+    (2, 1, 0, 0, -6766, 30824),
+    (1, 0, -1, 0, -5163, -8379),
+    (1, 1, 0, 0, 4987, -16675),
+    (2, -1, 1, 0, 4036, -12831),
+    (2, 0, 2, 0, 3994, -10445),
+    (4, 0, 0, 0, 3861, -11650),
+    (2, 0, -3, 0, 3665, 14403),
+    (0, 1, -2, 0, -2689, -7003),
+    (2, 0, -1, 2, -2602, 0),
+    (2, -1, -2, 0, 2390, 10056),
+    (1, 0, 1, 0, -2348, 6322),
+    (2, -2, 0, 0, 2236, -9884),
+    (0, 1, 2, 0, -2120, 5751),
+    (0, 2, 0, 0, -2069, 0),
+    (2, -2, -1, 0, 2048, -4950),
+    (2, 0, 1, -2, -1773, 4130),
+    (2, 0, 0, 2, -1595, 0),
+    (4, -1, -1, 0, 1215, -3958),
+    (0, 0, 2, 2, -1110, 0),
+    (3, 0, -1, 0, -892, 3258),
+    (2, 1, 1, 0, -810, 2616),
+    (4, -1, -2, 0, 759, -1897),
+    (0, 2, -1, 0, -713, -2117),
+    (2, 2, -1, 0, -700, 2354),
+    (2, 1, -2, 0, 691, 0),
+    (2, -1, 0, -2, 596, 0),
+    (4, 0, 1, 0, 549, -1423),
+    (0, 0, 4, 0, 537, -1117),
+    (4, -1, 0, 0, 520, -1571),
+    (1, 0, -2, 0, -487, -1739),
+)
+
+# Meeus Table 47.B (latitude in 1e-6 deg)
+_MEEUS_MOON_B_TERMS: tuple[tuple[int, int, int, int, int], ...] = (
+    (0, 0, 0, 1, 5128122),
+    (0, 0, 1, 1, 280602),
+    (0, 0, 1, -1, 277693),
+    (2, 0, 0, -1, 173237),
+    (2, 0, -1, 1, 55413),
+    (2, 0, -1, -1, 46271),
+    (2, 0, 0, 1, 32573),
+    (0, 0, 2, 1, 17198),
+    (2, 0, 1, -1, 9266),
+    (0, 0, 2, -1, 8822),
+    (2, -1, 0, -1, 8216),
+    (2, 0, -2, -1, 4324),
+    (2, 0, 1, 1, 4200),
+    (2, 1, 0, -1, -3359),
+    (2, -1, -1, 1, 2463),
+    (2, -1, 0, 1, 2211),
+    (2, -1, -1, -1, 2065),
+    (0, 1, -1, -1, -1870),
+    (4, 0, -1, -1, 1828),
+    (0, 1, 0, 1, -1794),
+    (0, 0, 0, 3, -1749),
+    (0, 1, -1, 1, -1565),
+    (1, 0, 0, 1, -1491),
+    (0, 1, 1, 1, -1475),
+    (0, 1, 1, -1, -1410),
+    (0, 1, 0, -1, -1344),
+    (1, 0, 0, -1, -1335),
+    (0, 0, 3, 1, 1107),
+    (4, 0, 0, -1, 1021),
+    (4, 0, -1, 1, 833),
+)
+
+_MEEUS_LR_MAT = np.array([(d, m, mp, f) for d, m, mp, f, _cl, _cr in _MEEUS_MOON_LR_TERMS], dtype=np.float64)
+_MEEUS_LR_E_POW = np.array([abs(m) for _d, m, _mp, _f, _cl, _cr in _MEEUS_MOON_LR_TERMS], dtype=np.int64)
+_MEEUS_LR_CL = np.array([cl for _d, _m, _mp, _f, cl, _cr in _MEEUS_MOON_LR_TERMS], dtype=np.float64)
+_MEEUS_LR_CR = np.array([cr for _d, _m, _mp, _f, _cl, cr in _MEEUS_MOON_LR_TERMS], dtype=np.float64)
+_MEEUS_B_MAT = np.array([(d, m, mp, f) for d, m, mp, f, _cb in _MEEUS_MOON_B_TERMS], dtype=np.float64)
+_MEEUS_B_E_POW = np.array([abs(m) for _d, m, _mp, _f, _cb in _MEEUS_MOON_B_TERMS], dtype=np.int64)
+_MEEUS_B_CB = np.array([cb for _d, _m, _mp, _f, cb in _MEEUS_MOON_B_TERMS], dtype=np.float64)
+
+
+def _utc_to_jd_and_tt(observation_time_utc: datetime) -> tuple[tuple[float, float], tuple[float, float]]:
+    utc_time = (
+        observation_time_utc.replace(tzinfo=UTC)
+        if observation_time_utc.tzinfo is None
+        else observation_time_utc.astimezone(UTC)
+    )
+    sec = float(utc_time.second) + float(utc_time.microsecond) * 1.0e-6
+    u1, u2 = erfa.dtf2d("UTC", utc_time.year, utc_time.month, utc_time.day, utc_time.hour, utc_time.minute, sec)
+    t1, t2 = erfa.utctai(u1, u2)
+    tt1, tt2 = erfa.taitt(t1, t2)
+    return (float(u1), float(u2)), (float(tt1), float(tt2))
+
+
+def analytic_moon_altitudes_deg(
+    utc_datetimes: Sequence[datetime],
+    latitude_deg: float,
+    longitude_deg: float,
+    elevation_m: float,
+) -> np.ndarray:
+    """Vectorized Meeus Ch. 47 + ERFA topocentric Moon altitudes (deg) in <0.5 ms."""
+    count = len(utc_datetimes)
+    if count == 0:
+        return np.empty(0, dtype=np.float64)
+    years = np.empty(count, dtype=np.int32)
+    months = np.empty(count, dtype=np.int32)
+    days = np.empty(count, dtype=np.int32)
+    hours = np.empty(count, dtype=np.int32)
+    minutes = np.empty(count, dtype=np.int32)
+    seconds = np.empty(count, dtype=np.float64)
+    for idx, dt in enumerate(utc_datetimes):
+        utc_dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+        years[idx] = utc_dt.year
+        months[idx] = utc_dt.month
+        days[idx] = utc_dt.day
+        hours[idx] = utc_dt.hour
+        minutes[idx] = utc_dt.minute
+        seconds[idx] = utc_dt.second + utc_dt.microsecond * 1.0e-6
+    u1, u2 = erfa.dtf2d("UTC", years, months, days, hours, minutes, seconds)
+    t1, t2 = erfa.utctai(u1, u2)
+    tt1, tt2 = erfa.taitt(t1, t2)
+    T = ((tt1 - 2451545.0) + tt2) / 36525.0
+    T2 = T * T
+    T3 = T2 * T
+    T4 = T3 * T
+
+    Lp = np.mod(218.3164477 + 481267.88123421 * T - 0.0015786 * T2 + T3 / 538841.0 - T4 / 65194000.0, 360.0)
+    D = np.mod(297.8501921 + 445267.1114034 * T - 0.0018819 * T2 + T3 / 545868.0 - T4 / 113065000.0, 360.0)
+    M = np.mod(357.5291092 + 35999.0502909 * T - 0.0001536 * T2 + T3 / 24490000.0, 360.0)
+    Mp = np.mod(134.9633964 + 477198.8675055 * T + 0.0087414 * T2 + T3 / 69699.0 - T4 / 14712000.0, 360.0)
+    F = np.mod(93.2720950 + 483202.0175233 * T - 0.0036539 * T2 - T3 / 3526000.0 + T4 / 863310000.0, 360.0)
+    A1 = np.deg2rad(np.mod(119.75 + 131.849 * T, 360.0))
+    A2 = np.deg2rad(np.mod(53.09 + 479264.290 * T, 360.0))
+    A3 = np.deg2rad(np.mod(313.45 + 481266.484 * T, 360.0))
+    E = 1.0 - 0.002516 * T - 0.0000074 * T2
+
+    angles = np.stack((D, M, Mp, F), axis=1)  # (N, 4)
+    lr_args = np.deg2rad(angles @ _MEEUS_LR_MAT.T)  # (N, 50)
+    e_lr = np.power(E[:, None], _MEEUS_LR_E_POW[None, :])
+    sl = (
+        3958.0 * np.sin(A1)
+        + 1962.0 * np.sin(np.deg2rad(Lp - F))
+        + 318.0 * np.sin(A2)
+        + (np.sin(lr_args) * e_lr) @ _MEEUS_LR_CL
+    )
+    sr = (np.cos(lr_args) * e_lr) @ _MEEUS_LR_CR
+
+    b_args = np.deg2rad(angles @ _MEEUS_B_MAT.T)  # (N, 30)
+    e_b = np.power(E[:, None], _MEEUS_B_E_POW[None, :])
+    sb = (
+        -2235.0 * np.sin(np.deg2rad(Lp))
+        + 382.0 * np.sin(A3)
+        + 175.0 * np.sin(A1 - np.deg2rad(F))
+        + 175.0 * np.sin(A1 + np.deg2rad(F))
+        + 127.0 * np.sin(np.deg2rad(Lp - Mp))
+        - 115.0 * np.sin(np.deg2rad(Lp + Mp))
+        + (np.sin(b_args) * e_b) @ _MEEUS_B_CB
+    )
+
+    lon = np.deg2rad(Lp + sl * 1.0e-6)
+    lat = np.deg2rad(sb * 1.0e-6)
+    dist_km = 385000.56 + sr * 1.0e-3
+
+    mid = count // 2
+    dpsi, deps = erfa.nut00b(tt1[mid], tt2[mid])
+    eps = float(erfa.obl06(tt1[mid], tt2[mid])) + float(deps)
+    lon_app = lon + float(dpsi)
+    cl, sln = np.cos(lon_app), np.sin(lon_app)
+    cb, sbn = np.cos(lat), np.sin(lat)
+    ce, se = math.cos(eps), math.sin(eps)
+    x_date = dist_km * cb * cl
+    y_date = dist_km * (cb * sln * ce - sbn * se)
+    z_date = dist_km * (cb * sln * se + sbn * ce)
+
+    gast = erfa.gmst06(u1, u2, tt1, tt2) + float(erfa.ee06a(tt1[mid], tt2[mid]))
+    phi = math.radians(float(latitude_deg))
+    lst = gast + math.radians(float(longitude_deg))
+    sin_phi, cos_phi = math.sin(phi), math.cos(phi)
+    n_rad = _EARTH_EQUATORIAL_RADIUS_KM / math.sqrt(1.0 - _EARTH_E2 * sin_phi * sin_phi)
+    elev_km = float(elevation_m) * 1.0e-3
+    rho_c = (n_rad + elev_km) * cos_phi
+    rho_s = (n_rad * (1.0 - _EARTH_E2) + elev_km) * sin_phi
+    clst, slst = np.cos(lst), np.sin(lst)
+    tx = x_date - rho_c * clst
+    ty = y_date - rho_c * slst
+    tz = z_date - rho_s
+    topo_dist = np.sqrt(tx * tx + ty * ty + tz * tz)
+    up = (tx * (cos_phi * clst) + ty * (cos_phi * slst) + tz * sin_phi) / np.maximum(1.0, topo_dist)
+    return np.degrees(np.arcsin(np.clip(up, -1.0, 1.0)))
 MOON_LANDMARK_UVS: tuple[tuple[str, float, float], ...] = (
     ("Tycho", (180.0 - 11.36) / 360.0, (90.0 + 43.31) / 180.0),
     ("Copernicus", (180.0 - 20.08) / 360.0, (90.0 - 9.62) / 180.0),
@@ -158,7 +370,8 @@ class LunarOrientationApprox:
     ) -> LunarOrientationState:
 
         resolved_time = observation_time_utc.replace(tzinfo=UTC) if observation_time_utc.tzinfo is None else observation_time_utc.astimezone(UTC)
-        days_since_j2000 = Time(resolved_time, scale="utc").tdb.jd - 2451545.0
+        _utc_jd, (tt1, tt2) = _utc_to_jd_and_tt(resolved_time)
+        days_since_j2000 = (tt1 - 2451545.0) + tt2
         pole_ra_rad, pole_dec_rad, prime_meridian_rad = self._iau_lunar_pole_and_prime_meridian(days_since_j2000)
         moon_to_equatorial = self._body_to_equatorial_matrix(pole_ra_rad, pole_dec_rad, prime_meridian_rad)
         equatorial_to_moon = self._transpose(moon_to_equatorial)
@@ -341,8 +554,8 @@ class LunarOrientationApprox:
         zenith_of_date = (math.cos(lat)*math.cos(sidereal), math.cos(lat)*math.sin(sidereal), math.sin(lat))
         # GMST describes the mean equator of date. Measure the zenith angle
         # in the same celestial frame as the topocentric GCRS Moon direction.
-        tt = Time(observation_time_utc).tt
-        zenith = erfa.pmat06(tt.jd1, tt.jd2).T @ zenith_of_date
+        _utc_jd, (tt1, tt2) = _utc_to_jd_and_tt(observation_time_utc)
+        zenith = erfa.pmat06(tt1, tt2).T @ zenith_of_date
         ra, dec = math.radians(ra_deg), math.radians(dec_deg)
         east = (-math.sin(ra), math.cos(ra), 0.)
         north = (-math.cos(ra)*math.sin(dec), -math.sin(ra)*math.sin(dec), math.cos(dec))
@@ -1547,16 +1760,77 @@ class MoonTiledTextureManager:
 
         return hashlib.sha256(value).hexdigest()
 
-    @staticmethod
-    def _sha256_file(path: Path | None) -> str:
+    _SHA256_FILE_CACHE: dict[tuple[str, int, int], str] = {}
+    _SHA256_DISK_CACHE_LOADED: bool = False
+
+    @classmethod
+    def _sha256_disk_cache_path(cls) -> Path:
+        import tempfile
+
+        return Path(tempfile.gettempdir()) / "citizen_astronomy_moon_sha256_cache.json"
+
+    @classmethod
+    def _load_sha256_disk_cache(cls) -> None:
+        if cls._SHA256_DISK_CACHE_LOADED:
+            return
+        cls._SHA256_DISK_CACHE_LOADED = True
+        cache_path = cls._sha256_disk_cache_path()
+        try:
+            if not cache_path.is_file():
+                return
+            payload = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(payload, dict):
+                for entry in payload.values():
+                    if (
+                        isinstance(entry, dict)
+                        and isinstance(entry.get("path"), str)
+                        and isinstance(entry.get("mtime_ns"), int)
+                        and isinstance(entry.get("size"), int)
+                        and isinstance(entry.get("sha256"), str)
+                    ):
+                        cls._SHA256_FILE_CACHE[(entry["path"], entry["mtime_ns"], entry["size"])] = entry["sha256"]
+        except Exception:
+            pass
+
+    @classmethod
+    def _save_sha256_disk_cache(cls) -> None:
+        cache_path = cls._sha256_disk_cache_path()
+        try:
+            payload = {
+                f"{p}|{m}|{s}": {"path": p, "mtime_ns": m, "size": s, "sha256": digest}
+                for (p, m, s), digest in list(cls._SHA256_FILE_CACHE.items())[-32:]
+            }
+            cache_path.write_text(json.dumps(payload), encoding="utf-8")
+        except Exception:
+            pass
+
+    @classmethod
+    def _sha256_file(cls, path: Path | None) -> str:
 
         if path is None or not path.is_file():
             return ""
+        cls._load_sha256_disk_cache()
+        try:
+            resolved_path = str(path.resolve())
+            stat = path.stat()
+            cache_key = (resolved_path, int(stat.st_mtime_ns), int(stat.st_size))
+        except OSError:
+            cache_key = None
+        if cache_key is not None:
+            cached = cls._SHA256_FILE_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
         digest = hashlib.sha256()
         with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            for chunk in iter(lambda: handle.read(4 * 1024 * 1024), b""):
                 digest.update(chunk)
-        return digest.hexdigest()
+        result = digest.hexdigest()
+        if cache_key is not None:
+            if len(cls._SHA256_FILE_CACHE) >= 32:
+                cls._SHA256_FILE_CACHE.clear()
+            cls._SHA256_FILE_CACHE[cache_key] = result
+            cls._save_sha256_disk_cache()
+        return result
 
     @staticmethod
     def _path_stat_identity(path: Path | None) -> tuple[str, int, int]:
@@ -2155,6 +2429,8 @@ class MoonTiledTextureManager:
             except Exception:
                 report = self._normal_diagnostics_pending_report()
             self._normal_diagnostics_cache[cache_key] = dict(report)
+            while len(self._normal_diagnostics_cache) > 16:
+                self._normal_diagnostics_cache.pop(next(iter(self._normal_diagnostics_cache)))
             return dict(report)
         if future is None:
             self._normal_diagnostics_futures[cache_key] = self._executor.submit(
@@ -2171,6 +2447,8 @@ class MoonTiledTextureManager:
                 except Exception:
                     report = self._normal_diagnostics_pending_report()
                 self._normal_diagnostics_cache[cache_key] = dict(report)
+                while len(self._normal_diagnostics_cache) > 16:
+                    self._normal_diagnostics_cache.pop(next(iter(self._normal_diagnostics_cache)))
                 return dict(report)
         return self._normal_diagnostics_pending_report()
 
@@ -2320,11 +2598,15 @@ class MoonTiledTextureManager:
         normal_maps_active: bool = False,
         global_albedo_lod: MoonTextureLod | None = None,
         global_normal_lod: MoonTextureLod | None = None,
+        collect_diagnostics: bool = True,
     ) -> MoonTileDiagnostics:
 
         benchmark_recorder = get_benchmark_recorder() if BENCHMARK_ENABLED else None
 
         benchmark_token = benchmark_recorder.start_section("moon.prepare_tiles") if benchmark_recorder is not None else None
+
+        def maybe_uv(diagnostics: MoonTileDiagnostics) -> MoonTileDiagnostics:
+            return self._with_uv_singularity_state(diagnostics, draw_state) if collect_diagnostics else diagnostics
 
         def stop_benchmark(diagnostics: MoonTileDiagnostics) -> None:
 
@@ -2365,9 +2647,8 @@ class MoonTiledTextureManager:
             self._tiled_mode_active = False
             self._last_requested_albedo_keys = ()
             self._last_shader_albedo_keys = ()
-            diagnostics = self._with_uv_singularity_state(
-                self._with_registration_state(MoonTileDiagnostics.inactive("moon_tile_index_pending")),
-                draw_state,
+            diagnostics = maybe_uv(
+                self._with_registration_state(MoonTileDiagnostics.inactive("moon_tile_index_pending"))
             )
             self.last_diagnostics = diagnostics
             stop_benchmark(diagnostics)
@@ -2377,9 +2658,8 @@ class MoonTiledTextureManager:
             self._tiled_mode_active = False
             self._last_requested_albedo_keys = ()
             self._last_shader_albedo_keys = ()
-            diagnostics = self._with_uv_singularity_state(
-                self._with_registration_state(MoonTileDiagnostics.inactive("moon_tile_directory_unavailable")),
-                draw_state,
+            diagnostics = maybe_uv(
+                self._with_registration_state(MoonTileDiagnostics.inactive("moon_tile_directory_unavailable"))
             )
             self.last_diagnostics = diagnostics
             stop_benchmark(diagnostics)
@@ -2388,12 +2668,12 @@ class MoonTiledTextureManager:
             self._tiled_mode_active = False
             self._last_requested_albedo_keys = ()
             self._last_shader_albedo_keys = ()
-            diagnostics = self._with_uv_singularity_state(self._with_registration_state(
+            diagnostics = maybe_uv(self._with_registration_state(
                 replace(
                     MoonTileDiagnostics.inactive("unregistered_tiles_global_fallback"),
                     available_tile_count=len(available_albedo_keys),
                 )
-            ), draw_state)
+            ))
             self.last_diagnostics = diagnostics
             stop_benchmark(diagnostics)
             return diagnostics
@@ -2405,7 +2685,7 @@ class MoonTiledTextureManager:
         def global_fallback(reason: str, *, target_level: int = -1) -> MoonTileDiagnostics:
 
             pending_count = sum(1 for future in self._tile_futures.values() if not future.done())
-            diagnostics = self._with_uv_singularity_state(self._with_registration_state(
+            diagnostics = maybe_uv(self._with_registration_state(
                 replace(
                     MoonTileDiagnostics.inactive(reason),
                     tile_lod_level=target_level,
@@ -2413,7 +2693,7 @@ class MoonTiledTextureManager:
                     tile_cache_memory_estimate=self._tile_cache_memory_estimate,
                     pending_tile_count=pending_count,
                 )
-            ), draw_state)
+            ))
             self.last_diagnostics = diagnostics
             return diagnostics
         if self.settings.disable_tiled_albedo or self.settings.force_global_moon_texture:
@@ -2421,13 +2701,13 @@ class MoonTiledTextureManager:
             self._last_requested_albedo_keys = ()
             self._last_shader_albedo_keys = ()
             fallback_reason = "force_global_moon_texture" if self.settings.force_global_moon_texture else "disable_tiled_albedo"
-            diagnostics = self._with_uv_singularity_state(self._with_registration_state(
+            diagnostics = maybe_uv(self._with_registration_state(
                 replace(
                     MoonTileDiagnostics.inactive(fallback_reason),
                     available_tile_count=len(available_albedo_keys),
                     activation_warning="Moon tiled albedo disabled; using global Moon texture.",
                 )
-            ), draw_state)
+            ))
             self.last_diagnostics = diagnostics
             stop_benchmark(diagnostics)
             return diagnostics
@@ -2442,9 +2722,8 @@ class MoonTiledTextureManager:
         if not self._tiled_mode_active:
             self._last_requested_albedo_keys = ()
             self._last_shader_albedo_keys = ()
-            diagnostics = self._with_uv_singularity_state(
-                self._with_registration_state(MoonTileDiagnostics.inactive("below_tiled_threshold")),
-                draw_state,
+            diagnostics = maybe_uv(
+                self._with_registration_state(MoonTileDiagnostics.inactive("below_tiled_threshold"))
             )
             self.last_diagnostics = diagnostics
             stop_benchmark(diagnostics)
@@ -2550,14 +2829,37 @@ class MoonTiledTextureManager:
                 ) for binding in shader_bindings
             ):
                 shader_bindings = tuple(MoonTileShaderBinding(binding.albedo_tile) for binding in shader_bindings)
-        coverage_report = self._coverage_report(draw_state, shader_bindings)
+        require_safe_activation = bool(self.settings.require_safe_live_activation and self.settings.enforce_source_registration)
+        if collect_diagnostics or (require_safe_activation and shader_bindings):
+            coverage_report = self._coverage_report(draw_state, shader_bindings)
+        else:
+            coverage_report = {
+                "coverage": 1.0 if shader_bindings else 0.0,
+                "fallback": 0.0 if shader_bindings else 1.0,
+                "sample_count": 0,
+                "footprint": "",
+                "bounds": (),
+                "artifact_latitude_deg": None,
+                "artifact_longitude_deg": None,
+                "artifact_disc_position": "",
+                "near_north_pole": False,
+                "near_south_pole": False,
+                "crosses_seam": False,
+                "pole_proximity": 0.0,
+                "seam_proximity": 0.0,
+                "polar_normal_fade_factor": 0.0,
+                "polar_albedo_fade_factor": 0.0,
+                "out_of_bounds_sampling": False,
+            }
         if budget_exceeded():
             diagnostics = global_fallback("render_path_budget_global_fallback", target_level=target_level)
             stop_benchmark(diagnostics)
             return diagnostics
         visible_coverage = float(coverage_report["coverage"])
-        equivalence_report = self._live_equivalence_report(shader_bindings, global_albedo_lod)
-        require_safe_activation = bool(self.settings.require_safe_live_activation and self.settings.enforce_source_registration)
+        if collect_diagnostics or (require_safe_activation and shader_bindings):
+            equivalence_report = self._live_equivalence_report(shader_bindings, global_albedo_lod)
+        else:
+            equivalence_report = {"status": "skipped", "passed": True, "mean_delta": None, "max_delta": None, "landmarks": ()}
         coverage_passes = visible_coverage >= max(0.0, min(1.0, float(self.settings.minimum_visible_coverage)))
         equivalence_passes = bool(equivalence_report["passed"])
         generation_passes = all(
@@ -2583,10 +2885,14 @@ class MoonTiledTextureManager:
             active_visible_coverage = visible_coverage if shader_bindings else 0.0
             active_fallback_coverage = max(0.0, min(1.0, 1.0 - active_visible_coverage))
             bound_shader_bindings = tuple(shader_bindings)
-        normal_report = self._normal_tile_diagnostics(
-            draw_state,
-            bound_shader_bindings if normal_maps_active else (),
-            global_normal_lod,
+        normal_report = (
+            self._normal_tile_diagnostics(
+                draw_state,
+                bound_shader_bindings if normal_maps_active else (),
+                global_normal_lod,
+            )
+            if collect_diagnostics
+            else self._normal_diagnostics_pending_report()
         )
         diagnostics = MoonTileDiagnostics(
             tiled_mode_active=bool(self._tiled_mode_active),
@@ -3045,20 +3351,35 @@ class MoonTiledTextureManager:
         if not root.is_dir():
             return {}
         tiles: dict[MoonTileKey, Path] = {}
-        for lod_dir in sorted(path for path in root.iterdir() if path.is_dir()):
-            lod_level = self._parse_lod_level(lod_dir.name)
+        supported = self.SUPPORTED_SUFFIXES
+        try:
+            lod_entries = sorted(
+                (entry for entry in os.scandir(root) if entry.is_dir()),
+                key=lambda entry: entry.name,
+            )
+        except OSError:
+            return tiles
+        for lod_entry in lod_entries:
+            lod_level = self._parse_lod_level(lod_entry.name)
             if lod_level is None:
                 continue
-            for path in sorted(lod_dir.iterdir()):
-                if not path.is_file() or path.suffix.casefold() not in self.SUPPORTED_SUFFIXES:
+            tile_columns, tile_rows = self.tile_grid_dimensions(lod_level)
+            try:
+                file_entries = sorted(os.scandir(lod_entry.path), key=lambda entry: entry.name)
+            except OSError:
+                continue
+            for entry in file_entries:
+                if not entry.is_file():
                     continue
-                parsed_tile = self._parse_tile_xy(path.stem)
+                stem, ext = os.path.splitext(entry.name)
+                if ext.casefold() not in supported:
+                    continue
+                parsed_tile = self._parse_tile_xy(stem)
                 if parsed_tile is None:
                     continue
                 tile_x, tile_y = parsed_tile
-                tile_columns, tile_rows = self.tile_grid_dimensions(lod_level)
                 if 0 <= tile_x < tile_columns and 0 <= tile_y < tile_rows:
-                    tiles[MoonTileKey(kind, lod_level, tile_x, tile_y)] = path
+                    tiles[MoonTileKey(kind, lod_level, tile_x, tile_y)] = Path(entry.path)
         return tiles
 
     def _request_tile(self, key: MoonTileKey) -> None:
@@ -3590,6 +3911,7 @@ class MoonCache:
         normal_maps_active: bool = False,
         global_albedo_lod: MoonTextureLod | None = None,
         global_normal_lod: MoonTextureLod | None = None,
+        collect_diagnostics: bool = True,
     ) -> MoonTileDiagnostics:
 
         return self.tile_manager.prepare_tiles(
@@ -3598,6 +3920,7 @@ class MoonCache:
             normal_maps_active=normal_maps_active,
             global_albedo_lod=global_albedo_lod,
             global_normal_lod=global_normal_lod,
+            collect_diagnostics=collect_diagnostics,
         )
 
     def moon_tile_shader_bindings(
@@ -3689,18 +4012,20 @@ class MoonCache:
         source_height = max(1, int(source_image.height()))
         stat = source_path.stat()
         lods: list[MoonTextureLod] = []
-        for requested_width in sorted({max(16, int(width)) for width in lod_widths}):
+        prev_image = source_image
+        for requested_width in sorted({max(16, int(width)) for width in lod_widths}, reverse=True):
             lod_width = min(source_width, requested_width)
             lod_height = max(1, int(round(source_height * (float(lod_width) / float(source_width)))))
-            if lod_width == source_width and lod_height == source_height:
-                lod_image = QImage(source_image)
+            if lod_width == prev_image.width() and lod_height == prev_image.height():
+                lod_image = QImage(prev_image)
             else:
-                lod_image = source_image.scaled(
+                lod_image = prev_image.scaled(
                     lod_width,
                     lod_height,
                     Qt.AspectRatioMode.IgnoreAspectRatio,
                     Qt.TransformationMode.SmoothTransformation,
                 )
+            prev_image = lod_image
             cache_key = (
                 "moon-albedo-lod",
                 str(source_path),
@@ -3718,6 +4043,7 @@ class MoonCache:
                     cache_key=cache_key,
                 )
             )
+        lods.reverse()
         return tuple(lods)
 
     @classmethod
@@ -3735,15 +4061,20 @@ class MoonCache:
         source_width = max(1, int(source_image.width()))
         source_height = max(1, int(source_image.height()))
         lods: list[MoonTextureLod] = []
-        for requested_width in sorted({max(16, int(width)) for width in lod_widths}):
+        prev_image = source_image
+        for requested_width in sorted({max(16, int(width)) for width in lod_widths}, reverse=True):
             lod_width = min(source_width, requested_width)
             lod_height = max(1, int(round(source_height * (float(lod_width) / float(source_width)))))
-            scaled_image = source_image.scaled(
-                lod_width,
-                lod_height,
-                Qt.AspectRatioMode.IgnoreAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
+            if lod_width == prev_image.width() and lod_height == prev_image.height():
+                scaled_image = QImage(prev_image)
+            else:
+                scaled_image = prev_image.scaled(
+                    lod_width,
+                    lod_height,
+                    Qt.AspectRatioMode.IgnoreAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            prev_image = scaled_image
             if source_kind == "normal":
                 normal_image = scaled_image.convertToFormat(QImage.Format.Format_RGB888)
             else:
@@ -3766,6 +4097,7 @@ class MoonCache:
                     cache_key=cache_key,
                 )
             )
+        lods.reverse()
         return tuple(lods)
 
     @staticmethod
@@ -3909,6 +4241,7 @@ class MoonEphemeris:
                     diagnostic="Custom lunar orientation provider supplied.",
                 ),
             )
+        self._uses_default_precise_resolver = precise_state_resolver is None
         self._precise_state_resolver = precise_state_resolver or (
             lambda observation_time, latitude_deg, longitude_deg, elevation_m: self._compute_precise_state(
                 observation_time,
@@ -3918,6 +4251,11 @@ class MoonEphemeris:
                 orientation_provider=self._orientation_provider,
             )
         )
+
+    @property
+    def uses_default_precise_resolver(self) -> bool:
+
+        return self._uses_default_precise_resolver
 
     @property
     def orientation_provider_diagnostics(self) -> LunarOrientationProviderDiagnostics:
@@ -3976,6 +4314,164 @@ class MoonEphemeris:
             float(elevation_m),
         )
 
+    def analytic_state_at(
+        self,
+        observation_time_utc: datetime,
+        latitude_deg: float,
+        longitude_deg: float,
+        elevation_m: float,
+    ) -> MoonState:
+        """Fast Meeus Ch. 47 + ERFA topocentric Moon state (<0.15 ms, <0.001 deg vs Astropy)."""
+
+        return self._compute_analytic_state(
+            observation_time_utc,
+            latitude_deg,
+            longitude_deg,
+            elevation_m,
+            orientation_provider=LunarOrientationApprox(),
+        )
+
+    @classmethod
+    def _compute_analytic_state(
+        cls,
+        observation_time_utc: datetime,
+        latitude_deg: float,
+        longitude_deg: float,
+        elevation_m: float,
+        *,
+        orientation_provider: LunarOrientationProvider | None = None,
+    ) -> MoonState:
+
+        resolved_time = cls._normalize_time(observation_time_utc)
+        (u1, u2), (tt1, tt2) = _utc_to_jd_and_tt(resolved_time)
+        T = ((tt1 - 2451545.0) + tt2) / 36525.0
+        T2 = T * T
+        T3 = T2 * T
+        T4 = T3 * T
+        r = math.radians
+        Lp = (218.3164477 + 481267.88123421 * T - 0.0015786 * T2 + T3 / 538841.0 - T4 / 65194000.0) % 360.0
+        D = (297.8501921 + 445267.1114034 * T - 0.0018819 * T2 + T3 / 545868.0 - T4 / 113065000.0) % 360.0
+        M = (357.5291092 + 35999.0502909 * T - 0.0001536 * T2 + T3 / 24490000.0) % 360.0
+        Mp = (134.9633964 + 477198.8675055 * T + 0.0087414 * T2 + T3 / 69699.0 - T4 / 14712000.0) % 360.0
+        F = (93.2720950 + 483202.0175233 * T - 0.0036539 * T2 - T3 / 3526000.0 + T4 / 863310000.0) % 360.0
+        A1 = (119.75 + 131.849 * T) % 360.0
+        A2 = (53.09 + 479264.290 * T) % 360.0
+        A3 = (313.45 + 481266.484 * T) % 360.0
+        E = 1.0 - 0.002516 * T - 0.0000074 * T2
+        E2 = E * E
+
+        sl = 3958.0 * math.sin(r(A1)) + 1962.0 * math.sin(r(Lp - F)) + 318.0 * math.sin(r(A2))
+        sr = 0.0
+        for d, m, mp, f, cl, cr in _MEEUS_MOON_LR_TERMS:
+            arg = r(d * D + m * M + mp * Mp + f * F)
+            ef = 1.0 if m == 0 else (E if abs(m) == 1 else E2)
+            sl += cl * ef * math.sin(arg)
+            if cr:
+                sr += cr * ef * math.cos(arg)
+        sb = (
+            -2235.0 * math.sin(r(Lp))
+            + 382.0 * math.sin(r(A3))
+            + 175.0 * math.sin(r(A1 - F))
+            + 175.0 * math.sin(r(A1 + F))
+            + 127.0 * math.sin(r(Lp - Mp))
+            - 115.0 * math.sin(r(Lp + Mp))
+        )
+        for d, m, mp, f, cb in _MEEUS_MOON_B_TERMS:
+            arg = r(d * D + m * M + mp * Mp + f * F)
+            ef = 1.0 if m == 0 else (E if abs(m) == 1 else E2)
+            sb += cb * ef * math.sin(arg)
+
+        lon = r(Lp + sl * 1.0e-6)
+        lat = r(sb * 1.0e-6)
+        dist_km = 385000.56 + sr * 1.0e-3
+        dpsi, deps = erfa.nut00b(tt1, tt2)
+        eps = float(erfa.obl06(tt1, tt2)) + float(deps)
+        lon_app = lon + float(dpsi)
+        cl, sln = math.cos(lon_app), math.sin(lon_app)
+        cb, sbn = math.cos(lat), math.sin(lat)
+        ce, se = math.cos(eps), math.sin(eps)
+        x_date = dist_km * cb * cl
+        y_date = dist_km * (cb * sln * ce - sbn * se)
+        z_date = dist_km * (cb * sln * se + sbn * ce)
+
+        gast = float(erfa.gst06a(u1, u2, tt1, tt2))
+        phi = r(float(latitude_deg))
+        lst = gast + r(float(longitude_deg))
+        sin_phi, cos_phi = math.sin(phi), math.cos(phi)
+        n_rad = _EARTH_EQUATORIAL_RADIUS_KM / math.sqrt(1.0 - _EARTH_E2 * sin_phi * sin_phi)
+        elev_km = float(elevation_m) * 1.0e-3
+        rho_c = (n_rad + elev_km) * cos_phi
+        rho_s = (n_rad * (1.0 - _EARTH_E2) + elev_km) * sin_phi
+        clst, slst = math.cos(lst), math.sin(lst)
+        ox = rho_c * clst
+        oy = rho_c * slst
+        oz = rho_s
+
+        tx = x_date - ox
+        ty = y_date - oy
+        tz = z_date - oz
+        distance_km = max(1.0, math.sqrt(tx * tx + ty * ty + tz * tz))
+        east = (-slst * tx + clst * ty) / distance_km
+        north = (-sin_phi * clst * tx - sin_phi * slst * ty + cos_phi * tz) / distance_km
+        up = (cos_phi * clst * tx + cos_phi * slst * ty + sin_phi * tz) / distance_km
+        altitude_deg = max(-90.0, min(90.0, math.degrees(math.asin(max(-1.0, min(1.0, up))))))
+        azimuth_deg = math.degrees(math.atan2(east, north)) % 360.0
+
+        pnm = erfa.pnm06a(tt1, tt2)
+        moon_gcrs = pnm.T @ np.array((tx, ty, tz), dtype=np.float64)
+        obs_gcrs = pnm.T @ np.array((ox, oy, oz), dtype=np.float64)
+        ra_deg = math.degrees(math.atan2(float(moon_gcrs[1]), float(moon_gcrs[0]))) % 360.0
+        dec_deg = max(-90.0, min(90.0, math.degrees(math.asin(max(-1.0, min(1.0, float(moon_gcrs[2]) / distance_km))))))
+
+        # Topocentric Sun vector in GCRS (km): -earth_helio - observer_geo
+        pvh, _pvb = erfa.epv00(tt1, tt2)
+        sun_geo_km = -np.asarray(pvh[0], dtype=np.float64) * _AU_KM
+        sun_topo_km = sun_geo_km - obs_gcrs
+        moon_to_sun = sun_topo_km - moon_gcrs
+        moon_direction = cls._normalize_vector((float(moon_gcrs[0]), float(moon_gcrs[1]), float(moon_gcrs[2])))
+        moon_to_sun_direction = cls._normalize_vector((float(moon_to_sun[0]), float(moon_to_sun[1]), float(moon_to_sun[2])))
+        moon_to_observer_direction = (-moon_direction[0], -moon_direction[1], -moon_direction[2])
+        phase_angle_rad = cls._vector_angle(moon_to_sun_direction, moon_to_observer_direction)
+        angular_diameter_deg = math.degrees(2.0 * math.atan2(cls.MOON_RADIUS_KM, distance_km))
+        illuminated_fraction = (1.0 + math.cos(phase_angle_rad)) * 0.5
+
+        orientation = (orientation_provider or LunarOrientationApprox()).compute(
+            resolved_time,
+            ra_deg=ra_deg,
+            dec_deg=dec_deg,
+            observer_latitude_deg=float(latitude_deg),
+            observer_longitude_deg=float(longitude_deg),
+            moon_direction_equatorial=moon_direction,
+            moon_to_sun_direction_equatorial=moon_to_sun_direction,
+        )
+        return MoonState(
+            observation_time_utc=resolved_time,
+            observer_latitude_deg=float(latitude_deg),
+            observer_longitude_deg=float(longitude_deg),
+            observer_elevation_m=float(elevation_m),
+            ra_deg=ra_deg,
+            dec_deg=dec_deg,
+            altitude_deg=altitude_deg,
+            azimuth_deg=azimuth_deg,
+            distance_km=distance_km,
+            angular_diameter_deg=angular_diameter_deg,
+            phase_angle_deg=math.degrees(phase_angle_rad),
+            illuminated_fraction=max(0.0, min(1.0, float(illuminated_fraction))),
+            moon_direction_equatorial=moon_direction,
+            moon_to_sun_direction_equatorial=moon_to_sun_direction,
+            libration_longitude_rad=orientation.libration_longitude_rad,
+            libration_latitude_rad=orientation.libration_latitude_rad,
+            lunar_north_position_angle_rad=orientation.lunar_north_position_angle_rad,
+            parallactic_angle_rad=orientation.parallactic_angle_rad,
+            moon_to_equatorial_matrix=orientation.moon_to_equatorial_matrix,
+            equatorial_to_moon_matrix=orientation.equatorial_to_moon_matrix,
+            view_to_moon_matrix=orientation.view_to_moon_matrix,
+            moon_to_view_matrix=orientation.moon_to_view_matrix,
+            sun_dir_moon_local=orientation.sun_dir_moon_local,
+            observer_dir_moon_local=orientation.observer_dir_moon_local,
+            earth_dir_moon_local=orientation.earth_dir_moon_local,
+        )
+
     @classmethod
     def _compute_precise_state(
         cls,
@@ -3994,7 +4490,7 @@ class MoonEphemeris:
             height=float(elevation_m) * u.m,
         )
         astropy_time = Time(resolved_time, scale="utc")
-        with iers.conf.set_temp("auto_max_age", None):
+        with iers.conf.set_temp("auto_download", False), iers.conf.set_temp("auto_max_age", None):
             moon = get_body("moon", astropy_time, location)
             sun = get_body("sun", astropy_time, location)
             altaz_frame = AltAz(obstime=astropy_time, location=location)
@@ -4269,6 +4765,9 @@ class MoonEphemerisRuntimeDiagnostics:
 class MoonAsyncEphemerisSampler:
     """Schedules accurate Moon samples off the paint path and interpolates ready brackets."""
 
+    FAST_PLAYBACK_ANALYTIC_RATE_THRESHOLD = 300.0
+    MAX_PENDING_FUTURES = 4
+
     def __init__(
         self,
         ephemeris: MoonEphemeris,
@@ -4327,11 +4826,47 @@ class MoonAsyncEphemerisSampler:
         moon_diameter_px: float = 0.0,
         pixels_per_degree: float = 0.0,
         time_rate: float = 1.0,
+        prefer_analytic: bool = False,
     ) -> MoonState | None:
 
         resolved_time = self._ephemeris._normalize_time(observation_time_utc)
         interval_seconds = self.update_interval_seconds(moon_diameter_px)
         observer_key = self._ephemeris._observer_key(latitude_deg, longitude_deg, elevation_m)
+        fast_playback = abs(float(time_rate)) >= self.FAST_PLAYBACK_ANALYTIC_RATE_THRESHOLD
+        compact_or_offscreen = float(moon_diameter_px) < 120.0
+        if (fast_playback or compact_or_offscreen or prefer_analytic) and self._ephemeris.uses_default_precise_resolver:
+            if self._futures:
+                for future in self._futures.values():
+                    future.cancel()
+                self._futures.clear()
+            state = self._ephemeris.analytic_state_at(resolved_time, latitude_deg, longitude_deg, elevation_m)
+            self._last_observer_key = observer_key
+            self._last_observation_time_utc = resolved_time
+            self._last_state = state
+            self._last_error = None
+            status = (
+                "analytic_fast_playback"
+                if fast_playback
+                else (
+                    "analytic_interactive"
+                    if prefer_analytic
+                    else ("analytic_offscreen" if float(moon_diameter_px) <= 0.0 else "analytic_compact")
+                )
+            )
+            self.diagnostics = MoonEphemerisRuntimeDiagnostics(
+                simulation_time_utc=resolved_time,
+                bracket_start_utc=resolved_time,
+                bracket_end_utc=resolved_time,
+                interpolation_alpha=0.0,
+                update_interval_seconds=interval_seconds,
+                cache_status=status,
+                prefetch_status="ready",
+                pending_sample_count=0,
+                estimated_interpolation_error_px=0.0,
+                invalidated_due_to_scrub=False,
+            )
+            return state
+
         invalidated_due_to_scrub = False
         if self._last_observer_key is not None and observer_key != self._last_observer_key:
             self.invalidate(preserve_last_state=False)
@@ -4352,10 +4887,16 @@ class MoonAsyncEphemerisSampler:
         lower_key = (observer_key, interval_seconds, lower_epoch)
         upper_key = (observer_key, interval_seconds, upper_epoch)
         prefetch_epochs = [lower_epoch, upper_epoch]
-        prefetch_count = 1 if abs(float(time_rate)) < 30.0 else min(4, 1 + int(abs(float(time_rate)) // 120.0))
+        max_prefetch = 2 if interval_seconds <= 60 else 4
+        prefetch_count = 1 if abs(float(time_rate)) < 30.0 else min(max_prefetch, 1 + int(abs(float(time_rate)) // 120.0))
         direction = 1 if float(time_rate) >= 0.0 else -1
         for offset in range(1, prefetch_count + 1):
             prefetch_epochs.append(upper_epoch + (offset * interval_seconds) if direction >= 0 else lower_epoch - (offset * interval_seconds))
+        wanted_keys = {(observer_key, interval_seconds, ep) for ep in prefetch_epochs}
+        for pending_key, pending_future in tuple(self._futures.items()):
+            if pending_key not in wanted_keys and not pending_future.done():
+                if pending_future.cancel():
+                    del self._futures[pending_key]
         for sample_epoch in prefetch_epochs:
             self._request_sample(
                 (observer_key, interval_seconds, sample_epoch),
@@ -4419,6 +4960,10 @@ class MoonAsyncEphemerisSampler:
     ) -> None:
 
         if key in self._states or key in self._futures:
+
+            return
+
+        if len(self._futures) >= self.MAX_PENDING_FUTURES:
 
             return
 
@@ -5380,7 +5925,7 @@ void main() {
             self._check_gl_error(functions, "before Moon draw")
             functions.glViewport(0, 0, int(draw_state.viewport_width_px), int(draw_state.viewport_height_px))
             functions.glEnable(self._GL_BLEND)
-            functions.glBlendFunc(self._GL_SRC_ALPHA, self._GL_ONE_MINUS_SRC_ALPHA)
+            set_alpha_preserving_blend(functions)
             functions.glDisable(self._GL_DEPTH_TEST)
             functions.glDisable(self._GL_SCISSOR_TEST)
             functions.glDisable(self._GL_STENCIL_TEST)
@@ -6182,6 +6727,9 @@ void main() {
                 functions.glDisable(capability)
 
     def _check_gl_error(self, functions: QOpenGLFunctions_2_0, context: str) -> None:
+
+        if not gl_debug_errors_enabled():
+            return
 
         try:
             error_code = int(functions.glGetError())

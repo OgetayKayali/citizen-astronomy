@@ -10,11 +10,13 @@
 
 Open **Sky Atlas** from the launcher or the **Mode** menu.
 
+See which Messier objects have photographic detail in the [Messier imagery checklist](sky_atlas_messier_checklist.md).
+
 ### What you can do with this mode
 
 - **Explore the sky interactively.** Drag to pan, scroll to zoom, search, and click visible targets to see their RA, Dec, altitude, azimuth, and constellation.
 - **Simulate time and location.** Set the UTC time, step by hours or days, pause or play the clock, and pick your observing site on a world map.
-- **Control star and deep-sky density.** Choose a limiting magnitude up to 15.0 (Hipparcos, Tycho-2, or Gaia DR3) and which deep-sky catalogs are plotted.
+- **Control star and deep-sky density.** Choose a limiting magnitude up to 18.0 (Hipparcos, Tycho-2, or Gaia DR3) and which deep-sky catalogs are plotted.
 - **Render the Milky Way and constellations.** Adjust Milky Way detail and tone, and style constellation lines and labels.
 - **Find the Moon.** Search for the Moon and see its topocentric position for your site and time.
 - **Overlay your own images.** Import sky-registered PNG, XISF, TIFF, or FITS images into named custom surveys and display them on the atlas.
@@ -51,7 +53,15 @@ Move the pointer to the bottom edge of the atlas to reveal the dock, or use **Ta
 | **Surveys** | Opens the **Custom Sky Map** popup |
 | **Catalogs** | Opens star visibility, star appearance, and deep-sky catalogs |
 | **Appearance** | Opens the Milky Way, constellation, and reset popup |
-| **Full screen** / **Exit full screen** | Switches the window in and out of full screen |
+| **Full screen** / **Exit full screen** | Sky Atlas opens full screen. Use this button to switch to a window or return to full screen. |
+
+Move the pointer to the right edge of the atlas to reveal the collapsible **right-side toolbar** (its peeking vertical grip turns amber when tracking is active):
+
+| Toolbar button | What it does |
+|----------------|--------------|
+| **Track** / **Tracking** | Shows live tracking status and highlights in amber while tracking the selected target. Click or press **Space** to enable or disable tracking. |
+| **FOV** | Opens the **FOV calculator** to preview a rotatable camera/telescope sensor framing box on the sky from focal length and sensor size. |
+| **Screenshot** | Saves a local PNG or JPEG of either the full screen (with menus and HUD readout) or only the clean sky field (keeping user-toggled layers such as constellations, grids, and horizon). |
 
 Horizon starts on and works offline. Its landscape stays fixed to the compass as the sky moves. Switch it off to inspect objects behind the scenery. The overnight chart uses the geometric horizon at 0° for rise and set times. The grids and constellations start switched off, and the clock starts running.
 
@@ -120,13 +130,13 @@ Then open **Catalogs** for stars and deep-sky catalogs, and **Appearance** for t
 ### Mouse controls
 
 - **Drag** with the left mouse button to pan.
-- **Scroll** to zoom. The field of view glides continuously between 2° and 360°. When the Moon is selected or centered, you can zoom in to about 0.24°.
+- **Scroll** to zoom. The field of view glides continuously between 1° and 360°. When the Moon or Sun is selected or centered, you can zoom in to about 0.12°.
 - **Hover** over an object to highlight it and show its label.
-- With an object selected, press **Space** on the sky or choose **Track** in its card to center it and follow it as time changes. Zooming keeps it centered. Pan the sky to release tracking while keeping the object selected.
+- With an object selected, press **Space** on the sky or click **Track** on the right-side toolbar to toggle tracking. While active, the target stays centered as time changes and while zooming. Pan the sky to release tracking while keeping the object selected.
 - **Click** a star or object to select it and pin its details.
 - **Double-click** an object to center the view on it and pin it.
 
-The atlas has no keyboard shortcuts of its own. In the search window, **Enter**, **Esc**, and the arrow keys work as described above.
+Press **Ctrl+F** (or **⌘F** on macOS) to open the search window. In the search window, **Enter**, **Esc**, and the arrow keys work as described above.
 
 ### Pinned object panel
 
@@ -134,18 +144,18 @@ Select an object to open its card at the top left. Four amber crosshair marks ro
 
 Set an observing site in **Location** to see altitude, azimuth and the **Overnight altitude** chart. The chart spans local noon to the following noon in your observation time zone. The gold point marks the highest altitude during that interval, with its height and local time printed above the plot. Hover anywhere in the plot to read the curve at that time. The curve turns gray below the geometric horizon (0°). Background shading distinguishes daylight, twilight and night, and the dashed line marks the atlas time. Rise and set estimates appear below the chart when the object crosses the horizon.
 
-The reference links open in your browser. **SIMBAD** opens the object record, **ADS** searches papers sorted by citation count, and **VizieR** searches by identifier. For HASH planetary nebulae, **HASH** opens the object's row in VizieR catalogue V/163.
+The reference links open in your browser. **SIMBAD** opens the object record, **ADS** searches papers sorted by citation count, and **VizieR** searches by identifier. For HASH planetary nebulae, **HASH** opens the object's row in VizieR catalogue V/163. Click **AstroBin** to open an AstroBin search centered on the selected object's coordinates using the current field of view.
 
 ### What can be searched
 
 Search covers:
 
-- packaged named stars and atlas targets, including the packaged Messier catalog
-- every deep-sky catalog already downloaded to disk (NGC, IC, VdB, LDN, LBN, Barnard, Sharpless, RCW, HASH PN), even when it is switched off in **Sky Atlas Settings**
+- packaged named stars and atlas targets, including Messier and NGC
+- every deep-sky catalog already downloaded to disk (IC, VdB, LDN, LBN, Barnard, Sharpless, RCW, HASH PN), even when it is switched off in **Sky Atlas Settings**
 - objects currently drawn on the atlas
 - the live **Moon**
 
-Search does not download anything. A catalog you have never enabled is not searchable until you enable it once in **Sky Atlas Settings** and click **OK**. Named stars stay searchable; unnamed catalog stars are left out so the list stays useful. Named objects rank ahead of unnamed ones, and one-letter queries match names only. The list holds up to 60 results.
+Typing searches locally. To query the public HASH PN catalog directly, enter an object name, HASH ID, or PNG designation and click **Search HASH PN online**. Select a result to center it on the atlas. Other optional catalogs become searchable after their first download in **Sky Atlas Settings**. Named stars stay searchable, named objects rank ahead of unnamed ones, and the list holds up to 60 results.
 
 ---
 
@@ -164,6 +174,7 @@ Hipparcos to magnitude 9.5 is always the base set once it has been downloaded. T
 - mag `9.5`: Hipparcos, about `99k` stars (12 MB)
 - mag `12.5`: Tycho-2, about `1.8M` stars (240 MB)
 - mag `15.0`: Gaia DR3, about `35M` stars (4.8 GB)
+- mag `18.0`: about 300 million Gaia stars fainter than 12.5. Allow roughly 10 GB of disk space for Gaia and about 20 GB of data transfer. Completed magnitude sections are reused after an interruption.
 
 Catalogs are saved under a `sky-atlas` folder next to the program; the dialog shows the exact path after **Saved under:**.
 
@@ -172,7 +183,8 @@ Catalogs are saved under a `sky-atlas` folder next to the program; the dialog sh
 The deep-sky catalogs are:
 
 - **Messier** (packaged)
-- **NGC** and **IC** (VizieR VII/118)
+- **NGC** (packaged from NGC 2000.0, VizieR VII/118)
+- **IC** (VizieR VII/118)
 - **VdB** reflection nebulae (VII/21)
 - **LDN** dark nebulae (VII/7A)
 - **LBN** bright nebulae (VII/9)
@@ -201,7 +213,7 @@ Click **Catalogs** in the dock to open the **Stars** tab. Adjust the limiting ma
 
 | Control | Range | Default | Description |
 |---------|-------|---------|-------------|
-| **Limiting magnitude** | 3.0–15.0 | 9.5 | Fainter stars fade out beyond this value |
+| **Limiting magnitude** | 3.0–18.0 | 12.0 | Fainter stars fade out beyond this value |
 | **Star brightness** | 0.35x–2.00x | 1.00x | Overall glow intensity |
 | **Star size** | 0.40x–2.50x | 1.00x | Base disc size for all stars |
 | **Magnitude size contrast** | 0.00x–2.00x | 1.00x | How strongly fainter stars shrink relative to bright ones |
@@ -236,7 +248,7 @@ The default **Diffuse Milky Way** shows the broad galactic clouds and dust lanes
 |---------|------------------|---------|
 | **Show Milky Way** checkbox | on/off | On |
 | **Resolution** | **Off**, **Low** (4k), **Medium** (8k), **High** (32k tiles) | High |
-| **Mode** | **Basic Milky Way**, **Advanced Milky Way (16k)**, **High Detail Milky Way (32k)**, **Diffuse Milky Way** | Diffuse Milky Way |
+| **Mode** | **Diffuse Milky Way**, **High Detail Milky Way (32k)** | Diffuse Milky Way |
 | **Opacity** | 0–80% | 70% |
 | **Exposure** | 0.35x–1.80x | 1.37x |
 | **Preset** | **Atlas**, **Dark sky**, **Source-like**, **Custom** | Custom |
@@ -383,12 +395,11 @@ This is useful for:
 
 - It is not a full planetarium; it shows the catalogs listed above, the Moon, and your own overlays.
 - It is not an image-anchored annotation mode like Sky Explorer.
-- It has no export or screenshot command.
 
 ### Practical caveats
 
 - Deep star catalogs can be large, especially at Gaia DR3 depth. Downloads run in the background with a cancellable progress bar, and quitting keeps the last working magnitude.
-- Hipparcos, Tycho-2, Gaia DR3, and the deep-sky catalogs (except Messier) are downloaded on first use. The Location overview, downloaded map areas, coordinate entry, and saved sites work offline. **Save offline area** and the optional **Look up name** use an internet connection.
+- Messier and NGC are available offline on first launch. Hipparcos, Tycho-2, Gaia DR3, and the other deep-sky catalogs are downloaded on first use. The Location overview, downloaded map areas, coordinate entry, and saved sites work offline. **Save offline area** and the optional **Look up name** use an internet connection.
 - Search only covers catalogs already on disk and returns up to 60 results.
 - Custom overlays need a valid WCS or a successful plate solve.
 - Imported overlays are downscaled into the cache for display.

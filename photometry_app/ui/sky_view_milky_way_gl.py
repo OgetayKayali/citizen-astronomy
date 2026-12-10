@@ -5,7 +5,8 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from time import perf_counter
+import threading
+from time import perf_counter, sleep
 
 import numpy as np
 
@@ -20,6 +21,7 @@ from photometry_app.core.milky_way_mask import (
     apply_milky_way_alpha_mask,
 )
 from photometry_app.core.qt_image_formats import qt_image_decode_failure_reason
+from photometry_app.ui.gl_runtime import gl_debug_errors_enabled, set_alpha_preserving_blend
 
 
 @dataclass(slots=True)
@@ -167,6 +169,10 @@ class _SkyViewMilkyWayTextureCacheEntry:
 
     approx_bytes: int
 
+    applied_sample_mode: str = ""
+
+    cached_texture_state: dict[str, object] | None = None
+
 
 @dataclass(slots=True)
 class _SkyViewMilkyWayPreparedTileCacheEntry:
@@ -273,7 +279,7 @@ class _SkyViewMilkyWayBaseUploadFutureResult:
 
 
 
-_MILKY_WAY_PREPARED_TILE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="sky-view-milky-way-tile")
+_MILKY_WAY_PREPARED_TILE_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sky-view-milky-way-tile")
 
 
 _MILKY_WAY_BASE_UPLOAD_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sky-view-milky-way-base")
@@ -430,9 +436,10 @@ void compute_global_texture_uv(out vec2 texture_uv, out float dec_deg) {
     } else {
         texture_u = mod(0.5 - ra_fraction, 1.0);
     }
-    float texture_v = 0.5 - (asin(clamp(equatorial_ray.z, -1.0, 1.0)) / PI);
+    float dec_rad = asin(clamp(equatorial_ray.z, -1.0, 1.0));
+    float texture_v = 0.5 - (dec_rad / PI);
     texture_uv = vec2(texture_u, clamp(texture_v, 0.0, 1.0));
-    dec_deg = asin(clamp(equatorial_ray.z, -1.0, 1.0)) * (180.0 / PI);
+    dec_deg = dec_rad * (180.0 / PI);
 }
 
 vec2 clamp_sample_uv(vec2 sample_uv) {
@@ -718,6 +725,8 @@ void main() {
         self._base_upload_future: Future[_SkyViewMilkyWayBaseUploadFutureResult] | None = None
 
         self._base_upload_future_key: tuple[object, ...] | None = None
+
+        self._paint_idle_event: threading.Event | None = None
 
         self.last_program_init_seconds = 0.0
 
@@ -1199,6 +1208,7 @@ void main() {
         debug_uv_enabled: bool = False,
         diagnostic_override: dict[str, object] | None = None,
         allow_blocking_tile_prepare: bool = False,
+        allow_async_tile_prepare: bool = True,
     ) -> bool:
 
         benchmark_recorder = get_benchmark_recorder() if BENCHMARK_ENABLED else None
@@ -1471,7 +1481,7 @@ void main() {
 
                 functions.glEnable(self._GL_BLEND)
 
-                functions.glBlendFunc(self._GL_SRC_ALPHA, self._GL_ONE_MINUS_SRC_ALPHA)
+                set_alpha_preserving_blend(functions)
 
             functions.glDisable(self._GL_DEPTH_TEST)
 
@@ -1561,6 +1571,7 @@ void main() {
                         prepared_cache_budget_bytes=prepared_tile_cache_budget_bytes,
                         protected_cache_keys=protected_tile_cache_keys,
                         allow_blocking_tile_prepare=bool(allow_blocking_tile_prepare),
+                        allow_async_tile_prepare=bool(allow_async_tile_prepare),
                     )
 
                     if not cache_hit:
@@ -1637,6 +1648,12 @@ void main() {
 
             base_tile_exclusion_active = False
 
+            drawable_resident_tiles = [
+                (tile_request, tile_texture_entry)
+                for tile_request, tile_texture_entry in resident_tile_draws
+                if self._tile_request_has_visible_clip_bounds(tile_request)
+            ]
+
             suppress_resident_manifest_base = (
                 draw_base
                 and self.last_asset_mode == "tiled_manifest"
@@ -1646,8 +1663,9 @@ void main() {
 
             exclude_resident_tiles_from_base = (
                 draw_base
+                and not suppress_resident_manifest_base
                 and self.last_asset_mode == "tiled_manifest"
-                and bool(resident_tile_draws)
+                and bool(drawable_resident_tiles)
                 and normalized_render_mode == "normal"
                 and not exact_debug_output
             )
@@ -1656,7 +1674,7 @@ void main() {
 
                 "milky_way.support_mask_prepare",
 
-                metadata={"candidate_tiles": len(resident_tile_draws), "enabled": bool(exclude_resident_tiles_from_base)},
+                metadata={"candidate_tiles": len(drawable_resident_tiles), "enabled": bool(exclude_resident_tiles_from_base)},
 
             ) if benchmark_recorder is not None else None
 
@@ -1678,7 +1696,7 @@ void main() {
 
                     functions.glColorMask(False, False, False, False)
 
-                    for tile_request, tile_texture_entry in resident_tile_draws:
+                    for tile_request, tile_texture_entry in drawable_resident_tiles:
 
                         tile_texture_entry.texture.bind(0)
 
@@ -1686,11 +1704,17 @@ void main() {
 
                         self.last_tile_texture_bind_count += 1
 
-                        self._apply_tile_texture_sample_mode(
-                            tile_texture_entry.texture,
-                            sample_mode=resolved_tile_sample_mode,
-                            has_mipmaps=tile_texture_entry.has_mipmaps,
-                        )
+                        if tile_texture_entry.applied_sample_mode != resolved_tile_sample_mode:
+
+                            self._apply_tile_texture_sample_mode(
+                                tile_texture_entry.texture,
+                                sample_mode=resolved_tile_sample_mode,
+                                has_mipmaps=tile_texture_entry.has_mipmaps,
+                            )
+
+                            tile_texture_entry.applied_sample_mode = resolved_tile_sample_mode
+
+                            tile_texture_entry.cached_texture_state = None
 
                         self._set_tile_uniforms(functions, tile_request, tile_texture_entry=tile_texture_entry)
 
@@ -1823,7 +1847,11 @@ void main() {
 
             ) if benchmark_recorder is not None else None
 
-            for tile_request, tile_texture_entry in resident_tile_draws:
+            if resident_tile_draws:
+
+                did_draw = True
+
+            for tile_request, tile_texture_entry in drawable_resident_tiles:
 
                 tile_texture_entry.texture.bind(0)
 
@@ -1831,11 +1859,17 @@ void main() {
 
                 self.last_tile_texture_bind_count += 1
 
-                self._apply_tile_texture_sample_mode(
-                    tile_texture_entry.texture,
-                    sample_mode=resolved_tile_sample_mode,
-                    has_mipmaps=tile_texture_entry.has_mipmaps,
-                )
+                if tile_texture_entry.applied_sample_mode != resolved_tile_sample_mode:
+
+                    self._apply_tile_texture_sample_mode(
+                        tile_texture_entry.texture,
+                        sample_mode=resolved_tile_sample_mode,
+                        has_mipmaps=tile_texture_entry.has_mipmaps,
+                    )
+
+                    tile_texture_entry.applied_sample_mode = resolved_tile_sample_mode
+
+                    tile_texture_entry.cached_texture_state = None
 
                 texture_bound = True
 
@@ -1843,12 +1877,16 @@ void main() {
 
                 if self.last_tile_texture_state is None:
 
-                    self.last_tile_texture_state = self._capture_tile_texture_state(
-                        functions,
-                        tile_request=tile_request,
-                        tile_texture_entry=tile_texture_entry,
-                        sample_mode=resolved_tile_sample_mode,
-                    )
+                    if tile_texture_entry.cached_texture_state is None:
+
+                        tile_texture_entry.cached_texture_state = self._capture_tile_texture_state(
+                            functions,
+                            tile_request=tile_request,
+                            tile_texture_entry=tile_texture_entry,
+                            sample_mode=resolved_tile_sample_mode,
+                        )
+
+                    self.last_tile_texture_state = tile_texture_entry.cached_texture_state
 
                 self._draw_tile_request(functions, tile_request)
 
@@ -2197,7 +2235,7 @@ void main() {
 
         upload_image = QImage(source_image) if upload_ready else self._milky_way_upload_image(source_image).mirrored(False, True)
 
-        texture = QOpenGLTexture(upload_image)
+        texture = QOpenGLTexture(upload_image, QOpenGLTexture.MipMapGeneration.GenerateMipMaps)
 
         texture.setMagnificationFilter(QOpenGLTexture.Filter.Linear)
 
@@ -2205,11 +2243,19 @@ void main() {
 
         try:
 
-            texture.generateMipMaps()
+            if int(texture.mipLevels()) > 1 and texture.isAutoMipMapGenerationEnabled():
 
-            texture.setMinificationFilter(QOpenGLTexture.Filter.LinearMipMapLinear)
+                texture.setMinificationFilter(QOpenGLTexture.Filter.LinearMipMapLinear)
 
-            has_mipmaps = True
+                has_mipmaps = True
+
+            else:
+
+                texture.generateMipMaps()
+
+                texture.setMinificationFilter(QOpenGLTexture.Filter.LinearMipMapLinear)
+
+                has_mipmaps = True
 
         except Exception:
 
@@ -2891,9 +2937,22 @@ void main() {
 
         return neighbor_image
 
+    def set_paint_idle_event(self, paint_idle: threading.Event | None) -> None:
+        self._paint_idle_event = paint_idle
+
+    @staticmethod
+    def _yield_for_paint(paint_idle: threading.Event | None) -> None:
+        if paint_idle is None:
+            return
+        if not paint_idle.is_set():
+            paint_idle.wait(timeout=0.012)
+        else:
+            sleep(0.0005)
+
     @staticmethod
     def _prepare_tile_for_upload_worker(
         tile_request: SkyViewMilkyWayTileDrawRequest,
+        paint_idle: threading.Event | None = None,
     ) -> _SkyViewMilkyWayPreparedTileFutureResult:
 
         cache_key = tuple(tile_request.texture_cache_key)
@@ -2902,10 +2961,14 @@ void main() {
 
         prepare_start = perf_counter()
 
+        OpenGLMilkyWayLayer._yield_for_paint(paint_idle)
+
         tile_image, source_format = OpenGLMilkyWayLayer._read_and_convert_tile_image_for_worker(
             tile_request.texture_path,
             metrics,
         )
+
+        OpenGLMilkyWayLayer._yield_for_paint(paint_idle)
 
         if tile_image.isNull():
 
@@ -3022,10 +3085,11 @@ void main() {
             metrics.padding_seconds += perf_counter() - copy_start
             neighbor_tile_ids = tuple(loaded_neighbor_tile_ids)
 
-        intermediate_image = QImage(padded_image).mirrored(False, True)
-        upload_image, _upload_status = OpenGLMilkyWayLayer._prepare_milky_way_upload_image(intermediate_image)
-        if not upload_image.isNull():
-            upload_image = upload_image.mirrored(False, True)
+        OpenGLMilkyWayLayer._yield_for_paint(paint_idle)
+
+        upload_image, _upload_status = OpenGLMilkyWayLayer._prepare_milky_way_upload_image(padded_image)
+
+        OpenGLMilkyWayLayer._yield_for_paint(paint_idle)
 
         core_width, core_height = OpenGLMilkyWayLayer._core_image_size(
             tile_request,
@@ -3174,13 +3238,7 @@ void main() {
 
             return None, False
 
-        intermediate_image = QImage(padded_image).mirrored(False, True)
-
-        upload_image, _upload_status = self._prepare_milky_way_upload_image(intermediate_image)
-
-        if not upload_image.isNull():
-
-            upload_image = upload_image.mirrored(False, True)
+        upload_image, _upload_status = self._prepare_milky_way_upload_image(padded_image)
 
         core_width, core_height = self._core_image_size(tile_request, padded_image, self._TILE_TEXTURE_BORDER_PX)
 
@@ -3272,6 +3330,7 @@ void main() {
         future = _MILKY_WAY_PREPARED_TILE_EXECUTOR.submit(
             OpenGLMilkyWayLayer._prepare_tile_for_upload_worker,
             tile_request,
+            self._paint_idle_event,
         )
         self._prepared_tile_futures[cache_key] = future
         self._prepared_tile_future_errors.pop(cache_key, None)
@@ -3363,11 +3422,19 @@ void main() {
             max_completed=self._PREPARED_TILE_FUTURE_HARVEST_LIMIT_PER_FRAME,
         )
 
+        resolved_requests = tuple(tile_requests or ())
+        if resolved_requests and self._prepared_tile_futures:
+            wanted_keys = {tuple(req.texture_cache_key) for req in resolved_requests}
+            for pending_key, pending_future in tuple(self._prepared_tile_futures.items()):
+                if pending_key not in wanted_keys and not pending_future.done():
+                    if pending_future.cancel():
+                        self._prepared_tile_futures.pop(pending_key, None)
+
         submitted_count = 0
 
         submit_limit = self._PREPARED_TILE_FUTURE_SUBMIT_LIMIT_PER_FRAME if max_new_tiles is None else max(0, int(max_new_tiles))
 
-        for tile_request in tuple(tile_requests or ()):
+        for tile_request in resolved_requests:
 
             if submitted_count >= submit_limit:
 
@@ -3411,6 +3478,7 @@ void main() {
         prepared_cache_budget_bytes: int,
         protected_cache_keys: set[tuple[object, ...]] | None = None,
         allow_blocking_tile_prepare: bool = False,
+        allow_async_tile_prepare: bool = True,
     ) -> tuple[_SkyViewMilkyWayTextureCacheEntry | None, bool, bool]:
 
         benchmark_recorder = get_benchmark_recorder() if BENCHMARK_ENABLED else None
@@ -3500,7 +3568,7 @@ void main() {
 
             else:
 
-                scheduled = self._schedule_prepared_tile_future(tile_request)
+                scheduled = self._schedule_prepared_tile_future(tile_request) if allow_async_tile_prepare else False
 
                 if benchmark_recorder is not None:
 
@@ -4082,6 +4150,17 @@ void main() {
 
         functions.glEnd()
 
+    @staticmethod
+    def _tile_request_has_visible_clip_bounds(tile_request: SkyViewMilkyWayTileDrawRequest) -> bool:
+
+        if tile_request.tile_renderer == "projected_mesh_debug":
+
+            return bool(tile_request.vertices)
+
+        clip_left, clip_right, clip_top, clip_bottom = tile_request.clip_bounds
+
+        return (float(clip_right) > float(clip_left)) and (float(clip_bottom) > float(clip_top))
+
     def _draw_tile_request(self, functions: QOpenGLFunctions_2_0, tile_request: SkyViewMilkyWayTileDrawRequest) -> None:
 
         if tile_request.tile_renderer == "projected_mesh_debug":
@@ -4392,6 +4471,10 @@ void main() {
                 functions.glDisable(capability)
 
     def _check_gl_error(self, functions: QOpenGLFunctions_2_0, context: str) -> None:
+
+        if not gl_debug_errors_enabled():
+
+            return
 
         try:
 

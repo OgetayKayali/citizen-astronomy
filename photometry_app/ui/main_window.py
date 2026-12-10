@@ -28,6 +28,8 @@ import requests
 
 import shutil
 
+import stat
+
 import sys
 
 import tempfile
@@ -175,7 +177,8 @@ from photometry_app.core.catalogs import CatalogTargetAtCoordinate
 from photometry_app.core.sky_atlas import *
 from photometry_app.core.sky_atlas_star_field import StarField
 from photometry_app.ui.sky_atlas_draw_catalog import (
-    CatalogBase, PreparedStarField, drawn_objects, load_draw_catalog, magnitude_sort_key,
+    CatalogBase, PreparedStarField, VectorizedObjectTable, build_vectorized_object_table,
+    drawn_objects, load_draw_catalog, magnitude_sort_key,
     prepare_base, prepare_draw_catalog, spatial_bin_key,
 )
 from photometry_app.core.sky_atlas_custom_overlay import (
@@ -247,6 +250,7 @@ from photometry_app.core.synthetic_tracking import *
 from photometry_app.core.transient import *
 from photometry_app.core.wcs import *
 from photometry_app.ui.dialogs import *
+from photometry_app.ui.gl_runtime import configure_pyopengl, gl_debug_errors_enabled
 from photometry_app.assistant.app_tools import app_tools
 from photometry_app.assistant.deck_tools import deck_tools
 from photometry_app.assistant.guide_tools import guide_tools
@@ -278,7 +282,12 @@ from photometry_app.ui.magnetosphere_view import MagnetospherePanel
 from photometry_app.ui.mode_launcher import ModeLauncherWidget
 from photometry_app.ui.moving_object_label_dialog import MovingObjectQuickLabelDialog
 from photometry_app.ui.moon_system import DEFAULT_MOON_VISUAL_SETTINGS, MoonAsyncEphemerisSampler, MoonAtmosphereModel, MoonCache, MoonDrawState, MoonEarthshineModel, MoonEphemeris, MoonRendererGL, MoonState, MoonTileDiagnostics
-from photometry_app.ui.sky_view_grid import GridAnnotation, build_grid_path, draw_grid_annotations
+from photometry_app.ui.sky_view_grid import (
+    GridAnnotation,
+    build_grid_path,
+    compute_viewport_grid_annotations,
+    draw_grid_annotations,
+)
 from photometry_app.ui.sky_view_simulation import PLAYBACK_RATES, SkyViewSimulationClock, format_playback_rate
 from photometry_app.ui.sky_view_location import (
     _SkyViewLocationDialog,
@@ -288,16 +297,40 @@ from photometry_app.ui.sky_view_location import (
 from photometry_app.ui.sky_atlas_custom_overlay_surveys_dialog import SkyAtlasCustomOverlaySurveysDialog
 from photometry_app.ui.sky_atlas_search_dialog import SkyAtlasSearchDialog
 from photometry_app.ui.sky_atlas_controls import ATLAS_SETTINGS_STYLE, AtlasMarkerColorsPage, AtlasPanelComboBox, control_grid, panel_heading, settings_page
-from photometry_app.ui.sky_atlas_dock import AtlasPlaybackControl, SkyAtlasDock, dock_icon
+from photometry_app.ui.sky_atlas_dock import AtlasPlaybackControl, SkyAtlasDock, SkyAtlasSideToolbar, dock_icon
+from photometry_app.ui.sky_atlas_fov import (
+    SKY_ATLAS_SENSOR_PRESETS,
+    SkyAtlasFovConfig,
+    SkyAtlasFovFrameGeometry,
+    build_sky_fov_frame_geometry,
+    compute_sky_atlas_fov,
+    draw_sky_fov_overlay,
+    interpolate_fov_config,
+    matching_sensor_preset_key,
+    normalize_rotation_deg,
+    rotation_deg_from_canvas_point,
+)
 from photometry_app.ui.sky_atlas_time_steps import AtlasTimeSteps
 from photometry_app.ui.sky_atlas_object_card import ObjectCardScroll, ObjectNightPanel, category_color, object_names
 from photometry_app.ui.sky_atlas_landscape import HorizonLandscape, terrain_covers
+from photometry_app.ui.sky_atlas_deep_sky_images import DEEP_SKY_IMAGES, IMAGE_CATALOGS, DeepSkyImage
 from photometry_app.core.sky_atlas_sun import TerrainSkylight, lighting as solar_lighting, solar_position, terrain_skylight
 from photometry_app.core.sky_atlas_moonlight import Moonlight, lunar_illumination
 from photometry_app.ui.sky_atlas_sun import SolarRenderer, SolarSurface, lunar_surface_exposure
 from photometry_app.ui.sky_atlas_settings_dialog import SkyAtlasDisplaySettings, SkyAtlasSettingsDialog
 from photometry_app.ui.color_picker import ColorPickerPopup, apply_swatch_button
-from photometry_app.ui.constellation_overlay import ConstellationOverlay, ConstellationOverlaySettings
+from photometry_app.ui.constellation_overlay import (
+    ConstellationOverlay,
+    ConstellationOverlayData,
+    ConstellationOverlaySettings,
+)
+from photometry_app.ui.sky_view_line_renderer import (
+    SkyViewLineCameraUniforms,
+    SkyViewLineDrawBatch,
+    SkyViewLineLayerStyle,
+    SkyViewLineRenderer,
+    build_spherical_grid_segments,
+)
 from photometry_app.ui.sky_view_milky_way_gl import (
     OpenGLMilkyWayLayer,
     SkyViewMilkyWayGlUniforms,
@@ -1473,6 +1506,11 @@ class _SkyVisibleObject:
 
     altitude_deg: float
 
+    is_star: bool = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.is_star = self.sky_object.object_type.casefold() == "star"
+
     def update(
         self,
         sky_object: SkyAtlasObject,
@@ -1481,6 +1519,8 @@ class _SkyVisibleObject:
         visibility_alpha: float,
         magnitude: float,
         altitude_deg: float,
+        *,
+        is_star: bool | None = None,
     ) -> None:
 
         self.sky_object = sky_object
@@ -1489,6 +1529,7 @@ class _SkyVisibleObject:
         self.visibility_alpha = float(visibility_alpha)
         self.magnitude = float(magnitude)
         self.altitude_deg = float(altitude_deg)
+        self.is_star = (sky_object.object_type.casefold() == "star") if is_star is None else bool(is_star)
 
 
 @dataclass(slots=True)
@@ -2130,6 +2171,8 @@ class _SkyViewMilkyWayTileMetadataCache:
 
     filesystem_checks: int
 
+    boundary_vectors: dict[tuple[int, int], np.ndarray | None] = field(default_factory=dict)
+
 
 @dataclass(frozen=True, slots=True)
 class _SkyViewMilkyWayShaderTileRequestCacheEntry:
@@ -2501,6 +2544,10 @@ class _OpenGLFaintStarLayer:
                 functions.glDisable(capability)
 
     def _check_gl_error(self, functions: QOpenGLFunctions_2_0, context: str) -> None:
+
+        if not gl_debug_errors_enabled():
+
+            return
 
         try:
 
@@ -3175,6 +3222,10 @@ void main() {
 
     def _check_gl_error(self, functions: QOpenGLFunctions_2_0, context: str) -> None:
 
+        if not gl_debug_errors_enabled():
+
+            return
+
         try:
 
             error_code = int(functions.glGetError())
@@ -3381,6 +3432,10 @@ class _OpenGLSolidGroundLayer:
 
     def _check_gl_error(self, functions: QOpenGLFunctions_2_0, context: str) -> None:
 
+        if not gl_debug_errors_enabled():
+
+            return
+
         try:
 
             error_code = int(functions.glGetError())
@@ -3396,12 +3451,11 @@ class _OpenGLSolidGroundLayer:
 
 class _OpenGLAtmosphereMaskLayer:
 
-    # Experimental full-screen atmosphere/ground pass for Sky View.
-    # Keep this opt-in behind CITIZEN_PHOTOMETRY_SKY_VIEW_GL_ATMOSPHERE and
-    # preserve the QPainter atmosphere/ground path as the default/reference.
-    # When active, this layer owns both atmosphere and flat ground for the
-    # stage so the horizon test stays in one place and does not diverge from
-    # a separate GL ground branch.
+    # Full-screen GL atmosphere/ground pass for Sky View (enabled by default;
+    # set CITIZEN_PHOTOMETRY_SKY_VIEW_GL_ATMOSPHERE=0 to force the QPainter
+    # fallback). When active, this layer owns both atmosphere and flat ground
+    # for the stage so the horizon test stays in one place and does not diverge
+    # from a separate GL ground branch.
 
     _GL_BLEND = 0x0BE2
     _GL_BLEND_DST = 0x0BE0
@@ -3802,6 +3856,10 @@ void main() {
 
     def _check_gl_error(self, functions: QOpenGLFunctions_2_0, context: str) -> None:
 
+        if not gl_debug_errors_enabled():
+
+            return
+
         try:
 
             error_code = int(functions.glGetError())
@@ -3967,6 +4025,8 @@ class _QPainterSkyViewRenderer:
 
         benchmark_stage_token = benchmark_recorder.start_section("render.footer") if benchmark_recorder is not None else None
 
+        self.draw_fov_overlay(painter, scene)
+
         self.draw_footer(painter, scene)
 
         self.draw_moon_debug_overlay(painter, scene)
@@ -4021,6 +4081,7 @@ class _QPainterSkyViewRenderer:
             benchmark_recorder.stop_section(benchmark_token, metadata={"background_color": scene.background_color.name()})
 
         self._owner._draw_milky_way_layer(painter, scene)
+        self._owner._draw_deep_sky_images(painter, scene)
         if scene.moonlight.sky > .002:
             state = scene.moon_state
             direction = self._owner._horizon_vector_from_az_alt(state.azimuth_deg, state.altitude_deg)
@@ -4201,12 +4262,20 @@ class _QPainterSkyViewRenderer:
 
         self._owner._draw_cardinal_markers(painter, scene.viewport_rect)
 
+    def draw_fov_overlay(self, painter: QPainter, scene: _SkyViewRenderScene) -> None:
+
+        self._owner._draw_fov_overlay(painter, scene)
+
     def draw_footer(self, painter: QPainter, scene: _SkyViewRenderScene) -> None:
 
+        if self._owner._clean_field_capture_active:
+            return
         self._owner._draw_footer(painter, scene.viewport_rect)
 
     def draw_moon_debug_overlay(self, painter: QPainter, scene: _SkyViewRenderScene) -> None:
 
+        if self._owner._clean_field_capture_active:
+            return
         self._owner._draw_moon_debug_diagnostics_overlay(painter, scene)
 
 
@@ -4310,8 +4379,9 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
     _WHEEL_PIXEL_ZOOM_DIVISOR = 150.0
     _CAMERA_FOV_ANIMATION_BLEND = 0.22
     _STAR_FIELD_FADE_SECONDS = 0.24
-    _SKY_VIEW_MIN_FIELD_WIDTH_DEG = 2.0
-    _SKY_VIEW_MOON_FOCUS_MIN_FIELD_WIDTH_DEG = 0.24
+    _SKY_VIEW_MIN_FIELD_WIDTH_DEG = 1.0
+    _SKY_VIEW_MOON_FOCUS_MIN_FIELD_WIDTH_DEG = 0.12
+    _SKY_VIEW_SUN_FOCUS_MIN_FIELD_WIDTH_DEG = 0.125
     _SKY_VIEW_MOON_FOCUS_BACKGROUND_START_FIELD_WIDTH_DEG = 8.0
     _SKY_VIEW_MOON_FOCUS_BACKGROUND_END_FIELD_WIDTH_DEG = 0.55
     _SKY_VIEW_MOON_FOCUS_EXTREME_BACKGROUND_START_FIELD_WIDTH_DEG = 1.2
@@ -4323,10 +4393,10 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
     _SPATIAL_INDEX_MAX_FIELD_WIDTH_DEG = 360.0
 
     _MAX_OBJECT_LABEL_SOURCES = 180
-    # Distances in label heights, from the usual right-hand anchor.
+    # Compact distances in label heights from the usual right-hand anchor for initial DSO collision avoidance.
     _DEEP_SKY_LABEL_OFFSETS = tuple(
-        offset for distance in (0.5, 1.0, 1.5, 2.0, 2.5, 3.0)
-        for offset in ((distance, 0.0), (0.0, -distance), (0.0, distance),
+        offset for distance in (0.75, 1.35)
+        for offset in ((0.0, -distance), (0.0, distance), (distance, 0.0),
                        (distance, -distance), (distance, distance),
                        (-distance, -distance), (-distance, distance))
     )
@@ -4427,7 +4497,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
     _SKY_VIEW_GL_MILKY_WAY_TILE_UPLOAD_LIMIT = 2
 
-    _SKY_VIEW_GL_MILKY_WAY_TILE_CACHE_BUDGET_BYTES = 192 * 1024 * 1024
+    _SKY_VIEW_GL_MILKY_WAY_TILE_CACHE_BUDGET_BYTES = 384 * 1024 * 1024
 
     _SKY_VIEW_GL_MILKY_WAY_CPU_TILE_CACHE_DEFAULT_MB = 512
 
@@ -4472,6 +4542,8 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
     _SKY_VIEW_GL_GROUND_ENV_VAR = "CITIZEN_PHOTOMETRY_SKY_VIEW_GL_GROUND"
 
     _SKY_VIEW_GL_ATMOSPHERE_ENV_VAR = "CITIZEN_PHOTOMETRY_SKY_VIEW_GL_ATMOSPHERE"
+
+    _SKY_VIEW_GL_LINES_ENV_VAR = "CITIZEN_PHOTOMETRY_SKY_VIEW_GL_LINES"
 
     _SKY_VIEW_GRID_PROJECTION_VERSION = "spherical-v2"
     _GRID_PROJECTION_MARGIN = 1.35
@@ -4535,6 +4607,8 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
     trackingChanged = Signal(bool)
 
+    fovConfigChanged = Signal(object)
+
     starRendererCompatibilityActivated = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -4547,7 +4621,12 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         surface_format.setSwapInterval(1)
 
-        surface_format.setSamples(4)
+        samples_override = os.getenv("CITIZEN_PHOTOMETRY_SKY_VIEW_GL_SAMPLES")
+        try:
+            resolved_samples = max(0, int(samples_override)) if samples_override is not None and samples_override.strip() else 0
+        except ValueError:
+            resolved_samples = 0
+        surface_format.setSamples(resolved_samples)
 
         super().__init__(parent)
 
@@ -4564,6 +4643,8 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         self._field_cache_dir: Path | None = None
         self._base_star_limit = 0.0
         self._base_objects: tuple[SkyAtlasObject, ...] = ()
+        self._deep_sky_image_objects: dict[DeepSkyImage, SkyAtlasObject] = {}
+        self._deep_sky_textures: dict[str, QImage] = {}
         self._field_stars: tuple[SkyAtlasObject, ...] = ()
         self._field_coverage: StarField | None = None
         self._last_field_request_pose: tuple[float, float, float] | None = None
@@ -4576,9 +4657,14 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         self._recent_star_fields: OrderedDict[StarField, PreparedStarField] = OrderedDict()
         self._field_members: frozenset[SkyAtlasObject] = frozenset()
         self._draw_base: CatalogBase | None = None
+        self._base_star_max_mag = -math.inf
+        self._draw_base_effective_cap: float | None = None
+        self._loaded_star_max_mag = -math.inf
         self._field_fade_offsets: dict[SkyAtlasObject, float] = {}
+        self._field_fade_all_zero_set: frozenset[SkyAtlasObject] = frozenset()
         self._field_fade_progress = 1.0
         self._field_fade_last_frame: float | None = None
+        self._spatial_star_bin_coords_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
         self._field_timer = QTimer(self)
         self._field_timer.setSingleShot(True)
         self._field_timer.setInterval(16)
@@ -4631,7 +4717,16 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         self._selected_object: SkyAtlasObject | None = None
         self._tracking_selected = False
+        self._tracking_slewing = False
         self._selection_crosshair_drawn = False
+        self._fov_config = SkyAtlasFovConfig()
+        self._fov_display_config = SkyAtlasFovConfig()
+        self._fov_frame_geometry: SkyAtlasFovFrameGeometry | None = None
+        self._fov_handle_hovered = False
+        self._fov_handle_dragging = False
+        self._fov_animation_last_wall_time: float | None = None
+        self._fov_animation_tau_seconds = 0.065
+        self._clean_field_capture_active = False
 
         self._center_ra_deg = 83.8
 
@@ -4651,7 +4746,19 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         self._drag_has_moved = False
 
-        self._last_projected_objects: list[tuple[float, float, float, SkyAtlasObject]] = []
+        self._last_projected_objects_storage: list[tuple[float, float, float, SkyAtlasObject]] = []
+
+        self._pending_hit_targets_dirty = False
+
+        self._pending_hit_targets_rich: list[tuple[float, float, float, SkyAtlasObject]] = []
+
+        self._pending_hit_targets_all: Sequence[_SkyVisibleObject] | None = None
+
+        self._pending_hit_targets_rich_ids: set[int] = set()
+
+        self._vectorized_object_table_cache: dict[int, tuple[tuple[SkyAtlasObject, ...], VectorizedObjectTable]] = {}
+
+        self._last_visible_reproject_key: tuple[object, ...] | None = None
 
         self._visible_object_count = 0
 
@@ -4853,6 +4960,8 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         self._milky_way_tile_metadata_cache_value: _SkyViewMilkyWayTileMetadataCache | None = None
 
+        self._milky_way_tile_metadata_cache_entries: OrderedDict[tuple[object, ...], _SkyViewMilkyWayTileMetadataCache] = OrderedDict()
+
         self._milky_way_manifest_generation_identity_cache_probe: tuple[object, ...] | None = None
 
         self._milky_way_manifest_generation_identity_cache_value: tuple[tuple[object, ...], int | str, int | str] | None = None
@@ -4896,11 +5005,19 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         self._target_field_width_deg = self._field_width_deg
 
+        self._camera_animation_last_wall_time: float | None = None
+
         self._camera_animation_timer = QTimer(self)
 
-        self._camera_animation_timer.setInterval(16)
+        self._camera_animation_timer.setInterval(8)
 
         self._camera_animation_timer.timeout.connect(self._advance_camera_animation)
+
+        self._fov_animation_timer = QTimer(self)
+
+        self._fov_animation_timer.setInterval(8)
+
+        self._fov_animation_timer.timeout.connect(self._advance_fov_animation)
 
         self._appearance_animation_timer = QTimer(self)
 
@@ -4928,6 +5045,26 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         self._sky_view_label_renderer_disabled_for_session = False
 
+        self._gl_line_renderer = SkyViewLineRenderer()
+
+        self._sky_view_gl_lines_requested = self._environment_flag_enabled(
+            os.getenv(self._SKY_VIEW_GL_LINES_ENV_VAR),
+            default=True,
+        )
+
+        self._sky_view_gl_lines_disabled_for_session = False
+
+        self._sky_view_gl_lines_error_logged = False
+
+        self._gpu_grid_annotation_cache: dict[str, tuple[tuple[object, ...], tuple[GridAnnotation, ...]]] = {}
+
+        self._gpu_grid_local_patch_cache: dict[
+            str,
+            tuple[tuple[object, ...], tuple[float, float, float], float, tuple[object, ...]],
+        ] = {}
+
+        self._gpu_grid_patch_generation = 0
+
         self._star_hit_grid = StarHitGrid(cell_size_px=20.0)
 
         self._sky_view_unified_stars_drew = False
@@ -4953,7 +5090,8 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         ] | None = None
 
         self._cached_overlay_label_key: tuple[object, ...] | None = None
-        self._deep_sky_label_offsets: dict[SkyAtlasObject, QPointF] = {}
+        self._deep_sky_label_offsets: OrderedDict[SkyAtlasObject, tuple[QPointF, bool]] = OrderedDict()
+        self._deep_sky_label_offsets_fov_deg: float | None = None
 
 
         self._sky_view_last_paint_total_seconds = 0.0
@@ -5007,6 +5145,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         self._gl_atmosphere_mask_layer = _OpenGLAtmosphereMaskLayer()
 
         self._gl_milky_way_layer = OpenGLMilkyWayLayer()
+        self._gl_milky_way_layer.set_paint_idle_event(self._field_paint_idle)
 
         project_root = Path(__file__).resolve().parents[2]
 
@@ -5146,7 +5285,10 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
             self.moon_debug_disable_tiled_textures = False
 
-        self._sky_view_gl_atmosphere_requested = self._environment_flag_enabled(os.getenv(self._SKY_VIEW_GL_ATMOSPHERE_ENV_VAR))
+        self._sky_view_gl_atmosphere_requested = self._environment_flag_enabled(
+            os.getenv(self._SKY_VIEW_GL_ATMOSPHERE_ENV_VAR),
+            default=True,
+        )
 
         self._sky_view_gl_atmosphere_disabled_for_session = False
 
@@ -5225,6 +5367,12 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         self._sky_view_gl_milky_way_last_tile_debug_records: tuple[_SkyViewMilkyWayTileDebugRecord, ...] = ()
 
         self._sky_view_gl_milky_way_last_tile_debug_snapshot: dict[str, object] = {}
+
+        self._sky_view_gl_milky_way_tile_debug_snapshot_dirty: bool = False
+
+        self._sky_view_gl_milky_way_last_snapshot_scene: _SkyViewRenderScene | None = None
+
+        self._sky_view_gl_milky_way_last_snapshot_tile_requests: tuple[SkyViewMilkyWayTileDrawRequest, ...] = ()
 
         self._sky_view_gl_milky_way_last_report_signature: tuple[object, ...] | None = None
 
@@ -5309,8 +5457,28 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
     def set_objects(self, objects: Sequence[SkyAtlasObject]) -> None:
 
         self._draw_base = None
+        self._draw_base_effective_cap = None
         self._deep_sky_label_offsets.clear()
+        self._deep_sky_label_offsets_fov_deg = None
         self._base_objects = tuple(objects)
+        max_star_mag = -math.inf
+        self._deep_sky_image_objects.clear()
+        for obj in self._base_objects:
+            if obj.object_type.casefold() == "star" and obj.magnitude is not None:
+                try:
+                    mag = float(obj.magnitude)
+                except (TypeError, ValueError):
+                    mag = math.nan
+                if math.isfinite(mag) and mag > max_star_mag:
+                    max_star_mag = mag
+            if obj.catalog not in IMAGE_CATALOGS:
+                continue
+            for name in (obj.name, *obj.aliases):
+                asset = DEEP_SKY_IMAGES.get((obj.catalog, name))
+                if asset is not None:
+                    self._deep_sky_image_objects.setdefault(asset, obj)
+                    break
+        self._base_star_max_mag = max_star_mag
         self._install_star_field()
 
     def configure_cached_star_field(self, cache_dir: Path, base_limit: float) -> None:
@@ -5321,6 +5489,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         self._last_field_request_pose = None
         self._field_zoom_in = False
         self._field_fade_offsets.clear()
+        self._field_fade_all_zero_set = frozenset()
         self._field_fade_progress = 1.0
         if self._field_stars:
             self._field_stars = ()
@@ -5340,11 +5509,21 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         if (selected is not None and (selected.object_type.casefold() != "star" or selected.magnitude is None
                                       or selected.magnitude <= cap + 1e-6)):
             selected = None
+        effective_cap = math.inf if cap >= self._base_star_max_mag - 1e-6 else cap
         base = self._draw_base
-        if base is None or base.cap != cap or base.selected is not selected:
-            self._discard_prepared_fields()
-            base = prepare_base(self._base_objects, cap, selected, self._SPATIAL_INDEX_TILE_DEG, MAX_STATIC_CATALOG_STARS)
-            self._draw_base = base
+        if base is not None:
+            if effective_cap == math.inf and self._draw_base_effective_cap == math.inf:
+                if base.cap != cap or base.selected is not selected:
+                    self._discard_prepared_fields()
+                    base = replace(base, cap=cap, selected=selected)
+                    self._draw_base = base
+                return base
+            if base.cap == cap and base.selected is selected:
+                return base
+        self._discard_prepared_fields()
+        base = prepare_base(self._base_objects, cap, selected, self._SPATIAL_INDEX_TILE_DEG, MAX_STATIC_CATALOG_STARS)
+        self._draw_base = base
+        self._draw_base_effective_cap = effective_cap
         return base
 
     def _on_star_field_tick(self) -> None:
@@ -5364,6 +5543,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         self._field_fade_last_frame = now
         if self._field_fade_progress >= 1.0:
             self._field_fade_offsets.clear()
+            self._field_fade_all_zero_set = frozenset()
         elif not self._field_timer.isActive():
             self._field_timer.start()
 
@@ -5420,12 +5600,16 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             # A widening field needs more sky, with progressively fewer faint stars.
             # The visible limit already includes the full magnitude fade window.
             request = view.padded()
+            if width < 12.0:
+                wider_radius = min(180.0, max(request.radius, view.radius * 1.5 + 0.8))
+                request = replace(request, radius=wider_radius)
             if self._field_zoom_in:
                 request = replace(request, limit=min(self._star_magnitude_limit, math.ceil(limit + 0.5)))
             self._pending_field = request
             self._field_cancel = threading.Event()
-            zooming_out = not self._field_zoom_in and self._sky_view_interaction_state() in ("camera-animation", "wheel-settle")
-            paint_idle = self._field_paint_idle if zooming_out else None
+            # Always yield the GIL to paintGL whenever a frame is actively rendering,
+            # across zoom-in, zoom-out, drag panning, and settle.
+            paint_idle = self._field_paint_idle
             self._field_future = self._field_executor.submit(
                 load_draw_catalog, self._field_cache_dir, self._pending_field, base, self._field_cancel, paint_idle
             )
@@ -5445,17 +5629,30 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             prepared = prepare_draw_catalog(self._field_stars, self._current_draw_base())
         if previous_field is not None:
             previous = self._field_members if previous_field is self._field_stars else frozenset(previous_field)
-            offsets = {}
-            for star in prepared.additions:
-                if star not in previous:
-                    offsets[star] = 0.0
-                elif star in self._field_fade_offsets:
-                    prior = self._field_fade_offsets[star] + self._field_fade_progress
-                    if prior < 1.0:
-                        offsets[star] = prior
-            self._field_fade_offsets = offsets
-            self._field_fade_progress = 0.0 if offsets else 1.0
-            self._field_fade_last_frame = None
+            if not previous and not self._field_fade_offsets and not self._field_fade_all_zero_set:
+                self._field_fade_offsets = {}
+                self._field_fade_all_zero_set = prepared.arrival_set
+                self._field_fade_progress = 0.0 if prepared.arrival_set else 1.0
+                self._field_fade_last_frame = None
+            else:
+                offsets = {}
+                prior_all_zero = self._field_fade_all_zero_set
+                prior_offsets = self._field_fade_offsets
+                prior_progress = self._field_fade_progress
+                for star in prepared.additions:
+                    if star not in previous:
+                        offsets[star] = 0.0
+                    elif prior_all_zero and star in prior_all_zero:
+                        if prior_progress < 1.0:
+                            offsets[star] = prior_progress
+                    elif prior_offsets and star in prior_offsets:
+                        prior = prior_offsets[star] + prior_progress
+                        if prior < 1.0:
+                            offsets[star] = prior
+                self._field_fade_all_zero_set = frozenset()
+                self._field_fade_offsets = offsets
+                self._field_fade_progress = 0.0 if offsets else 1.0
+                self._field_fade_last_frame = None
         self._field_stars = prepared.raw
         self._field_members = prepared.members
         self._catalog_objects = prepared.catalog
@@ -5464,6 +5661,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         self._cpu_overlay_objects = index.overlays
         self._spatial_object_bins = index.object_bins
         self._spatial_star_bins = index.star_bins
+        self._spatial_star_bin_coords_cache.clear()
         self._spatial_cpu_overlay_object_bins = index.overlay_bins
         self._spatial_interactive_star_bins = index.interactive_bins
         self._spatial_finite_non_star_bins = index.finite_bins
@@ -5472,7 +5670,22 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         self._static_gpu_star_ids = prepared.static_ids.copy()
         self._static_star_catalog_limit = prepared.static_limit
         self._drawn_star_magnitude_cap = self._star_magnitude_limit
-        self._star_renderer.set_packed_static_catalog(prepared.vertices_for_fade(self._field_fade_offsets))
+        loaded_max_mag = -math.inf
+        for obj in reversed(prepared.catalog):
+            if obj.object_type.casefold() == "star" and obj.magnitude is not None:
+                try:
+                    mag = float(obj.magnitude)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(mag):
+                    loaded_max_mag = mag
+                    break
+        self._loaded_star_max_mag = loaded_max_mag
+        if self._field_fade_all_zero_set:
+            packed_vertices = prepared.vertices_for_uniform_fade(0.0)
+        else:
+            packed_vertices = prepared.vertices_for_fade(self._field_fade_offsets)
+        self._star_renderer.set_packed_static_catalog(packed_vertices)
         self._dynamic_gpu_star_cache_key = None
         self._dynamic_gpu_star_compact = None
         self._dynamic_gpu_star_halos = None
@@ -5516,6 +5729,20 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         selected = self._selected_object
         if (self._drawn_star_magnitude_cap == self._star_magnitude_limit
                 and (selected is None or selected in self._objects)):
+            return
+        old_cap = self._drawn_star_magnitude_cap
+        new_cap = self._star_magnitude_limit
+        if (
+            old_cap is not None
+            and old_cap >= self._loaded_star_max_mag - 1e-6
+            and new_cap >= self._loaded_star_max_mag - 1e-6
+            and (selected is None or selected in self._objects)
+        ):
+            self._drawn_star_magnitude_cap = new_cap
+            self._visible_objects_cache_key = None
+            self._spatial_candidate_cache_key = None
+            self._cached_overlay_label_key = None
+            self.update()
             return
         self._install_star_field()
 
@@ -5595,7 +5822,10 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         center_vector = self._equatorial_to_horizon_vector(float(center_ra_deg), float(center_dec_deg))
 
-        moon_vector = self._equatorial_to_horizon_vector(moon_state.ra_deg, moon_state.dec_deg)
+        if hasattr(moon_state, "azimuth_deg") and hasattr(moon_state, "altitude_deg"):
+            moon_vector = self._horizon_vector_from_az_alt(float(moon_state.azimuth_deg), float(moon_state.altitude_deg))
+        else:
+            moon_vector = self._equatorial_to_horizon_vector(moon_state.ra_deg, moon_state.dec_deg)
 
         separation_deg = math.degrees(self._vector_angle(center_vector, moon_vector))
 
@@ -5643,7 +5873,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         if sun is not None and field_width_deg <= self._SKY_VIEW_MIN_FIELD_WIDTH_DEG:
             center = self._equatorial_to_horizon_vector(center_ra_deg, center_dec_deg)
             if self._vector_dot(center, sun.direction) > math.cos(math.radians(1.0)):
-                return 0.25
+                return self._SKY_VIEW_SUN_FOCUS_MIN_FIELD_WIDTH_DEG
         return self._SKY_VIEW_MIN_FIELD_WIDTH_DEG
 
     def _update_moon_focus_zoom_latch(self, center_ra_deg: float, center_dec_deg: float, field_width_deg: float) -> None:
@@ -5739,6 +5969,25 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         px_per_rad_y = (resolved_rect.height() * dpr) / max(1.0e-6, 2.0 * half_height_rad)
 
         return math.radians(angular_diameter_deg) * ((px_per_rad_x + px_per_rad_y) * 0.5)
+
+    def _visible_moon_diameter_px_for_sampling(self, rect: QRectF) -> float:
+
+        draw_state = self._sky_view_moon_last_draw_state
+        if draw_state is not None:
+            return max(0.0, float(draw_state.diameter_px))
+        last_state = self._sky_view_moon_last_state
+        if last_state is None:
+            return 0.0
+        if self._show_ground and float(last_state.altitude_deg) < -2.0:
+            return 0.0
+        moon_horizon = self._horizon_vector_from_az_alt(last_state.azimuth_deg, last_state.altitude_deg)
+        dot = max(-1.0, min(1.0, self._vector_dot(self._camera_forward, moon_horizon)))
+        angular_sep_deg = math.degrees(math.acos(dot))
+        field_height = self._field_height_deg(rect)
+        view_radius_deg = math.hypot(float(self._field_width_deg), float(field_height)) * 0.5 + 5.0
+        if angular_sep_deg > view_radius_deg:
+            return 0.0
+        return self._estimated_moon_diameter_px(rect)
 
     def _moon_background_suppression_threshold_px(self) -> float:
 
@@ -6452,24 +6701,193 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         self.set_tracking_selected(False)
         self._set_camera_target(*self._opening_sky_center(), self._default_field_width_deg, animate=animate)
 
+    def is_tracking_selected(self) -> bool:
+        return bool(self._tracking_selected) and self._selected_object is not None
+
+    def _tracking_target_direction(self, selected: SkyAtlasObject) -> tuple[float, float, float]:
+        if self._is_moon_sky_object(selected):
+            moon = self._sample_render_moon(self._view_rect())
+            if moon is None:
+                moon = self._sky_view_moon_last_state
+            if moon is not None:
+                return self._horizon_vector_from_az_alt(moon.azimuth_deg, moon.altitude_deg)
+        if selected.catalog == "Solar System" and selected.name == "Sun":
+            sun = getattr(self, "_sun", None)
+            if sun is not None:
+                return tuple(float(v) for v in sun.direction)
+        return self._equatorial_to_horizon_vector(selected.ra_deg, selected.dec_deg)
+
     def set_tracking_selected(self, enabled: bool) -> None:
         selected = self._selected_object
         enabled = enabled and selected is not None
         if self._tracking_selected == enabled:
             return
         self._tracking_selected = enabled
-        if enabled:
-            self._camera_animation_timer.stop()
-            self._sync_camera_targets_to_current()
-            direction = self._equatorial_to_horizon_vector(selected.ra_deg, selected.dec_deg)
-            if self._is_moon_sky_object(selected):
-                moon = self._sample_render_moon(self._view_rect())
-                if moon is not None:
-                    direction = self._horizon_vector_from_az_alt(moon.azimuth_deg, moon.altitude_deg)
-            self._aim_tracking_camera(direction)
+        if not enabled:
+            if self._tracking_slewing:
+                self._tracking_slewing = False
+                self._target_camera_forward = self._camera_forward
+                self._target_camera_up = self._camera_up
+                self._target_camera_right = self._camera_right
+                self._target_center_ra_deg = self._center_ra_deg
+                self._target_center_dec_deg = self._center_dec_deg
+            self.trackingChanged.emit(False)
+            self.update()
+            return
+
+        direction = self._tracking_target_direction(selected)
+        zoom_target = self._target_field_width_deg if self._camera_animation_timer.isActive() else self._field_width_deg
+        target_forward, target_up, target_right = self._reorthonormalized_camera_basis(
+            direction,
+            self._camera_up_for_forward(direction),
+        )
+        angular_delta_deg = math.degrees(self._vector_angle(self._camera_forward, target_forward))
+        settle_eps = min(0.01, max(1.0e-4, self._field_width_deg * 0.0008))
+
+        if self.isVisible() and self.isValid() and angular_delta_deg > settle_eps:
+            self._tracking_slewing = True
+            target_ra_deg, target_dec_deg = self._vector_to_equatorial(self._horizon_to_equatorial_vector(target_forward))
+            self._target_center_ra_deg = target_ra_deg
+            self._target_center_dec_deg = target_dec_deg
+            self._target_field_width_deg = zoom_target
+            self._target_camera_forward = target_forward
+            self._target_camera_up = target_up
+            self._target_camera_right = target_right
+            self._camera_animation_last_wall_time = None
+            if not self._camera_animation_timer.isActive():
+                self._camera_animation_timer.start()
             self._refresh_cached_star_field(prefetch_only=True)
-        self.trackingChanged.emit(enabled)
+        else:
+            self._tracking_slewing = False
+            self._camera_animation_timer.stop()
+            self._camera_animation_last_wall_time = None
+            self._sync_camera_targets_to_current()
+            self._target_field_width_deg = zoom_target
+            self._aim_tracking_camera(target_forward)
+            self._refresh_cached_star_field(prefetch_only=True)
+
+        self.trackingChanged.emit(True)
         self.update()
+
+    def fov_config(self) -> SkyAtlasFovConfig:
+        return self._fov_config
+
+    def set_fov_config(
+        self,
+        config: SkyAtlasFovConfig,
+        *,
+        animate: bool = True,
+        tau_seconds: float = 0.065,
+    ) -> None:
+        normalized = SkyAtlasFovConfig(
+            enabled=bool(config.enabled),
+            focal_length_mm=max(1.0, float(config.focal_length_mm)),
+            sensor_width_mm=max(0.1, float(config.sensor_width_mm)),
+            sensor_height_mm=max(0.1, float(config.sensor_height_mm)),
+            rotation_deg=normalize_rotation_deg(config.rotation_deg),
+        )
+        if normalized == self._fov_config:
+            return
+        was_enabled = self._fov_display_config.enabled
+        self._fov_config = normalized
+        if not normalized.enabled:
+            self._fov_display_config = normalized
+            self._fov_animation_timer.stop()
+            self._fov_animation_last_wall_time = None
+            self._fov_frame_geometry = None
+            if self._fov_handle_hovered or self._fov_handle_dragging:
+                self._fov_handle_hovered = False
+                self._fov_handle_dragging = False
+                self.unsetCursor()
+        elif not animate or not was_enabled or not self.isVisible() or not self.isValid():
+            self._fov_display_config = normalized
+            self._fov_animation_timer.stop()
+            self._fov_animation_last_wall_time = None
+        else:
+            self._fov_animation_tau_seconds = max(0.012, float(tau_seconds))
+            if not self._fov_animation_timer.isActive():
+                self._fov_animation_last_wall_time = None
+                self._fov_animation_timer.start()
+        self.fovConfigChanged.emit(normalized)
+        self.update()
+
+    def set_fov_rotation_deg(
+        self,
+        rotation_deg: float,
+        *,
+        animate: bool = True,
+        tau_seconds: float = 0.065,
+    ) -> None:
+        self.set_fov_config(
+            replace(self._fov_config, rotation_deg=normalize_rotation_deg(rotation_deg)),
+            animate=animate,
+            tau_seconds=tau_seconds,
+        )
+
+    def _advance_fov_animation(self) -> None:
+        now = perf_counter()
+        last = self._fov_animation_last_wall_time
+        dt = 0.016 if last is None else max(0.008, min(0.05, now - last))
+        self._fov_animation_last_wall_time = now
+        alpha = 1.0 - math.exp(-dt / max(0.012, self._fov_animation_tau_seconds))
+        next_cfg, settled = interpolate_fov_config(self._fov_display_config, self._fov_config, alpha)
+        self._fov_display_config = next_cfg
+        if settled:
+            self._fov_animation_timer.stop()
+            self._fov_animation_last_wall_time = None
+        self.update()
+
+    def _is_over_fov_rotate_handle(self, pos: QPointF) -> bool:
+        geom = self._fov_frame_geometry
+        if not self._fov_config.enabled or geom is None or geom.handle_px is None:
+            return False
+        hit_r = geom.handle_radius_px + 9.0
+        dx = pos.x() - geom.handle_px.x()
+        dy = pos.y() - geom.handle_px.y()
+        return (dx * dx + dy * dy) <= (hit_r * hit_r)
+
+    def _draw_fov_overlay(self, painter: QPainter, scene: _SkyViewRenderScene) -> None:
+        active_config = self._fov_config if self._clean_field_capture_active else self._fov_display_config
+        if not active_config.enabled:
+            self._fov_frame_geometry = None
+            return
+        ncp_horizon = self._equatorial_to_horizon_vector(0.0, 90.0)
+        geometry = build_sky_fov_frame_geometry(
+            active_config,
+            camera_forward=scene.camera_forward,
+            camera_up=scene.camera_up,
+            north_celestial_pole_horizon=ncp_horizon,
+            project=self._make_horizon_unclipped_projector(scene.viewport_rect),
+            viewport_rect=scene.viewport_rect,
+        )
+        self._fov_frame_geometry = geometry
+        if geometry is None:
+            return
+        metrics = compute_sky_atlas_fov(
+            active_config.focal_length_mm,
+            active_config.sensor_width_mm,
+            active_config.sensor_height_mm,
+        )
+        draw_sky_fov_overlay(
+            painter,
+            geometry,
+            active_config,
+            metrics,
+            interactive=not self._clean_field_capture_active,
+            handle_hovered=self._fov_handle_hovered,
+            handle_dragging=self._fov_handle_dragging,
+        )
+
+    def capture_clean_field_image(self) -> QImage:
+        """Render and capture only the sky field (no HUD text, selection chrome, or UI controls)."""
+        previous = self._clean_field_capture_active
+        self._clean_field_capture_active = True
+        try:
+            self.repaint()
+            return self.grabFramebuffer()
+        finally:
+            self._clean_field_capture_active = previous
+            self.update()
 
     def _aim_tracking_camera(self, direction: tuple[float, float, float]) -> None:
         # Update both ends of an in-flight wheel zoom without changing its destination FOV.
@@ -6616,6 +7034,26 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
                 logging.getLogger(__name__).warning("Sky Atlas GPU label renderer initialization failed: %s", exc)
 
+        self._gl_line_renderer.release()
+
+        self._sky_view_gl_lines_disabled_for_session = False
+
+        if self._sky_view_gl_lines_requested and not self._sky_view_gl_lines_disabled_for_session:
+
+            try:
+
+                if not self._gl_line_renderer.initialize(self._gl_functions):
+
+                    self._disable_gl_lines_for_session(
+                        self._gl_line_renderer.disabled_reason or "initialize returned False"
+                    )
+
+            except Exception as exc:
+
+                self._gl_line_renderer.release()
+
+                self._disable_gl_lines_for_session(exc)
+
     def set_observer_context(
         self,
         latitude_deg: float | None,
@@ -6709,20 +7147,6 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
             benchmark_recorder.stop_section(benchmark_stage_token)
 
-        grid_cache_invalidated = False
-
-        if self._show_equatorial_grid:
-
-            benchmark_stage_token = benchmark_recorder.start_section("time_simulation.cache_invalidation", metadata={"cache": "projected_grid"}) if benchmark_recorder is not None else None
-
-            self._clear_projected_grid_caches()
-
-            grid_cache_invalidated = True
-
-            if benchmark_recorder is not None:
-
-                benchmark_recorder.stop_section(benchmark_stage_token, metadata={"projected_grid": True})
-
         benchmark_stage_token = benchmark_recorder.start_section("time_simulation.coordinate_sync") if benchmark_recorder is not None else None
         self._sync_horizon_transform_matrices()
 
@@ -6731,6 +7155,40 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         if benchmark_recorder is not None:
 
             benchmark_recorder.stop_section(benchmark_stage_token)
+
+        grid_cache_invalidated = False
+
+        if self._show_equatorial_grid and self._equatorial_projected_grid_cache is not None:
+
+            cached_entry = self._equatorial_projected_grid_cache
+            rect_key = cached_entry.key[1] if len(cached_entry.key) > 1 else None
+            if isinstance(rect_key, tuple) and len(rect_key) == 4:
+                cached_rect = QRectF(float(rect_key[0]), float(rect_key[1]), float(rect_key[2]), float(rect_key[3]))
+                field_height = self._field_height_deg(cached_rect)
+                ra_step = self._grid_axis_step(self._field_width_deg)
+                dec_step = self._grid_axis_step(field_height)
+                expected_key = self._equatorial_projected_grid_cache_key(
+                    cached_rect,
+                    field_height,
+                    self._GRID_PROJECTION_MARGIN,
+                    ra_step,
+                    dec_step,
+                )
+                should_invalidate = cached_entry.key != expected_key
+            else:
+                should_invalidate = True
+
+            if should_invalidate:
+
+                benchmark_stage_token = benchmark_recorder.start_section("time_simulation.cache_invalidation", metadata={"cache": "equatorial_projected_grid"}) if benchmark_recorder is not None else None
+
+                self._clear_equatorial_projected_grid_cache()
+
+                grid_cache_invalidated = True
+
+                if benchmark_recorder is not None:
+
+                    benchmark_recorder.stop_section(benchmark_stage_token, metadata={"projected_grid": True})
 
         benchmark_stage_token = benchmark_recorder.start_section("time_simulation.repaint_schedule") if benchmark_recorder is not None else None
         self.update()
@@ -7010,6 +7468,12 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         self._milky_way_tile_metadata_cache_value = None
 
+        tile_metadata_entries = getattr(self, "_milky_way_tile_metadata_cache_entries", None)
+
+        if isinstance(tile_metadata_entries, OrderedDict):
+
+            tile_metadata_entries.clear()
+
         self._milky_way_manifest_generation_identity_cache_probe = None
 
         self._milky_way_manifest_generation_identity_cache_value = None
@@ -7203,7 +7667,32 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
             self.update()
 
+    def _milky_way_tile_debug_snapshot_eager_enabled(self) -> bool:
+
+        return bool(
+            getattr(self, "_sky_view_gl_milky_way_dev_panel", False)
+            or getattr(self, "_sky_view_gl_milky_way_tile_debug", False)
+            or getattr(self, "_sky_view_gl_milky_way_tile_debug_missing", False)
+            or getattr(self, "_sky_view_gl_milky_way_diagnostic_capture_request", None) is not None
+            or getattr(self, "_sky_view_gl_milky_way_debug_render_mode", "normal") != "normal"
+            or getattr(self, "_sky_view_gl_milky_way_debug_output_mode", "final") != "final"
+            or getattr(self, "_sky_view_gl_milky_way_debug_uv", False)
+            or getattr(self, "_sky_view_gl_milky_way_tile_renderer", "shader") == "projected_mesh_debug"
+        )
+
     def milky_way_tile_debug_snapshot(self) -> dict[str, object]:
+
+        if getattr(self, "_sky_view_gl_milky_way_tile_debug_snapshot_dirty", False):
+
+            snapshot_scene = getattr(self, "_sky_view_gl_milky_way_last_snapshot_scene", None)
+
+            snapshot_tile_requests = getattr(self, "_sky_view_gl_milky_way_last_snapshot_tile_requests", ())
+
+            if snapshot_scene is not None:
+
+                self._build_milky_way_tile_debug_snapshot(snapshot_scene, snapshot_tile_requests)
+
+            self._sky_view_gl_milky_way_tile_debug_snapshot_dirty = False
 
         return json.loads(json.dumps(self._sky_view_gl_milky_way_last_tile_debug_snapshot))
 
@@ -7534,19 +8023,21 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         resolved_mode = str(render_mode or "full").strip().casefold().replace("-", "_").replace(" ", "_")
 
-        if resolved_mode in {"basic", "basic_milky_way", "simple", "single", "single_texture"}:
-
-            return "basic"
-
-        if resolved_mode in {"full", "fully", "full_texture", "fully_milky_way", "diffuse", "diffuse_milky_way"}:
-
-            return "full"
-
-        if resolved_mode in {"advanced_high_detail", "high_detail", "high_detail_milky_way", "inspection", "advanced_32k", "32k"}:
+        if resolved_mode in {
+            "advanced_high_detail",
+            "high_detail",
+            "high_detail_milky_way",
+            "inspection",
+            "advanced_32k",
+            "32k",
+            "advanced",
+            "advanced_milky_way",
+            "tiled",
+        }:
 
             return "advanced_high_detail"
 
-        return "advanced"
+        return "full"
 
     def set_milky_way_render_mode(self, render_mode: str) -> None:
 
@@ -7840,6 +8331,54 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
     def custom_sky_overlay_entries(self) -> tuple[LoadedSkyAtlasCustomOverlay, ...]:
 
         return tuple(self._custom_sky_overlay_entries)
+
+    def _draw_deep_sky_images(self, painter: QPainter, scene: _SkyViewRenderScene) -> None:
+        for asset, obj in self._deep_sky_image_objects.items():
+            self._draw_deep_sky_image(painter, scene, obj, asset)
+
+    def _draw_deep_sky_image(self, painter: QPainter, scene: _SkyViewRenderScene,
+                            obj: SkyAtlasObject, asset: DeepSkyImage) -> None:
+        # Reduce extended photographic detail as the field of view widens.
+        zoom = min(1.0, 15.0 / scene.field_width_deg)
+        opacity = zoom * self._visibility_alpha(obj) * self._sunlight.night_fraction
+        opacity *= 10 ** (-0.4 * max(0.0, self._skyglow_magnitude_loss()))
+        if opacity < 0.004:
+            return
+
+        directions = [self._equatorial_to_horizon_vector(ra, dec) for ra, dec in asset.corners]
+        # A quad cannot cross the azimuthal projection's antipodal singularity.
+        if any(self._vector_dot(direction, scene.camera_forward) < -0.998 for direction in directions):
+            return
+        project = self._make_horizon_unclipped_projector(scene.viewport_rect, assume_normalized=True)
+        points = [project(direction) for direction in directions]
+        if any(point is None for point in points):
+            return
+        target = QPolygonF([QPointF(*point) for point in points])
+        if not target.boundingRect().intersects(scene.viewport_rect):
+            return
+        image = self._deep_sky_textures.get(asset.filename)
+        if image is None:
+            path = Path(__file__).resolve().parents[1] / "data" / asset.filename
+            image = QImage(str(path)).convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+            self._deep_sky_textures[asset.filename] = image
+        if image.isNull():
+            return
+        source = QRectF(0, 0, *asset.frame_size) if asset.frame_size else QRectF(image.rect())
+        transform = self._custom_sky_overlay_quad_transform(
+            (source.topLeft(), source.topRight(), source.bottomRight(), source.bottomLeft()), target)
+        if transform is None:
+            return
+        painter.save()
+        painter.setTransform(transform, combine=True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+        painter.setOpacity(opacity)
+        if asset.patches:
+            for destination, region in asset.patches:
+                painter.drawImage(QRectF(*destination), image, QRectF(*region))
+        else:
+            painter.drawImage(source, image)
+        painter.restore()
 
     def _draw_custom_sky_overlay_layer(self, painter: QPainter, scene: _SkyViewRenderScene) -> None:
 
@@ -8272,9 +8811,6 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         )
 
     def paintGL(self) -> None:
-        if self._field_future is None or self._sky_view_interaction_state() == "stable":
-            self._paint_sky_frame()
-            return
         self._field_paint_idle.clear()
         try:
             self._paint_sky_frame()
@@ -8340,7 +8876,17 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         moon_token = benchmark_recorder.start_section("moon.ephemeris_state") if benchmark_recorder is not None else None
         moon_state = self._sample_render_moon(inner_rect)
         if self._tracking_selected and self._is_moon_sky_object(self._selected_object) and moon_state is not None:
-            self._aim_tracking_camera(self._horizon_vector_from_az_alt(moon_state.azimuth_deg, moon_state.altitude_deg))
+            moon_direction = self._horizon_vector_from_az_alt(moon_state.azimuth_deg, moon_state.altitude_deg)
+            if self._tracking_slewing:
+                target_fwd, target_up, target_right = self._reorthonormalized_camera_basis(
+                    moon_direction,
+                    self._camera_up_for_forward(moon_direction),
+                )
+                self._target_camera_forward = target_fwd
+                self._target_camera_up = target_up
+                self._target_camera_right = target_right
+            else:
+                self._aim_tracking_camera(moon_direction)
         if benchmark_recorder is not None:
             benchmark_recorder.stop_section(moon_token, metadata={"state_ready": moon_state is not None})
         self._moonlight = lunar_illumination(moon_state, self._sunlight.solar, self._bortle_class, self._atmosphere_enabled)
@@ -8599,7 +9145,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if (event.key() == Qt.Key.Key_Space and event.modifiers() == Qt.KeyboardModifier.NoModifier
                 and self._selected_object is not None):
-            self.set_tracking_selected(True)
+            self.set_tracking_selected(not self._tracking_selected)
             event.accept()
             return
         super().keyPressEvent(event)
@@ -8612,11 +9158,23 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
             return
 
+        if self._is_over_fov_rotate_handle(event.position()):
+            self._fov_handle_dragging = True
+            self._fov_handle_hovered = True
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self.update()
+            event.accept()
+            return
+
         self._drag_origin = event.pos()
 
         self._drag_center_anchor = None
 
+        self._tracking_slewing = False
+
         self._camera_animation_timer.stop()
+
+        self._camera_animation_last_wall_time = None
 
         self._sync_camera_targets_to_current()
 
@@ -8627,6 +9185,17 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         event.accept()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+
+        if self._fov_handle_dragging:
+            geom = self._fov_frame_geometry
+            if geom is not None:
+                angle = rotation_deg_from_canvas_point(geom, event.position())
+                if angle is not None:
+                    if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                        angle = normalize_rotation_deg(round(angle / 15.0) * 15.0)
+                    self.set_fov_rotation_deg(angle, animate=True, tau_seconds=0.022)
+            event.accept()
+            return
 
         if self._drag_origin is not None:
 
@@ -8645,6 +9214,20 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
             event.accept()
 
+            return
+
+        over_handle = self._is_over_fov_rotate_handle(event.position())
+        if over_handle != self._fov_handle_hovered:
+            self._fov_handle_hovered = over_handle
+            if over_handle:
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+            else:
+                self.unsetCursor()
+            self.update()
+        if over_handle:
+            if self._hovered_object is not None:
+                self._set_hovered_object(None)
+            event.accept()
             return
 
         # Suspend hover work during zoom settle / camera animation.
@@ -8666,11 +9249,27 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
     def leaveEvent(self, event: QEvent) -> None:
 
+        if self._fov_handle_hovered and not self._fov_handle_dragging:
+            self._fov_handle_hovered = False
+            self.unsetCursor()
+            self.update()
+
         self._set_hovered_object(None)
 
         super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+
+        if self._fov_handle_dragging and event.button() == Qt.MouseButton.LeftButton:
+            self._fov_handle_dragging = False
+            self._fov_handle_hovered = self._is_over_fov_rotate_handle(event.position())
+            if self._fov_handle_hovered:
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+            else:
+                self.unsetCursor()
+            self.update()
+            event.accept()
+            return
 
         if self._drag_origin is not None and event.button() == Qt.MouseButton.LeftButton:
 
@@ -8862,7 +9461,11 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         if not animate or not self.isVisible() or not self.isValid():
 
+            self._tracking_slewing = False
+
             self._camera_animation_timer.stop()
+
+            self._camera_animation_last_wall_time = None
 
             self._set_camera_state(resolved_center_ra_deg, resolved_center_dec_deg, resolved_field_width_deg)
 
@@ -8888,21 +9491,78 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         if not self._camera_animation_timer.isActive():
 
+            self._camera_animation_last_wall_time = None
+
             self._camera_animation_timer.start()
 
         self._refresh_cached_star_field(prefetch_only=True)
 
+    def _slerp_unit_vectors(
+        self,
+        start: tuple[float, float, float],
+        end: tuple[float, float, float],
+        factor: float,
+    ) -> tuple[float, float, float]:
+        t = max(0.0, min(1.0, float(factor)))
+        a = self._vector_normalize(start)
+        b = self._vector_normalize(end)
+        dot = max(-1.0, min(1.0, self._vector_dot(a, b)))
+        if dot > 0.999999:
+            return self._vector_normalize(self._vector_lerp(a, b, t))
+        if dot < -0.999999:
+            ref = (0.0, 0.0, 1.0) if abs(a[2]) < 0.9 else (1.0, 0.0, 0.0)
+            axis = self._vector_normalize(self._vector_cross(a, ref))
+            theta = math.pi * t
+            return self._vector_normalize(
+                (
+                    a[0] * math.cos(theta) + axis[0] * math.sin(theta),
+                    a[1] * math.cos(theta) + axis[1] * math.sin(theta),
+                    a[2] * math.cos(theta) + axis[2] * math.sin(theta),
+                )
+            )
+        omega = math.acos(dot)
+        sin_omega = math.sin(omega)
+        wa = math.sin((1.0 - t) * omega) / sin_omega
+        wb = math.sin(t * omega) / sin_omega
+        return self._vector_normalize(
+            (
+                a[0] * wa + b[0] * wb,
+                a[1] * wa + b[1] * wb,
+                a[2] * wa + b[2] * wb,
+            )
+        )
+
     def _advance_camera_animation(self) -> None:
 
+        now = perf_counter()
+        last = self._camera_animation_last_wall_time
+        dt = 0.016 if last is None else max(0.008, min(0.05, now - last))
+        self._camera_animation_last_wall_time = now
+
+        if self._tracking_selected and self._tracking_slewing and self._selected_object is not None:
+            live_dir = self._tracking_target_direction(self._selected_object)
+            target_fwd, target_up, target_right = self._reorthonormalized_camera_basis(
+                live_dir,
+                self._camera_up_for_forward(live_dir),
+            )
+            self._target_camera_forward = target_fwd
+            self._target_camera_up = target_up
+            self._target_camera_right = target_right
 
         angular_delta_deg = math.degrees(self._vector_angle(self._camera_forward, self._target_camera_forward))
 
         field_width_delta_deg = self._target_field_width_deg - self._field_width_deg
 
+        # Scale settle tolerance with FOV so deep-zoom slews land sub-pixel cleanly without a final snap.
+        angle_eps = min(0.01, max(1.0e-4, self._field_width_deg * 0.0008))
+        fov_eps = min(0.01, max(1.0e-4, self._field_width_deg * 0.0008))
+
         if (
-            angular_delta_deg <= 0.02
-            and abs(field_width_delta_deg) <= 0.02
+            angular_delta_deg <= angle_eps
+            and abs(field_width_delta_deg) <= fov_eps
         ):
+
+            self._tracking_slewing = False
 
             self._set_camera_orientation_state(
                 self._target_camera_forward,
@@ -8913,15 +9573,22 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
             self._camera_animation_timer.stop()
 
+            self._camera_animation_last_wall_time = None
+
             self.update()
 
             return
 
-        interpolated_forward = self._vector_normalize(
-            self._vector_lerp(self._camera_forward, self._target_camera_forward, 0.22)
+        orient_alpha = 1.0 - math.exp(-dt / 0.115)
+        fov_alpha = 1.0 - math.exp(-dt / 0.075)
+
+        interpolated_forward = self._slerp_unit_vectors(
+            self._camera_forward,
+            self._target_camera_forward,
+            orient_alpha,
         )
 
-        interpolated_up = self._vector_lerp(self._camera_up, self._target_camera_up, 0.22)
+        interpolated_up = self._vector_lerp(self._camera_up, self._target_camera_up, orient_alpha)
 
         self._set_camera_orientation_state(
             interpolated_forward,
@@ -8929,7 +9596,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             self._blend_field_width_deg(
                 self._field_width_deg,
                 self._target_field_width_deg,
-                self._CAMERA_FOV_ANIMATION_BLEND,
+                fov_alpha,
             ),
             preserve_basis_orientation=True,
         )
@@ -9057,6 +9724,11 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             self._grid_annotation_bounds = ()
             if benchmark_recorder is not None:
                 benchmark_recorder.stop_section(benchmark_token, metadata=self._sky_view_benchmark_grid_metrics)
+            return
+        if self._try_draw_gpu_grids(painter, rect, benchmark_recorder):
+            if benchmark_recorder is not None:
+                metrics = getattr(self, "_sky_view_benchmark_grid_metrics", {})
+                benchmark_recorder.stop_section(benchmark_token, metadata=metrics if isinstance(metrics, dict) else None)
             return
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -9709,6 +10381,14 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         self._alt_az_projected_grid_cache = None
 
+    def _clear_equatorial_projected_grid_cache(self) -> None:
+
+        if BENCHMARK_ENABLED:
+
+            get_benchmark_recorder().mark_event("grid.cache_invalidate", metadata={"cache": "equatorial_projected_grid"})
+
+        self._equatorial_projected_grid_cache = None
+
     @staticmethod
     def _merge_benchmark_cache_status(current_status: str, new_status: str) -> str:
 
@@ -9781,6 +10461,17 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         dec_step: float,
     ) -> tuple[object, ...]:
 
+        deg_per_px = max(
+            1.0e-6,
+            min(
+                float(self._field_width_deg) / max(1.0, float(rect.width())),
+                float(field_height) / max(1.0, float(rect.height())),
+            ),
+        )
+        lst_quant_deg = max(1.0e-5, 0.15 * deg_per_px)
+        lst_deg = float(self._local_sidereal_time_deg(self._observation_time_utc, self._observer_longitude_deg))
+        lst_bucket = int(math.floor((lst_deg % 360.0) / lst_quant_deg))
+
         return (
             self._SKY_VIEW_GRID_PROJECTION_VERSION,
             self._projected_grid_rect_key(rect),
@@ -9790,9 +10481,8 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             float(projection_margin),
             tuple(float(value) for value in self._camera_forward),
             tuple(float(value) for value in self._camera_up),
-            float(self._center_ra_deg),
-            float(self._center_dec_deg),
-            tuple(tuple(float(value) for value in row) for row in self._equatorial_to_horizon_matrix),
+            round(float(self._observer_latitude_deg), 6),
+            lst_bucket,
             float(ra_step),
             float(dec_step),
         )
@@ -10373,6 +11063,277 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         return t_min <= t_max
 
+    def _get_vectorized_object_table(self, source_objects: Sequence[SkyAtlasObject]) -> VectorizedObjectTable:
+        key = id(source_objects)
+        cached = self._vectorized_object_table_cache.get(key)
+        if cached is not None and cached[0] is source_objects:
+            return cached[1]
+        objects_tuple = source_objects if isinstance(source_objects, tuple) else tuple(source_objects)
+        table = build_vectorized_object_table(objects_tuple)
+        if len(self._vectorized_object_table_cache) >= 4:
+            self._vectorized_object_table_cache.clear()
+        self._vectorized_object_table_cache[key] = (source_objects, table)  # type: ignore[assignment]
+        return table
+
+    def _collect_visible_objects_vectorized(
+        self,
+        rect: QRectF,
+        frame_state: _SkyViewCollectFrameState,
+        visible_objects_cache_key: tuple[object, ...],
+    ) -> list[_SkyVisibleObject]:
+        static_gpu_stars = self._static_gpu_star_projection_active()
+        source_objects = self._cpu_overlay_objects if static_gpu_stars else self._objects
+        table = self._get_vectorized_object_table(source_objects)
+        objects = table.objects
+        total_count = len(objects)
+
+        visible_objects: list[_SkyVisibleObject] = []
+        self._visible_object_pool_index = 1 - int(self._visible_object_pool_index)
+        visible_object_pool = self._visible_object_pools[self._visible_object_pool_index]
+
+        selected = self._selected_object
+        selected_is_solar = selected is not None and selected.catalog == "Solar System"
+        selected_included = False
+        appended_visible_count = 0
+
+        if total_count > 0 and frame_state.half_width_rad > 1.0e-9 and frame_state.half_height_rad > 1.0e-9:
+            cutoff = float(frame_state.magnitude_scan_cutoff)
+            if table.is_sorted_by_magnitude:
+                cut = int(np.searchsorted(table.magnitudes, cutoff, side="right"))
+            else:
+                cut = total_count
+
+            unmeasured_tail = (
+                table.unmeasured_non_star_indices[table.unmeasured_non_star_indices >= cut]
+                if (cut < total_count and table.unmeasured_non_star_indices.size > 0)
+                else np.empty((0,), dtype=np.intp)
+            )
+            if unmeasured_tail.size > 0:
+                if cut > 0:
+                    cand_idx = np.concatenate((np.arange(cut, dtype=np.intp), unmeasured_tail))
+                else:
+                    cand_idx = unmeasured_tail
+                vecs = table.unit_vectors[cand_idx]
+                mags = table.magnitudes[cand_idx]
+                has_mag = table.has_magnitude[cand_idx]
+                is_star = table.is_star[cand_idx]
+            elif cut > 0:
+                cand_idx = np.arange(cut, dtype=np.intp)
+                vecs = table.unit_vectors[:cut]
+                mags = table.magnitudes[:cut]
+                has_mag = table.has_magnitude[:cut]
+                is_star = table.is_star[:cut]
+            else:
+                cand_idx = np.empty((0,), dtype=np.intp)
+                vecs = table.unit_vectors[:0]
+                mags = table.magnitudes[:0]
+                has_mag = table.has_magnitude[:0]
+                is_star = table.is_star[:0]
+
+            if cand_idx.size > 0 and not frame_state.rough_cull_disabled:
+                eq_fwd = np.asarray(frame_state.equatorial_camera_forward, dtype=np.float64)
+                dots = vecs @ eq_fwd
+                rough_mask = dots >= frame_state.rough_cull_min_dot
+                if not np.all(rough_mask):
+                    cand_idx = cand_idx[rough_mask]
+                    vecs = vecs[rough_mask]
+                    mags = mags[rough_mask]
+                    has_mag = has_mag[rough_mask]
+                    is_star = is_star[rough_mask]
+
+            if cand_idx.size > 0:
+                # Vectorized visibility alpha matching _visibility_alpha_for_magnitude_with_frame_state.
+                alphas = np.zeros(cand_idx.size, dtype=np.float64)
+                if np.any(is_star):
+                    sm = mags[is_star]
+                    norm = np.clip((sm - 0.25) / 2.75, 0.0, 1.0)
+                    rel = np.clip((sm - 3.6) / 1.8, 0.0, 1.0)
+                    layer_off = 0.35 * (norm * norm * (3.0 - 2.0 * norm)) * (1.0 - 0.6 * (rel * rel * (3.0 - 2.0 * rel)))
+                    eff_limit = frame_state.star_visible_magnitude_limit - layer_off
+                    raw_s = np.clip(
+                        (eff_limit + STAR_VISIBILITY_FADE_WINDOW_MAG - sm) / (STAR_VISIBILITY_FADE_WINDOW_MAG * 2.0),
+                        0.0,
+                        1.0,
+                    )
+                    alphas[is_star] = raw_s * raw_s * (3.0 - 2.0 * raw_s)
+
+                finite_non_star = (~is_star) & has_mag
+                if np.any(finite_non_star):
+                    dm = mags[finite_non_star]
+                    raw_d = np.clip((frame_state.object_visible_magnitude_limit + 0.7 - dm) / 1.4, 0.0, 1.0)
+                    alphas[finite_non_star] = raw_d * raw_d * (3.0 - 2.0 * raw_d)
+
+                unmeasured_non_star = (~is_star) & (~has_mag)
+                if np.any(unmeasured_non_star):
+                    zoom_alpha = min(1.0, max(0.0, (120.0 - self._field_width_deg) / 30.0))
+                    if zoom_alpha > 0.0:
+                        skyglow = min(1.0, max(0.0, self._skyglow_magnitude_loss() + self._sunlight.magnitude_loss) / 1.8)
+                        width_factor = min(1.0, max(0.0, (120.0 * (1.0 - skyglow) - self._field_width_deg) / 30.0))
+                        dso_alpha = width_factor * (1.0 - self._smoothstep(skyglow))
+                        is_dso_cat = table.is_dso_catalog[cand_idx]
+                        alphas[unmeasured_non_star & is_dso_cat] = dso_alpha
+                        alphas[unmeasured_non_star & (~is_dso_cat)] = zoom_alpha
+
+                if self._field_fade_offsets or self._field_fade_all_zero_set:
+                    fade_offsets = self._field_fade_offsets
+                    fade_all_zero = self._field_fade_all_zero_set
+                    fade_progress = self._field_fade_progress
+                    p_zero = min(1.0, fade_progress)
+                    zero_factor = p_zero * p_zero * (3.0 - 2.0 * p_zero)
+                    for local_pos in range(cand_idx.size):
+                        obj = objects[int(cand_idx[local_pos])]
+                        if fade_all_zero and obj in fade_all_zero:
+                            alphas[local_pos] *= zero_factor
+                        elif fade_offsets:
+                            offset = fade_offsets.get(obj)
+                            if offset is not None:
+                                p = min(1.0, offset + fade_progress)
+                                alphas[local_pos] *= p * p * (3.0 - 2.0 * p)
+
+                alpha_mask = alphas > 0.01
+                if np.any(alpha_mask):
+                    cand_idx = cand_idx[alpha_mask]
+                    vecs = vecs[alpha_mask]
+                    mags = mags[alpha_mask]
+                    is_star = is_star[alpha_mask]
+                    alphas = alphas[alpha_mask]
+
+                    e2h = np.asarray(self._equatorial_to_horizon_matrix, dtype=np.float64)
+                    hvecs = vecs @ e2h.T
+                    hz = np.clip(hvecs[:, 2], -1.0, 1.0)
+
+                    if self._show_ground:
+                        # sin(-0.9 deg) = -0.015707317311820675
+                        ground_mask = hz >= -0.015707317311820675
+                        if not np.all(ground_mask):
+                            cand_idx = cand_idx[ground_mask]
+                            hvecs = hvecs[ground_mask]
+                            hz = hz[ground_mask]
+                            mags = mags[ground_mask]
+                            is_star = is_star[ground_mask]
+                            alphas = alphas[ground_mask]
+
+                    if cand_idx.size > 0:
+                        cam_fwd = np.asarray(frame_state.camera_forward, dtype=np.float64)
+                        cam_rgt = np.asarray(frame_state.camera_right, dtype=np.float64)
+                        cam_up = np.asarray(frame_state.camera_up, dtype=np.float64)
+                        cf = np.clip(hvecs @ cam_fwd, -1.0, 1.0)
+                        cr = hvecs @ cam_rgt
+                        cu = hvecs @ cam_up
+                        sin_d = np.hypot(cr, cu)
+                        ang = np.arctan2(sin_d, cf)
+                        safe_sin = np.where(sin_d > 1.0e-9, sin_d, 1.0)
+                        scale = np.where(sin_d > 1.0e-9, ang / safe_sin, 1.0)
+                        x_norm = (scale * cr) / frame_state.half_width_rad
+                        y_norm = (scale * cu) / frame_state.half_height_rad
+                        margin = frame_state.projection_normalized_margin
+                        proj_mask = (ang <= math.pi) & (np.abs(x_norm) <= margin) & (np.abs(y_norm) <= margin)
+
+                        if np.any(proj_mask):
+                            cand_idx = cand_idx[proj_mask]
+                            x_norm = x_norm[proj_mask]
+                            y_norm = y_norm[proj_mask]
+                            hz = hz[proj_mask]
+                            mags = mags[proj_mask]
+                            is_star = is_star[proj_mask]
+                            alphas = alphas[proj_mask]
+
+                            # Enforce visible_star_budget in sorted magnitude order.
+                            budget = frame_state.visible_star_budget
+                            if np.any(is_star) and int(np.count_nonzero(is_star)) > budget:
+                                star_cum = np.cumsum(is_star)
+                                keep_budget = (~is_star) | (star_cum <= budget)
+                                cand_idx = cand_idx[keep_budget]
+                                x_norm = x_norm[keep_budget]
+                                y_norm = y_norm[keep_budget]
+                                hz = hz[keep_budget]
+                                mags = mags[keep_budget]
+                                is_star = is_star[keep_budget]
+                                alphas = alphas[keep_budget]
+
+                            xs = frame_state.center_x + x_norm * frame_state.half_rect_width
+                            ys = frame_state.center_y - y_norm * frame_state.half_rect_height
+                            alts = np.degrees(np.arcsin(hz))
+
+                            pool_len = len(visible_object_pool)
+                            for obj_i, xv, yv, av, mv, altv, star_flag in zip(
+                                cand_idx.tolist(),
+                                xs.tolist(),
+                                ys.tolist(),
+                                alphas.tolist(),
+                                mags.tolist(),
+                                alts.tolist(),
+                                is_star.tolist(),
+                            ):
+                                sky_object = objects[obj_i]
+                                if selected is not None and (
+                                    sky_object is selected or (selected_is_solar and sky_object == selected)
+                                ):
+                                    av = 1.0
+                                    selected_included = True
+                                if appended_visible_count < pool_len:
+                                    visible_object = visible_object_pool[appended_visible_count]
+                                    visible_object.update(sky_object, xv, yv, av, mv, altv, is_star=star_flag)
+                                else:
+                                    visible_object = _SkyVisibleObject(
+                                        sky_object=sky_object,
+                                        x=xv,
+                                        y=yv,
+                                        visibility_alpha=av,
+                                        magnitude=mv,
+                                        altitude_deg=altv,
+                                    )
+                                    visible_object_pool.append(visible_object)
+                                    pool_len += 1
+                                visible_objects.append(visible_object)
+                                appended_visible_count += 1
+
+        if selected is not None and not selected_included:
+            selected_horizon_vector = self._vector_normalize(
+                self._equatorial_to_horizon_vector(selected.ra_deg, selected.dec_deg)
+            )
+            projected = self._project_normalized_horizon_vector_to_rect_with_frame_state(
+                selected_horizon_vector,
+                frame_state,
+            )
+            if projected is not None:
+                x, y = projected
+                magnitude = self._magnitude_sort_key(selected.magnitude)
+                altitude_deg = math.degrees(math.asin(max(-1.0, min(1.0, selected_horizon_vector[2]))))
+                if appended_visible_count < len(visible_object_pool):
+                    visible_object = visible_object_pool[appended_visible_count]
+                    visible_object.update(selected, x, y, 1.0, magnitude, altitude_deg)
+                else:
+                    visible_object = _SkyVisibleObject(
+                        sky_object=selected,
+                        x=x,
+                        y=y,
+                        visibility_alpha=1.0,
+                        magnitude=magnitude,
+                        altitude_deg=altitude_deg,
+                    )
+                    visible_object_pool.append(visible_object)
+                visible_objects.append(visible_object)
+                appended_visible_count += 1
+
+        self._visible_object_count = sum(1 for item in visible_objects if item.visibility_alpha >= 0.08)
+        self._visible_objects_cache_key = visible_objects_cache_key
+        self._visible_objects_cache_value = visible_objects
+        self._last_visible_reproject_key = (
+            id(visible_objects),
+            frame_state.camera_forward,
+            frame_state.camera_up,
+            frame_state.camera_right,
+            frame_state.half_width_rad,
+            frame_state.half_height_rad,
+            frame_state.center_x,
+            frame_state.center_y,
+            frame_state.half_rect_width,
+            frame_state.half_rect_height,
+            self._equatorial_to_horizon_matrix,
+        )
+        return visible_objects
+
     def _collect_visible_objects(self, rect: QRectF) -> list[_SkyVisibleObject]:
 
         visible_objects: list[_SkyVisibleObject] = []
@@ -10387,6 +11348,9 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         if not collect_detail_enabled and visible_objects_cache_key == self._visible_objects_cache_key:
 
             return self._reproject_cached_visible_objects(self._visible_objects_cache_value, frame_state)
+
+        if not collect_detail_enabled:
+            return self._collect_visible_objects_vectorized(rect, frame_state, visible_objects_cache_key)
 
         candidate_objects, candidate_detail = self._candidate_objects_for_current_view_with_detail(
             frame_state.field_height_deg,
@@ -10664,9 +11628,9 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             frame_state.camera_up,
             frame_state.camera_right,
             self._horizon_collect_cache_key(),
-            float(frame_state.star_visible_magnitude_limit),
+            round(float(frame_state.star_visible_magnitude_limit) * 50.0),
             self._field_fade_progress,
-            float(frame_state.object_visible_magnitude_limit),
+            round(float(frame_state.object_visible_magnitude_limit) * 50.0),
             int(frame_state.visible_star_budget),
             bool(self._show_ground),
             id(self._selected_object),
@@ -10775,6 +11739,8 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         return self._smoothstep(max(0.0, min(1.0, raw_alpha))) * self._star_arrival_alpha(sky_object)
 
     def _star_arrival_alpha(self, sky_object: SkyAtlasObject) -> float:
+        if self._field_fade_all_zero_set and sky_object in self._field_fade_all_zero_set:
+            return self._smoothstep(min(1.0, self._field_fade_progress))
         if not self._field_fade_offsets:
             return 1.0
         progress = self._field_fade_offsets.get(sky_object, 1.0) + self._field_fade_progress
@@ -11078,6 +12044,13 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         interaction_busy = self._sky_view_interaction_state() != "stable"
 
+        moon_focus_active = self._moon_focus_zoom_fraction() > 0.0
+
+        selected = self._selected_object
+        hovered = None if self._clean_field_capture_active else self._hovered_object
+        selected_is_solar = selected is not None and selected.catalog == "Solar System"
+        hovered_is_solar = hovered is not None and hovered.catalog == "Solar System"
+
         for visible_object in reversed(visible_objects):
 
             sky_object = visible_object.sky_object
@@ -11090,19 +12063,33 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
             magnitude = visible_object.magnitude
 
-            visibility_alpha, _background_size_scale = self._moon_focus_background_presentation(sky_object, visibility_alpha, magnitude)
+            if moon_focus_active:
+                visibility_alpha, _background_size_scale = self._moon_focus_background_presentation(
+                    sky_object, visibility_alpha, magnitude
+                )
+            elif visibility_alpha < 0.0:
+                visibility_alpha = 0.0
+            elif visibility_alpha > 1.0:
+                visibility_alpha = 1.0
 
-            is_star = sky_object.object_type.casefold() == "star"
+            is_star = visible_object.is_star
 
             if visibility_alpha <= 0.015 and is_star:
 
                 continue
 
+            is_selected = selected is not None and (
+                sky_object is selected or (selected_is_solar and sky_object == selected)
+            )
+            is_hovered = (not interaction_busy) and hovered is not None and (
+                sky_object is hovered or (hovered_is_solar and sky_object == hovered)
+            )
+
             if use_unified_stars and is_star:
 
                 needs_overlay = (
-                    sky_object == self._selected_object
-                    or (not interaction_busy and sky_object == self._hovered_object)
+                    is_selected
+                    or is_hovered
                     or (
                         sky_object.label_visible
                         and self._should_label_object(sky_object)
@@ -11117,8 +12104,8 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
             if (
                 self._should_draw_fast_star(sky_object, magnitude)
-                and sky_object != self._selected_object
-                and sky_object != self._hovered_object
+                and not is_selected
+                and not is_hovered
             ):
 
                 visibility_alpha *= self._atmospheric_extinction_alpha(visible_object.altitude_deg)
@@ -11208,7 +12195,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         non_star_objects = [
             visible_object
             for visible_object in rich_objects
-            if visible_object.sky_object.object_type.casefold() != "star"
+            if not visible_object.is_star
         ]
 
         if not non_star_objects:
@@ -11218,10 +12205,22 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         viewport = QRectF(self.rect()) if rect is None else QRectF(rect)
 
         markers: list[GpuMarkerDraw] = []
+        moon_zoom_t = self._moon_focus_zoom_fraction()
+        moon_extreme_t = self._moon_focus_extreme_zoom_fraction() if moon_zoom_t > 0.0 else 0.0
+        selected_object = self._selected_object
+        marker_colors = self._marker_colors
+        color_cache: dict[str, tuple[int, int, int]] = {}
 
         for visible_object in non_star_objects:
 
-            marker = self._gpu_marker_for_visible_object(visible_object)
+            marker = self._gpu_marker_for_visible_object(
+                visible_object,
+                moon_zoom_t=moon_zoom_t,
+                moon_extreme_t=moon_extreme_t,
+                selected_object=selected_object,
+                marker_colors=marker_colors,
+                color_cache=color_cache,
+            )
 
             if marker is not None:
 
@@ -11250,15 +12249,39 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             self._marker_colors = colors
             self.update()
 
-    def _gpu_marker_for_visible_object(self, visible_object: _SkyVisibleObject) -> GpuMarkerDraw | None:
+    def _gpu_marker_for_visible_object(
+        self,
+        visible_object: _SkyVisibleObject,
+        *,
+        moon_zoom_t: float | None = None,
+        moon_extreme_t: float | None = None,
+        selected_object: SkyAtlasObject | None = None,
+        marker_colors: dict[str, str] | None = None,
+        color_cache: dict[str, tuple[int, int, int]] | None = None,
+    ) -> GpuMarkerDraw | None:
 
         sky_object = visible_object.sky_object
 
-        visibility_alpha, background_size_scale = self._moon_focus_background_presentation(
-            sky_object,
-            visible_object.visibility_alpha,
-            visible_object.magnitude,
-        )
+        if moon_zoom_t is None:
+            visibility_alpha, background_size_scale = self._moon_focus_background_presentation(
+                sky_object,
+                visible_object.visibility_alpha,
+                visible_object.magnitude,
+            )
+        elif moon_zoom_t <= 0.0 or sky_object == selected_object or self._is_moon_sky_object(sky_object):
+            visibility_alpha = max(0.0, min(1.0, float(visible_object.visibility_alpha)))
+            background_size_scale = 1.0
+        else:
+            visibility_alpha = max(0.0, min(1.0, float(visible_object.visibility_alpha)))
+            alpha_scale = 1.0 - moon_zoom_t * 0.82
+            background_size_scale = 1.0 - moon_zoom_t * 0.42
+            ext_t = 0.0 if moon_extreme_t is None else moon_extreme_t
+            if ext_t > 0.0:
+                alpha_scale *= 1.0 - ext_t * 0.9
+                background_size_scale *= 1.0 - ext_t * 0.58
+                if ext_t >= 0.82 and not sky_object.searchable:
+                    alpha_scale = 0.0
+            visibility_alpha = max(0.0, min(1.0, visibility_alpha * alpha_scale))
 
         if visibility_alpha <= 0.01:
 
@@ -11269,15 +12292,22 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         if shape != MarkerShape.CIRCLE:
             radius = max(radius, 8.0 * background_size_scale)
 
-        object_color = QColor(sky_atlas_marker_color(sky_object, self._marker_colors))
-
-        edge_color = QColor(object_color)
-
-        edge_color.setAlpha(round(180.0 * visibility_alpha))
-
-        fill_color = QColor(object_color)
-
-        fill_color.setAlpha(round(58.0 * visibility_alpha))
+        color_hex = sky_atlas_marker_color(sky_object, self._marker_colors if marker_colors is None else marker_colors)
+        if color_cache is not None:
+            rgb = color_cache.get(color_hex)
+            if rgb is None:
+                qc = QColor(color_hex)
+                rgb = (qc.red(), qc.green(), qc.blue())
+                color_cache[color_hex] = rgb
+            r, g, b = rgb
+            edge_color = QColor(r, g, b, round(180.0 * visibility_alpha))
+            fill_color = QColor(r, g, b, round(58.0 * visibility_alpha))
+        else:
+            object_color = QColor(color_hex)
+            edge_color = QColor(object_color)
+            edge_color.setAlpha(round(180.0 * visibility_alpha))
+            fill_color = QColor(object_color)
+            fill_color.setAlpha(round(58.0 * visibility_alpha))
 
         return GpuMarkerDraw(
             x=float(visible_object.x),
@@ -11288,6 +12318,78 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             stroke=max(1.0, min(2.2, radius * 0.16)),
             shape=shape,
         )
+
+    @property
+    def _last_projected_objects(self) -> list[tuple[float, float, float, SkyAtlasObject]]:
+        if self._pending_hit_targets_dirty:
+            self._materialize_pending_hit_targets()
+        return self._last_projected_objects_storage
+
+    @_last_projected_objects.setter
+    def _last_projected_objects(self, value: list[tuple[float, float, float, SkyAtlasObject]]) -> None:
+        self._pending_hit_targets_dirty = False
+        self._pending_hit_targets_rich = []
+        self._pending_hit_targets_all = None
+        self._pending_hit_targets_rich_ids = set()
+        self._last_projected_objects_storage = value
+
+    def _materialize_pending_hit_targets(self) -> None:
+        if not self._pending_hit_targets_dirty:
+            return
+        self._pending_hit_targets_dirty = False
+        rich_entries = self._pending_hit_targets_rich
+        all_visible_objects = self._pending_hit_targets_all
+        rich_object_ids = self._pending_hit_targets_rich_ids
+        self._pending_hit_targets_rich = []
+        self._pending_hit_targets_all = None
+        self._pending_hit_targets_rich_ids = set()
+
+        projected = list(rich_entries)
+        hit_grid = self._star_hit_grid
+        hit_grid.clear()
+        for x, y, hit_radius, sky_object in rich_entries:
+            hit_grid.insert(x, y, hit_radius, sky_object)
+
+        if all_visible_objects is not None:
+            for visible_object in all_visible_objects:
+                sky_object = visible_object.sky_object
+                if id(sky_object) in rich_object_ids or visible_object.visibility_alpha <= 0.015:
+                    continue
+                x = float(visible_object.x)
+                y = float(visible_object.y)
+                hit_radius = self._hit_radius_for_visible_object(visible_object)
+                projected.append((x, y, hit_radius, sky_object))
+                hit_grid.insert(x, y, hit_radius, sky_object)
+
+        self._last_projected_objects_storage = projected
+
+    def _collect_fast_path_avoid_rects(
+        self,
+        all_visible_objects: Sequence[_SkyVisibleObject],
+        *,
+        rich_object_ids: set[int],
+    ) -> list[tuple[float, float, float, float]]:
+        rects: list[tuple[float, float, float, float]] = []
+        compact_radius_fn = self._star_renderer.compact_radius_for_magnitude
+        for visible_object in all_visible_objects:
+            sky_object = visible_object.sky_object
+            if id(sky_object) in rich_object_ids or visible_object.visibility_alpha <= 0.015:
+                continue
+            if visible_object.is_star and visible_object.magnitude > 5.0:
+                continue
+            x = float(visible_object.x)
+            y = float(visible_object.y)
+            if visible_object.is_star:
+                compact_r = compact_radius_fn(visible_object.magnitude, visibility=visible_object.visibility_alpha)
+                if compact_r > 0.0:
+                    hit_radius = max(6.0, compact_r * 2.2 + 4.0)
+                else:
+                    hit_radius = self._hit_radius_for_visible_object(visible_object)
+            else:
+                hit_radius = self._hit_radius_for_visible_object(visible_object)
+            pad = hit_radius + 2.0
+            rects.append((x - pad, y - pad, x + pad, y + pad))
+        return rects
 
     def _draw_object_overlays(
         self,
@@ -11349,19 +12451,21 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         reuse_cached_labels = (
             not interaction_busy
+            and not self._clean_field_capture_active
             and label_cache_key == self._cached_overlay_label_key
             and self._cached_overlay_label_draw_list is not None
         )
 
+        rich_hit_entries: list[tuple[float, float, float, SkyAtlasObject]] = []
+
         if interaction_busy:
+
+            if self._pending_hit_targets_dirty:
+                self._materialize_pending_hit_targets()
 
             self._deferred_hit_grid_dirty = True
 
         elif not reuse_cached_labels:
-
-            self._last_projected_objects = []
-
-            self._star_hit_grid.clear()
 
             self._deferred_hit_grid_dirty = False
 
@@ -11407,7 +12511,11 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             painter.setClipPath(ground_geometry.sky_clip_path)
 
         selected = self._selected_object
-        solar_selected = selected is not None and selected.catalog == "Solar System" and selected.name == "Sun"
+        hovered = None if self._clean_field_capture_active else self._hovered_object
+        selected_is_solar = selected is not None and selected.catalog == "Solar System"
+        hovered_is_solar = hovered is not None and hovered.catalog == "Solar System"
+        moon_focus_active = self._moon_focus_zoom_fraction() > 0.0
+        solar_selected = selected_is_solar and selected.name == "Sun"
         if solar_selected:
             center = self._make_horizon_unclipped_projector(rect)(self._sun.direction)
             if center is not None:
@@ -11433,7 +12541,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
             magnitude = visible_object.magnitude
 
-            is_star = sky_object.object_type.casefold() == "star"
+            is_star = visible_object.is_star
 
             use_extended_moon_overlay = self._should_use_extended_moon_overlay(sky_object, rect)
 
@@ -11470,7 +12578,13 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
             else:
 
-                visibility_alpha, background_size_scale = self._moon_focus_background_presentation(sky_object, visibility_alpha, magnitude)
+                if moon_focus_active:
+                    visibility_alpha, background_size_scale = self._moon_focus_background_presentation(
+                        sky_object, visibility_alpha, magnitude
+                    )
+                else:
+                    visibility_alpha = max(0.0, min(1.0, float(visibility_alpha)))
+                    background_size_scale = 1.0
 
                 if visibility_alpha <= 0.01:
 
@@ -11488,20 +12602,25 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
                     hit_radius = max(hit_radius, moon_disc_geometry[2])
 
-            object_label_avoid_bounds[sky_object] = QRectF(
-                x - hit_radius - 2.0,
-                y - hit_radius - 2.0,
-                (hit_radius + 2.0) * 2.0,
-                (hit_radius + 2.0) * 2.0,
-            )
+            if not reuse_cached_labels:
+                object_label_avoid_bounds[sky_object] = QRectF(
+                    x - hit_radius - 2.0,
+                    y - hit_radius - 2.0,
+                    (hit_radius + 2.0) * 2.0,
+                    (hit_radius + 2.0) * 2.0,
+                )
 
             if (not interaction_busy) and (not reuse_cached_labels):
+                rich_hit_entries.append((float(x), float(y), float(hit_radius), sky_object))
 
-                self._last_projected_objects.append((x, y, hit_radius, sky_object))
+            is_selected = selected is not None and (
+                sky_object is selected or (selected_is_solar and sky_object == selected)
+            )
+            is_hovered = (not interaction_busy) and hovered is not None and (
+                sky_object is hovered or (hovered_is_solar and sky_object == hovered)
+            )
 
-                self._star_hit_grid.insert(x, y, hit_radius, sky_object)
-
-            if sky_object == self._selected_object:
+            if is_selected:
 
                 if use_extended_moon_overlay:
 
@@ -11514,7 +12633,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
                     if selection_geometry is None:
                         selection_geometry = (x, y, hit_radius)
 
-            elif (not interaction_busy) and sky_object == self._hovered_object:
+            elif is_hovered:
 
                 if use_extended_moon_overlay:
 
@@ -11541,7 +12660,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
                 and not use_extended_moon_overlay
             ):
 
-                label_radius = hit_radius + (7.0 if sky_object == selected else 0.0)
+                label_radius = hit_radius + (7.0 if is_selected else 0.0)
                 label_candidate_call_seconds = add_label(sky_object, magnitude, label_radius, x, y, is_star)
 
             if timing_enabled:
@@ -11556,21 +12675,47 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         if selection_geometry is not None:
             self._draw_selection_crosshair(painter, *selection_geometry)
 
-        if all_visible_objects is not None and (not interaction_busy) and (not reuse_cached_labels):
+        if (not interaction_busy) and (not reuse_cached_labels):
+            self._pending_hit_targets_rich = rich_hit_entries
+            self._pending_hit_targets_all = all_visible_objects
+            self._pending_hit_targets_rich_ids = rich_object_ids
+            self._pending_hit_targets_dirty = True
 
-            self._register_fast_path_hit_targets(
-                painter,
+            # Handle rare case where selected or hovered object is a fast-path star not in rich_objects.
+            if all_visible_objects is not None and (
+                (selected is not None and not self._selection_crosshair_drawn)
+                or hovered is not None
+            ):
+                for visible_object in all_visible_objects:
+                    sky_object = visible_object.sky_object
+                    if id(sky_object) in rich_object_ids or visible_object.visibility_alpha <= 0.015:
+                        continue
+                    if selected is not None and (
+                        sky_object is selected or (selected_is_solar and sky_object == selected)
+                    ):
+                        if not self._selection_crosshair_drawn:
+                            hit_radius = self._hit_radius_for_visible_object(visible_object)
+                            self._draw_selection_crosshair(painter, float(visible_object.x), float(visible_object.y), hit_radius)
+                    elif hovered is not None and (
+                        sky_object is hovered or (hovered_is_solar and sky_object == hovered)
+                    ):
+                        hit_radius = self._hit_radius_for_visible_object(visible_object)
+                        overlay_markers.append(
+                            GpuMarkerDraw(
+                                x=float(visible_object.x),
+                                y=float(visible_object.y),
+                                radius=float(hit_radius + 1.0),
+                                fill=QColor(0, 0, 0, 0),
+                                edge=QColor(184, 208, 248, 138),
+                                stroke=1.2,
+                            )
+                        )
+
+        extra_avoid_rects: list[tuple[float, float, float, float]] = []
+        if (not reuse_cached_labels) and all_visible_objects is not None and label_candidates:
+            extra_avoid_rects = self._collect_fast_path_avoid_rects(
                 all_visible_objects,
                 rich_object_ids=rich_object_ids,
-                object_label_avoid_bounds=object_label_avoid_bounds,
-                overlay_markers=overlay_markers,
-            )
-
-        if interaction_busy and all_visible_objects is not None:
-            self._extend_fast_path_object_avoid_bounds(
-                all_visible_objects,
-                rich_object_ids=rich_object_ids,
-                object_label_avoid_bounds=object_label_avoid_bounds,
             )
 
         label_draw_start = perf_counter() if timing_enabled else 0.0
@@ -11596,6 +12741,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
                 label_candidates,
                 rect=rect,
                 object_avoid_bounds=object_label_avoid_bounds,
+                extra_avoid_rects=extra_avoid_rects,
             )
 
             if timing_enabled:
@@ -11636,6 +12782,8 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         painter.restore()
 
     def _draw_selection_crosshair(self, painter: QPainter, x: float, y: float, radius: float) -> None:
+        if self._clean_field_capture_active:
+            return
         extent = max(7.0, radius) + 17.0
         if not self._view_rect().intersects(QRectF(x - extent, y - extent, 2 * extent, 2 * extent)):
             return
@@ -11699,6 +12847,399 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         rect: QRectF,
     ) -> bool:
         return self._try_draw_gpu_overlay(painter, rect, labels=labels)
+
+    def _disable_gl_lines_for_session(self, error: object) -> None:
+        self._sky_view_gl_lines_disabled_for_session = True
+        if not self._sky_view_gl_lines_error_logged:
+            self._sky_view_gl_lines_error_logged = True
+            logging.getLogger(__name__).warning("Sky Atlas GPU line renderer disabled for this session: %s", error)
+
+    def _can_use_gpu_lines(self, painter: QPainter) -> bool:
+        if not self._sky_view_gl_lines_requested or self._sky_view_gl_lines_disabled_for_session:
+            return False
+        if self._gl_functions is None:
+            return False
+        engine = painter.paintEngine()
+        if engine is None or engine.type() != QPaintEngine.Type.OpenGL2:
+            return False
+        return True
+
+    def _sky_view_line_camera_uniforms(
+        self,
+        rect: QRectF,
+        *,
+        coordinate_system: str,
+        scene: object | None = None,
+    ) -> SkyViewLineCameraUniforms:
+        if scene is not None:
+            raw_forward = getattr(scene, "camera_forward", self._camera_forward)
+            raw_up = getattr(scene, "camera_up", self._camera_up)
+            field_width_deg = float(getattr(scene, "field_width_deg", self._field_width_deg))
+            field_height_deg = float(getattr(scene, "field_height_deg", self._field_height_deg(rect)))
+            dpr = max(1.0, float(getattr(scene, "device_pixel_ratio", self.devicePixelRatioF())))
+            e2h = getattr(scene, "equatorial_to_horizon_matrix", self._equatorial_to_horizon_matrix)
+            h2e = self._matrix_transpose(e2h)
+        else:
+            raw_forward = self._camera_forward
+            raw_up = self._camera_up
+            field_width_deg = float(self._field_width_deg)
+            field_height_deg = float(self._field_height_deg(rect))
+            dpr = max(1.0, float(self.devicePixelRatioF()))
+            h2e = self._horizon_to_equatorial_matrix
+
+        forward = self._vector_normalize(raw_forward)
+        up = self._orthonormalized_up(forward, raw_up)
+        right = self._camera_right_vector(forward, up)
+        if coordinate_system == "equatorial":
+            forward = self._vector_normalize(self._matrix_vector_multiply(h2e, forward))
+            up = self._vector_normalize(self._matrix_vector_multiply(h2e, up))
+            right = self._vector_normalize(self._matrix_vector_multiply(h2e, right))
+        return SkyViewLineCameraUniforms(
+            viewport_rect=QRectF(rect),
+            device_pixel_ratio=dpr,
+            cam_forward=forward,
+            cam_right=right,
+            cam_up=up,
+            half_horizontal_fov_rad=math.radians(max(1.0e-6, field_width_deg) * 0.5),
+            half_vertical_fov_rad=math.radians(max(1.0e-6, field_height_deg) * 0.5),
+        )
+
+    def _try_draw_gpu_line_batches(
+        self,
+        painter: QPainter,
+        batches: Sequence[SkyViewLineDrawBatch],
+    ) -> bool:
+        if not batches:
+            return True
+        if not self._can_use_gpu_lines(painter):
+            return False
+        if not self._gl_line_renderer.available:
+            functions = self._gl_functions
+            if functions is None:
+                return False
+            try:
+                if not self._gl_line_renderer.initialize(functions):
+                    self._disable_gl_lines_for_session(
+                        self._gl_line_renderer.disabled_reason or "initialize returned False"
+                    )
+                    return False
+            except Exception as exc:
+                self._gl_line_renderer.release()
+                self._disable_gl_lines_for_session(exc)
+                return False
+        native_painting_started = False
+        try:
+            painter.beginNativePainting()
+            native_painting_started = True
+            if self._gl_line_renderer.draw_batches(batches):
+                return True
+            self._disable_gl_lines_for_session(self._gl_line_renderer.metrics.fallback_reason or "draw returned False")
+            return False
+        except Exception as exc:
+            self._disable_gl_lines_for_session(exc)
+            return False
+        finally:
+            if native_painting_started:
+                try:
+                    painter.endNativePainting()
+                except Exception:
+                    pass
+
+    def _build_gpu_grid_batch(
+        self,
+        rect: QRectF,
+        field_height_deg: float,
+        lon_step: float,
+        lat_step: float,
+        camera: SkyViewLineCameraUniforms,
+        color: QColor,
+        min_front_dot: float,
+        max_segment_px: float,
+        *,
+        coordinate_system: str,
+    ) -> SkyViewLineDrawBatch:
+        fwd = camera.cam_forward
+        center_lat_deg = math.degrees(math.asin(max(-1.0, min(1.0, float(fwd[2])))))
+        if coordinate_system == "horizon":
+            center_lon_deg = math.degrees(math.atan2(float(fwd[0]), float(fwd[1]))) % 360.0
+        else:
+            center_lon_deg = math.degrees(math.atan2(float(fwd[1]), float(fwd[0]))) % 360.0
+        view_radius_deg = self._view_angular_radius_deg_for_field_height(
+            field_height_deg,
+            normalized_margin=self._GRID_PROJECTION_MARGIN,
+        )
+        visible_lon_radius = self._longitude_radius_for_latitude_cap(center_lat_deg, view_radius_deg)
+        eff_lon_step = (
+            max(float(lon_step), 10.0)
+            if (self._field_width_deg < 60.0 and visible_lon_radius >= 180.0)
+            else float(lon_step)
+        )
+
+        # Wide and medium views (>= 5 deg step) reuse a single cached full-sphere VBO with
+        # zero CPU rebuilds or GPU uploads during pan, rotation, or accelerated playback.
+        if eff_lon_step >= 5.0 and float(lat_step) >= 5.0:
+            pitch = 1.5 if min(eff_lon_step, float(lat_step)) >= 10.0 else 1.0
+            mesh_key: tuple[object, ...] = (
+                "grid-full-v1",
+                coordinate_system,
+                round(eff_lon_step, 6),
+                round(float(lat_step), 6),
+                round(pitch, 4),
+            )
+
+            def _build_full_sphere() -> np.ndarray:
+                lons = self._grid_values(0.0, 360.0, eff_lon_step, include_stop=False)
+                lats = self._grid_values(-90.0, 90.0, float(lat_step))
+                return build_spherical_grid_segments(
+                    lons,
+                    lats,
+                    lat_min_deg=-90.0,
+                    lat_max_deg=90.0,
+                    lon_min_deg=0.0,
+                    lon_max_deg=360.0,
+                    angular_pitch_deg=pitch,
+                    coordinate_system=coordinate_system,
+                )
+
+            provider: Callable[[], np.ndarray] = _build_full_sphere
+        else:
+            raw_pitch = max(0.001, min(1.5, self._field_width_deg / 24.0, field_height_deg / 18.0))
+            # Quantize pitch to true power-of-2 octaves so continuous zoom reuses cached VBO patches.
+            pitch = max(0.001, 2.0 ** math.floor(math.log2(raw_pitch)))
+            patch_spec = (
+                coordinate_system,
+                round(eff_lon_step, 6),
+                round(float(lat_step), 6),
+                round(pitch, 5),
+                visible_lon_radius >= 180.0,
+            )
+            cached_patch = self._gpu_grid_local_patch_cache.get(coordinate_system)
+            reused_mesh_key: tuple[object, ...] | None = None
+            if cached_patch is not None:
+                cached_spec, cached_center, max_travel_rad, cached_mesh_key = cached_patch
+                if cached_spec == patch_spec and self._vector_dot(cached_center, fwd) >= math.cos(max_travel_rad):
+                    if cached_mesh_key in self._gl_line_renderer.vbo_cache_keys:
+                        reused_mesh_key = cached_mesh_key
+            if reused_mesh_key is not None:
+                mesh_key = reused_mesh_key
+                provider = lambda: np.zeros((0, 2, 3), dtype=np.float32)
+            else:
+                self._gpu_grid_patch_generation += 1
+                mesh_key = ("grid-patch-v1", coordinate_system, self._gpu_grid_patch_generation)
+                patch_radius = min(180.0, view_radius_deg * 1.8 + max(eff_lon_step, float(lat_step)) * 2.0)
+                if visible_lon_radius < 180.0 and (abs(center_lat_deg) + patch_radius) >= 89.8:
+                    patch_radius = max(view_radius_deg, 89.8 - abs(center_lat_deg))
+                max_travel_deg = max(0.02, min(patch_radius - view_radius_deg, view_radius_deg * 0.65))
+                self._gpu_grid_local_patch_cache[coordinate_system] = (
+                    patch_spec,
+                    fwd,
+                    math.radians(max_travel_deg),
+                    mesh_key,
+                )
+
+                def _build_local_patch() -> np.ndarray:
+                    lat_min = max(-90.0, center_lat_deg - patch_radius)
+                    lat_max = min(90.0, center_lat_deg + patch_radius)
+                    patch_lon_radius = self._longitude_radius_for_latitude_cap(center_lat_deg, patch_radius)
+                    if visible_lon_radius >= 180.0 or patch_lon_radius >= 180.0:
+                        lons = self._grid_values(0.0, 360.0, max(eff_lon_step, 10.0), include_stop=False)
+                        lon_min, lon_max = 0.0, 360.0
+                    else:
+                        lons = self._wrapped_grid_values_around_center(
+                            center_lon_deg,
+                            min(180.0, patch_lon_radius + eff_lon_step * 2.0),
+                            eff_lon_step,
+                        )
+                        lon_min = center_lon_deg - patch_lon_radius
+                        lon_max = center_lon_deg + patch_lon_radius
+                    lats = self._linear_grid_values_around_center(
+                        -90.0,
+                        90.0,
+                        center_lat_deg,
+                        patch_radius + float(lat_step) * 2.0,
+                        float(lat_step),
+                    )
+                    return build_spherical_grid_segments(
+                        lons,
+                        lats,
+                        lat_min_deg=lat_min,
+                        lat_max_deg=lat_max,
+                        lon_min_deg=lon_min,
+                        lon_max_deg=lon_max,
+                        angular_pitch_deg=pitch,
+                        coordinate_system=coordinate_system,
+                    )
+
+                provider = _build_local_patch
+
+        return SkyViewLineDrawBatch(
+            mesh_key=mesh_key,
+            segments_provider=provider,
+            camera=camera,
+            style=SkyViewLineLayerStyle(
+                color=color,
+                width_px=1.0,
+                round_caps=False,
+                min_front_dot=min_front_dot,
+                max_segment_px=max_segment_px,
+            ),
+        )
+
+    def _cached_gpu_grid_annotations(
+        self,
+        rect: QRectF,
+        lon_step: float,
+        lat_step: float,
+        camera: SkyViewLineCameraUniforms,
+        *,
+        coordinate_system: str,
+    ) -> tuple[GridAnnotation, ...]:
+        cache_key = (
+            coordinate_system,
+            round(float(rect.left()), 2),
+            round(float(rect.top()), 2),
+            round(float(rect.width()), 2),
+            round(float(rect.height()), 2),
+            round(float(camera.half_horizontal_fov_rad), 7),
+            round(float(camera.half_vertical_fov_rad), 7),
+            round(float(lon_step), 6),
+            round(float(lat_step), 6),
+            *(round(float(c), 6) for c in camera.cam_forward),
+            *(round(float(c), 6) for c in camera.cam_right),
+            *(round(float(c), 6) for c in camera.cam_up),
+        )
+        cached = self._gpu_grid_annotation_cache.get(coordinate_system)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
+        if coordinate_system == "horizon":
+            lon_values = self._horizon_grid_azimuth_values(rect, lon_step)
+            lat_values = self._horizon_grid_altitude_values(rect, lat_step)
+            lon_axis, lat_axis = "Az", "Alt"
+        else:
+            lon_values = self._equatorial_grid_ra_values(rect, lon_step)
+            lat_values = self._equatorial_grid_dec_values(rect, lat_step)
+            lon_axis, lat_axis = "RA", "Dec"
+        annotations = compute_viewport_grid_annotations(
+            rect=rect,
+            cam_forward=camera.cam_forward,
+            cam_right=camera.cam_right,
+            cam_up=camera.cam_up,
+            half_width_rad=camera.half_horizontal_fov_rad,
+            half_height_rad=camera.half_vertical_fov_rad,
+            lon_axis=lon_axis,
+            lat_axis=lat_axis,
+            lon_values=lon_values,
+            lat_values=lat_values,
+            coordinate_system=coordinate_system,
+        )
+        self._gpu_grid_annotation_cache[coordinate_system] = (cache_key, annotations)
+        return annotations
+
+    def _try_draw_gpu_grids(
+        self,
+        painter: QPainter,
+        rect: QRectF,
+        benchmark_recorder,
+    ) -> bool:
+        if not self._can_use_gpu_lines(painter):
+            return False
+        if rect.width() <= 1.0 or rect.height() <= 1.0:
+            return False
+
+        field_height = self._field_height_deg(rect)
+        lon_step = self._grid_axis_step(self._field_width_deg)
+        lat_step = self._grid_axis_step(field_height)
+        half_w_rad = math.radians(max(1.0e-6, self._field_width_deg) * 0.5)
+        half_h_rad = math.radians(max(1.0e-6, field_height) * 0.5)
+        corner_ang = math.hypot(half_w_rad, half_h_rad)
+        min_front_dot = max(-0.985, math.cos(min(math.pi * 0.96, corner_ang + 0.35)))
+        diag_deg = math.hypot(self._field_width_deg, field_height)
+        diag_px = math.hypot(rect.width(), rect.height())
+        if diag_deg > 90.0:
+            min_deg_per_px = max(1.0e-6, min(self._field_width_deg / rect.width(), field_height / rect.height()))
+            max_segment_px = max(24.0, 120.0 / min_deg_per_px)
+        else:
+            max_segment_px = max(24.0, diag_px * 1.8)
+
+        batches: list[SkyViewLineDrawBatch] = []
+        label_layers: list[tuple[str, SkyViewLineCameraUniforms, QColor]] = []
+        if self._show_equatorial_grid:
+            eq_camera = self._sky_view_line_camera_uniforms(rect, coordinate_system="equatorial")
+            batches.append(
+                self._build_gpu_grid_batch(
+                    rect,
+                    field_height,
+                    lon_step,
+                    lat_step,
+                    eq_camera,
+                    QColor(128, 166, 235, 110),
+                    min_front_dot,
+                    max_segment_px,
+                    coordinate_system="equatorial",
+                )
+            )
+            label_layers.append(("equatorial", eq_camera, QColor("#b5cdff")))
+        if self._show_alt_az_grid:
+            hor_camera = self._sky_view_line_camera_uniforms(rect, coordinate_system="horizon")
+            batches.append(
+                self._build_gpu_grid_batch(
+                    rect,
+                    field_height,
+                    lon_step,
+                    lat_step,
+                    hor_camera,
+                    QColor(100, 192, 173, 112),
+                    min_front_dot,
+                    max_segment_px,
+                    coordinate_system="horizon",
+                )
+            )
+            label_layers.append(("horizon", hor_camera, QColor("#a0e3d5")))
+
+        if not batches:
+            return False
+
+        if not self._try_draw_gpu_line_batches(painter, batches):
+            return False
+
+        painter.save()
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            font = painter.font()
+            font.setPixelSize(12)
+            painter.setFont(font)
+            occupied: list[QRectF] = []
+            for coord_sys, camera, label_color in label_layers:
+                annotations = self._cached_gpu_grid_annotations(
+                    rect,
+                    lon_step,
+                    lat_step,
+                    camera,
+                    coordinate_system=coord_sys,
+                )
+                drawn = draw_grid_annotations(painter, rect, annotations, label_color, occupied)
+                if benchmark_recorder is not None:
+                    metrics = self._sky_view_benchmark_grid_metrics
+                    metrics["grid_labels_considered"] += len(annotations)
+                    metrics["grid_labels_drawn"] += drawn
+            self._grid_annotation_bounds = tuple(occupied)
+        finally:
+            painter.restore()
+
+        if benchmark_recorder is not None:
+            line_metrics = self._gl_line_renderer.metrics
+            metrics = self._sky_view_benchmark_grid_metrics
+            metrics["grid_lines_generated"] = int(len(batches))
+            metrics["grid_vertices_projected"] = int(line_metrics.segment_count)
+            if line_metrics.vbo_cache_hits > 0 and line_metrics.vbo_cache_misses == 0:
+                status = "gpu_hit"
+            elif line_metrics.vbo_cache_misses > 0 and line_metrics.vbo_cache_hits == 0:
+                status = "gpu_miss"
+            else:
+                status = "gpu_mixed"
+            metrics["grid_geometry_cache_status"] = status
+        return True
 
     def _try_draw_gpu_overlay(
         self,
@@ -11814,7 +13355,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
                 if not self._selection_crosshair_drawn:
                     self._draw_selection_crosshair(painter, x, y, hit_radius)
 
-            elif sky_object == self._hovered_object:
+            elif not self._clean_field_capture_active and sky_object == self._hovered_object:
 
                 marker = GpuMarkerDraw(
                     x=x,
@@ -11841,15 +13382,13 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         visibility_alpha = float(visible_object.visibility_alpha)
 
-        if sky_object.object_type.casefold() == "star":
+        if visible_object.is_star:
 
-            appearance = self._star_renderer.appearance_for_magnitude(magnitude, visibility=visibility_alpha)
+            radius = self._star_renderer.compact_radius_for_magnitude(magnitude, visibility=visibility_alpha)
 
-            if appearance.visible and appearance.compact_radius_px > 0.0:
+            if radius > 0.0:
 
                 # compact_radius_px is already in logical pixels.
-                radius = appearance.compact_radius_px
-
                 return max(6.0, radius * 2.2 + 4.0)
 
             draw_alpha, size_scale, _altitude_deg = self._resolved_star_appearance(
@@ -12056,6 +13595,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         *,
         rect: QRectF,
         object_avoid_bounds: Mapping[SkyAtlasObject, QRectF],
+        extra_avoid_rects: Sequence[tuple[float, float, float, float]] = (),
     ) -> tuple[
         tuple[tuple[int, float, float, float, int, str], QFont, QPointF, QRectF, str, QColor, QColor, SkyAtlasObject],
         ...,
@@ -12067,91 +13607,139 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         resolved_objects: set[SkyAtlasObject] = set()
         # Only nearby screen rows can obstruct a label, even in a dense field.
-        obstacles: dict[int, list[tuple[SkyAtlasObject | None, QRectF]]] = {}
+        # Store obstacles as plain float 5-tuples (owner_id, left, top, right, bottom)
+        # to avoid thousands of per-frame QRectF allocations and C++ intersections.
+        obstacles: dict[int, list[tuple[int, float, float, float, float]]] = {}
+        floor = math.floor
 
-        def rows(bounds):
-            return range(math.floor(bounds.top() / 32), math.floor(bounds.bottom() / 32) + 1)
+        def reserve_box(l: float, t: float, r: float, b: float, owner_id: int = 0) -> None:
+            for row in range(floor(t * 0.03125), floor(b * 0.03125) + 1):
+                bucket = obstacles.get(row)
+                if bucket is None:
+                    obstacles[row] = [(owner_id, l, t, r, b)]
+                else:
+                    bucket.append((owner_id, l, t, r, b))
 
-        def reserve(bounds, owner=None):
-            for row in rows(bounds):
-                obstacles.setdefault(row, []).append((owner, bounds))
-
-        def placements(obj, bounds, marker, previous_shift):
-            if previous_shift is not None and not previous_shift.isNull():
+        def placements(obj, bl, bt, bw, bh, marker, previous_shift):
+            if previous_shift is not None:
+                # Once placed at this zoom level, keep the exact locked offset so
+                # panning never causes labels to jump, flip, or crawl along edges.
                 yield previous_shift.x(), previous_shift.y()
+                return
             yield 0.0, 0.0
             if obj.object_type.casefold() == "star":
                 return
             if marker is not None and obj.map_label[0] <= 1:
-                # Keep the marker horizontally under a prominent name. A clear
-                # gap can start at an obstacle's edge between fixed offset samples.
                 center_x = marker.center().x()
-                centered_left = center_x - bounds.width() / 2
-                for gap in (3.0, 3.0 + bounds.height() / 2, 3.0 + bounds.height()):
-                    for top in (marker.bottom() + gap, marker.top() - gap - bounds.height()):
-                        band = QRectF(center_x - bounds.width(), top, 2 * bounds.width(), bounds.height())
-                        edges = {centered_left}
-                        for row in rows(band):
-                            for _, obstacle in obstacles.get(row, ()):
-                                if band.intersects(obstacle):
-                                    edges.update((obstacle.right() + 1, obstacle.left() - bounds.width() - 1))
-                        for left in sorted(edges, key=lambda x: (abs(x - centered_left), x)):
-                            if left <= center_x <= left + bounds.width():
-                                yield left - bounds.left(), top - bounds.top()
-            height = bounds.height()
+                centered_left = center_x - bw * 0.5
+                m_top = marker.top()
+                m_bottom = marker.bottom()
+                for gap in (3.0, 3.0 + bh * 0.5):
+                    yield centered_left - bl, (m_bottom + gap) - bt
+                    yield centered_left - bl, (m_top - gap - bh) - bt
             for step_x, step_y in self._DEEP_SKY_LABEL_OFFSETS:
-                yield step_x * height, step_y * height
+                yield step_x * bh, step_y * bh
 
-        for annotation in self._grid_annotation_bounds:
-            reserve(annotation)
+        # Clear remembered DSO label offsets only on meaningful zoom changes so
+        # panning keeps every label rigidly anchored to its object.
+        current_fov = max(1.0e-3, float(getattr(self, "_field_width_deg", 60.0)))
+        saved_fov = self._deep_sky_label_offsets_fov_deg
+        if saved_fov is None or abs(math.log(current_fov / saved_fov)) > 0.18:
+            self._deep_sky_label_offsets.clear()
+            self._deep_sky_label_offsets_fov_deg = current_fov
+
         for obj, bounds in object_avoid_bounds.items():
-            reserve(bounds.adjusted(-2.0, -1.0, 2.0, 1.0), obj)
+            reserve_box(bounds.left() - 2.0, bounds.top() - 1.0, bounds.right() + 2.0, bounds.bottom() + 1.0, id(obj))
+        for el, et, er, eb in extra_avoid_rects:
+            reserve_box(el - 2.0, et - 1.0, er + 2.0, eb + 1.0, -1)
 
-        draw_bounds = rect.adjusted(4.0, 4.0, -4.0, -4.0)
-        next_offsets: dict[SkyAtlasObject, QPointF] = {}
+        vp_l = rect.left()
+        vp_t = rect.top()
+        vp_r = rect.right()
+        vp_b = rect.bottom()
+        remembered_offsets = self._deep_sky_label_offsets
 
         for candidate in sorted(label_candidates, key=lambda item: item[0]):
 
             bounds = candidate[3]
-
             source_object = candidate[7]
 
             if source_object in resolved_objects:
-
                 continue
+
+            bl = bounds.left()
+            bt = bounds.top()
+            br = bounds.right()
+            bb = bounds.bottom()
+            bw = br - bl
+            bh = bb - bt
 
             marker = object_avoid_bounds.get(source_object)
-            remember = (marker is not None and source_object.catalog != "Solar System"
-                        and source_object.object_type.casefold() != "star")
-            previous = self._deep_sky_label_offsets.get(source_object) if remember else None
-            if previous is None and not draw_bounds.contains(bounds):
-                continue
+            remember = (
+                marker is not None
+                and source_object.catalog != "Solar System"
+                and source_object.object_type.casefold() != "star"
+            )
+            is_selected_obj = source_object == self._selected_object
+            previous_entry = remembered_offsets.get(source_object) if remember else None
+            previous = (
+                previous_entry[0]
+                if previous_entry is not None and previous_entry[1] == is_selected_obj
+                else None
+            )
 
             previous_shift = None
             if previous is not None:
-                # Reproject the text baseline from its own marker, including on
-                # the first settled frame. Keep the offset through brief occlusion.
                 previous_shift = marker.center() + previous - candidate[2]
-                next_offsets[source_object] = previous
+                remembered_offsets.move_to_end(source_object)
 
-            for dx, dy in placements(source_object, bounds, marker, previous_shift):
-                placed = bounds.translated(dx, dy) if dx or dy else bounds
-                if not draw_bounds.contains(placed):
+            source_id = id(source_object)
+            locked_placement = previous_shift is not None
+            for dx, dy in placements(source_object, bl, bt, bw, bh, marker, previous_shift):
+                pl = bl + dx
+                pt = bt + dy
+                pr = br + dx
+                pb = bb + dy
+                # Let labels glide smoothly off the viewport borders rather than
+                # dodging edges; only skip labels completely outside the viewport.
+                if pr <= vp_l or pl >= vp_r or pb <= vp_t or pt >= vp_b:
                     continue
-                if any(placed.intersects(other) and (owner != source_object or dx != 0 or dy != 0)
-                       for row in rows(placed) for owner, other in obstacles.get(row, ())):
+                moved = abs(dx) > 1.0e-3 or abs(dy) > 1.0e-3
+                blocked = False
+                for row in range(floor(pt * 0.03125), floor(pb * 0.03125) + 1):
+                    bucket = obstacles.get(row)
+                    if not bucket:
+                        continue
+                    for owner_id, ol, ot, or_, ob in bucket:
+                        if not (pl < or_ and pr > ol and pt < ob and pb > ot):
+                            continue
+                        if locked_placement:
+                            # Keep locked placements steady through minor marker drift/field rotation;
+                            # only yield to higher-priority placed labels (owner_id == 0).
+                            if owner_id == 0:
+                                blocked = True
+                                break
+                        elif owner_id != source_id or moved:
+                            blocked = True
+                            break
+                    if blocked:
+                        break
+                if blocked:
                     continue
-                if dx or dy:
+                if moved:
                     priority, font, origin, _, text, color, shadow, obj = candidate
+                    placed = bounds.translated(dx, dy)
                     candidate = (priority, font, origin + QPointF(dx, dy), placed, text, color, shadow, obj)
                 resolved_candidates.append(candidate)
-                reserve(placed)
+                reserve_box(pl, pt, pr, pb, 0)
                 resolved_objects.add(source_object)
                 if remember:
-                    next_offsets[source_object] = candidate[2] - marker.center()
+                    remembered_offsets[source_object] = (candidate[2] - marker.center(), is_selected_obj)
+                    remembered_offsets.move_to_end(source_object)
                 break
 
-        self._deep_sky_label_offsets = next_offsets
+        while len(remembered_offsets) > 512:
+            remembered_offsets.popitem(last=False)
         return tuple(resolved_candidates)
 
     def _prioritized_object_label_source_ids(
@@ -12846,6 +14434,21 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
             return False
 
+        if (
+            not uniforms.ground_enabled
+            and uniforms.horizon_glow[3] <= 1.0e-6
+            and uniforms.zenith_glow[3] <= 1.0e-6
+        ):
+
+            self._record_gl_atmosphere_success(
+                0.0,
+                cpu_atmo_gen_skipped=True,
+                cpu_atmo_clip_skipped=True,
+                cpu_geom_skipped=True,
+            )
+
+            return True
+
         native_painting_started = False
 
         draw_seconds = 0.0
@@ -13125,6 +14728,14 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         try:
 
             self._gl_moon_renderer.release()
+
+        except Exception:
+
+            pass
+
+        try:
+
+            self._gl_line_renderer.release()
 
         except Exception:
 
@@ -13610,13 +15221,23 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         return draw_alpha, size_scale, altitude_deg
 
     @staticmethod
-    def _environment_flag_enabled(value: str | None) -> bool:
+    def _environment_flag_enabled(value: str | None, *, default: bool = False) -> bool:
 
-        if value is None:
+        if value is None or not value.strip():
+
+            return bool(default)
+
+        normalized = value.strip().casefold()
+
+        if normalized in {"1", "true", "yes", "on"}:
+
+            return True
+
+        if normalized in {"0", "false", "no", "off"}:
 
             return False
 
-        return value.strip().casefold() in {"1", "true", "yes", "on"}
+        return bool(default)
 
     @staticmethod
     def _normalize_milky_way_debug_render_mode(value: str | None) -> str:
@@ -14619,6 +16240,12 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         self._sky_view_gl_milky_way_last_tile_debug_snapshot = {}
 
+        self._sky_view_gl_milky_way_tile_debug_snapshot_dirty = False
+
+        self._sky_view_gl_milky_way_last_snapshot_scene = None
+
+        self._sky_view_gl_milky_way_last_snapshot_tile_requests = ()
+
         gl_milky_way_layer = getattr(self, "_gl_milky_way_layer", None)
 
         reset_gl_diagnostics = getattr(gl_milky_way_layer, "reset_frame_diagnostics", None)
@@ -14865,10 +16492,12 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         # Lighting needs the Moon even outside the camera or when lunar surface
         # textures are unavailable. Share one nonblocking sample with the disk.
         try:
+            prefer_analytic = self._sky_view_interaction_state() in ("camera-animation", "wheel-settle")
             state = self._moon_ephemeris_sampler.state_at_nonblocking(
                 self._observation_time_utc, self._observer_latitude_deg, self._observer_longitude_deg,
-                self._observer_elevation_m, moon_diameter_px=self._estimated_moon_diameter_px(rect),
-                pixels_per_degree=rect.width()/self._field_width_deg, time_rate=self._sky_view_simulation_time_rate)
+                self._observer_elevation_m, moon_diameter_px=self._visible_moon_diameter_px_for_sampling(rect),
+                pixels_per_degree=rect.width()/self._field_width_deg, time_rate=self._sky_view_simulation_time_rate,
+                prefer_analytic=prefer_analytic)
         except Exception:
             if not self._sky_view_moon_error_logged:
                 self._sky_view_moon_error_logged = True
@@ -14880,6 +16509,13 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
                 self._moon_sample_retry.start()
             previous = self._sky_view_moon_last_state
             if previous is None or abs((self._observation_time_utc-previous.observation_time_utc).total_seconds()) > 600:
+                if self._moon_ephemeris.uses_default_precise_resolver:
+                    return self._moon_ephemeris.analytic_state_at(
+                        self._observation_time_utc,
+                        self._observer_latitude_deg,
+                        self._observer_longitude_deg,
+                        self._observer_elevation_m,
+                    )
                 return None
         return state
 
@@ -15108,12 +16744,19 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
             benchmark_stage_token = benchmark_recorder.start_section("moon.prepare_tiled_textures") if benchmark_recorder is not None else None
 
+            collect_moon_diagnostics = bool(
+                self.moon_debug_overlay_enabled
+                or self._sky_view_moon_debug_ui_enabled
+                or self.moon_debug_render_mode != "normal"
+            )
+
             self._sky_view_moon_tile_diagnostics = active_moon_cache.prepare_tiled_textures(
                 draw_state,
                 moon_state,
                 normal_maps_active=tiled_normal_maps_active,
                 global_albedo_lod=texture_lod,
                 global_normal_lod=normal_texture_lod,
+                collect_diagnostics=collect_moon_diagnostics,
             )
 
             if benchmark_recorder is not None:
@@ -15137,8 +16780,14 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             moon_tile_shader_bindings = active_moon_cache.moon_tile_shader_bindings(
                 normal_maps_active=tiled_normal_maps_active,
             )
-            moon_polar_cap_binding = active_moon_cache.moon_polar_cap_binding(
-                normal_maps_active=tiled_normal_maps_active,
+            polar_caps_needed = (
+                float(draw_state.diameter_px) >= 256.0
+                or self.moon_debug_render_mode in {"polar_cap_route", "polar_cap_footprint"}
+            )
+            moon_polar_cap_binding = (
+                active_moon_cache.moon_polar_cap_binding(normal_maps_active=tiled_normal_maps_active)
+                if polar_caps_needed
+                else None
             )
 
             if active_moon_cache.has_pending_tile_work():
@@ -15601,11 +17250,45 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             )
             return self._try_draw_gpu_labels(painter, gpu_labels, rect)
 
+        def _draw_gpu_constellation_lines(
+            data: ConstellationOverlayData,
+            overlay_settings: ConstellationOverlaySettings,
+            rect: QRectF,
+        ) -> int | None:
+            if not self._can_use_gpu_lines(painter):
+                return None
+            if data.line_unit_vectors.size == 0 or rect.width() <= 1.0 or rect.height() <= 1.0:
+                return 0
+            color = QColor(overlay_settings.line_color)
+            if not color.isValid():
+                color = QColor("#dfe7f2")
+            color.setAlphaF(max(0.0, min(1.0, float(overlay_settings.line_opacity))))
+            width_px = max(0.25, min(6.0, float(overlay_settings.line_width_px)))
+            viewport_diag = math.hypot(rect.width(), rect.height())
+            max_seg_px = max(24.0, viewport_diag * float(ConstellationOverlay._MAX_PROJECTED_SEGMENT_DIAGONAL_FACTOR))
+            camera = self._sky_view_line_camera_uniforms(rect, coordinate_system="equatorial", scene=scene)
+            batch = SkyViewLineDrawBatch(
+                mesh_key=("constellation-lines-v1", data.source_key),
+                segments_provider=lambda: data.line_unit_vectors,
+                camera=camera,
+                style=SkyViewLineLayerStyle(
+                    color=color,
+                    width_px=width_px,
+                    round_caps=True,
+                    min_front_dot=float(ConstellationOverlay._FRONT_HEMISPHERE_EPSILON),
+                    max_segment_px=max_seg_px,
+                ),
+            )
+            if not self._try_draw_gpu_line_batches(painter, (batch,)):
+                return None
+            return int(data.line_unit_vectors.shape[0])
+
         self._constellation_overlay.draw(
             painter,
             scene,
             settings,
             gpu_label_drawer=_draw_gpu_constellation_labels,
+            gpu_line_drawer=_draw_gpu_constellation_lines,
         )
 
         if benchmark_recorder is not None:
@@ -15799,13 +17482,18 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         prepared_tile_cache_budget_bytes = self._sky_view_gl_milky_way_cpu_tile_cache_budget_bytes()
 
+        interaction_state = getattr(scene, "interaction_state", "stable")
+        zoom_animating = interaction_state in ("camera-animation", "wheel-settle")
+
         if tile_requests:
 
             benchmark_stage_token = benchmark_recorder.start_section("milky_way.prepared_tile_warmup") if benchmark_recorder is not None else None
 
+            warmup_max_new = 0 if zoom_animating else (1 if interaction_state == "drag" else None)
             scheduled_tiles = self._gl_milky_way_layer.warm_prepared_tile_cache(
                 tile_requests,
                 cache_budget_bytes=prepared_tile_cache_budget_bytes,
+                max_new_tiles=warmup_max_new,
             )
 
             if benchmark_recorder is not None:
@@ -15857,6 +17545,11 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
             benchmark_stage_token = benchmark_recorder.start_section("milky_way.gl_layer_draw_call") if benchmark_recorder is not None else None
 
+            interactive_upload_limit = (
+                1
+                if interaction_state in ("camera-animation", "wheel-settle", "drag")
+                else self._SKY_VIEW_GL_MILKY_WAY_TILE_UPLOAD_LIMIT
+            )
             did_draw = bool(
                 self._gl_milky_way_layer.draw(
                     self._gl_functions,
@@ -15866,7 +17559,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
                     asset_mode=asset_mode,
                     base_source=self._sky_view_gl_milky_way_last_runtime_source_mode,
                     tile_requests=tile_requests,
-                    tile_upload_limit=self._SKY_VIEW_GL_MILKY_WAY_TILE_UPLOAD_LIMIT,
+                    tile_upload_limit=interactive_upload_limit,
                     tile_cache_budget_bytes=self._SKY_VIEW_GL_MILKY_WAY_TILE_CACHE_BUDGET_BYTES,
                     prepared_tile_cache_budget_bytes=prepared_tile_cache_budget_bytes,
                     debug_render_mode=self._sky_view_gl_milky_way_debug_render_mode,
@@ -15874,6 +17567,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
                     tile_sample_mode=self._sky_view_gl_milky_way_tile_sample_mode,
                     debug_uv_enabled=self._sky_view_gl_milky_way_debug_uv,
                     diagnostic_override=cast(dict[str, object] | None, diagnostic_override),
+                    allow_async_tile_prepare=not zoom_animating,
                 )
             )
 
@@ -15970,7 +17664,17 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         self._sky_view_gl_milky_way_last_fallback_reason = ""
 
-        self._refresh_milky_way_tile_debug_snapshot(scene)
+        if self._milky_way_tile_debug_snapshot_eager_enabled():
+
+            self._refresh_milky_way_tile_debug_snapshot(scene)
+
+            self._sky_view_gl_milky_way_tile_debug_snapshot_dirty = False
+
+        else:
+
+            self._sky_view_gl_milky_way_last_snapshot_scene = scene
+
+            self._sky_view_gl_milky_way_tile_debug_snapshot_dirty = True
 
         if detail is not None:
 
@@ -16091,6 +17795,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         request: dict[str, object],
     ) -> dict[str, object]:
 
+        configure_pyopengl()
         from OpenGL.GL import (
             GL_COLOR_ATTACHMENT0,
             GL_COLOR_BUFFER_BIT,
@@ -16927,17 +18632,17 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
             return source_mode, source_image, source_cache_key, ()
 
-        benchmark_stage_token = benchmark_recorder.start_section("milky_way.base_underlay_resolve") if benchmark_recorder is not None else None
-
-        base_image = self._milky_way_source_image()
-
-        base_cache_key: tuple[object, ...] | None = self._milky_way_source_image_cache_key
-
-        if benchmark_recorder is not None:
-
-            benchmark_recorder.stop_section(benchmark_stage_token, metadata={"base_available": base_image is not None})
-
         if asset_info.asset_mode != "tiled_manifest" or not isinstance(asset_info.asset, MilkyWayTilePyramidAsset):
+
+            benchmark_stage_token = benchmark_recorder.start_section("milky_way.base_underlay_resolve") if benchmark_recorder is not None else None
+
+            base_image = self._milky_way_source_image()
+
+            base_cache_key: tuple[object, ...] | None = self._milky_way_source_image_cache_key
+
+            if benchmark_recorder is not None:
+
+                benchmark_recorder.stop_section(benchmark_stage_token, metadata={"base_available": base_image is not None})
 
             return asset_info.asset_mode, base_image, base_cache_key, ()
 
@@ -16973,6 +18678,10 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
                 benchmark_recorder.stop_section(benchmark_stage_token, metadata={"status": "error"})
 
+            base_image = self._milky_way_source_image()
+
+            base_cache_key = self._milky_way_source_image_cache_key
+
             return asset_info.runtime_single_texture_mode, base_image, base_cache_key, ()
 
         if benchmark_recorder is not None:
@@ -17004,6 +18713,18 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             base_cache_key = manifest_base_cache_key
 
             self._sky_view_gl_milky_way_last_runtime_source_mode = "manifest_base"
+
+        else:
+
+            benchmark_stage_token = benchmark_recorder.start_section("milky_way.base_underlay_resolve") if benchmark_recorder is not None else None
+
+            base_image = self._milky_way_source_image()
+
+            base_cache_key = self._milky_way_source_image_cache_key
+
+            if benchmark_recorder is not None:
+
+                benchmark_recorder.stop_section(benchmark_stage_token, metadata={"base_available": base_image is not None})
 
         benchmark_stage_token = benchmark_recorder.start_section(
 
@@ -17049,7 +18770,19 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
             )
 
-        self._build_milky_way_tile_debug_snapshot(scene, tile_requests)
+        self._sky_view_gl_milky_way_last_snapshot_scene = scene
+
+        self._sky_view_gl_milky_way_last_snapshot_tile_requests = tile_requests
+
+        if self._milky_way_tile_debug_snapshot_eager_enabled():
+
+            self._sky_view_gl_milky_way_tile_debug_snapshot_dirty = False
+
+            self._build_milky_way_tile_debug_snapshot(scene, tile_requests)
+
+        else:
+
+            self._sky_view_gl_milky_way_tile_debug_snapshot_dirty = True
 
         return asset_info.asset_mode, base_image, base_cache_key, tile_requests
 
@@ -17640,11 +19373,35 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             int(tile_count_y),
         )
 
+        cache_entries = getattr(self, "_milky_way_tile_metadata_cache_entries", None)
+
+        if not isinstance(cache_entries, OrderedDict):
+
+            cache_entries = OrderedDict()
+
+            self._milky_way_tile_metadata_cache_entries = cache_entries
+
+        cached_entry = cache_entries.get(cache_key)
+
+        if isinstance(cached_entry, _SkyViewMilkyWayTileMetadataCache):
+
+            cache_entries.move_to_end(cache_key)
+
+            self._milky_way_tile_metadata_cache_key = cache_key
+
+            self._milky_way_tile_metadata_cache_value = cached_entry
+
+            return cached_entry, True
+
         cached_key = getattr(self, "_milky_way_tile_metadata_cache_key", None)
 
         cached_value = getattr(self, "_milky_way_tile_metadata_cache_value", None)
 
         if cached_key == cache_key and isinstance(cached_value, _SkyViewMilkyWayTileMetadataCache):
+
+            cache_entries[cache_key] = cached_value
+
+            cache_entries.move_to_end(cache_key)
 
             return cached_value, True
 
@@ -17684,6 +19441,8 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
                 tile_stat_available = False
 
+                tile_is_file = False
+
                 tile_mtime_ns: int | str = "missing"
 
                 tile_size_bytes: int | str = "missing"
@@ -17697,6 +19456,8 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
                     tile_stat_available = True
 
+                    tile_is_file = stat.S_ISREG(tile_stat.st_mode)
+
                     tile_mtime_ns = int(tile_stat.st_mtime_ns)
 
                     tile_size_bytes = int(tile_stat.st_size)
@@ -17705,10 +19466,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
                     tile_stat_available = False
 
-
-                filesystem_checks += 1
-
-                tile_is_file = tile_path.is_file()
+                    tile_is_file = False
 
 
                 texture_cache_key = self._milky_way_tile_texture_cache_key(
@@ -17752,6 +19510,14 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             tiles=tiles,
             filesystem_checks=int(filesystem_checks),
         )
+
+        cache_entries[cache_key] = cache_value
+
+        cache_entries.move_to_end(cache_key)
+
+        while len(cache_entries) > 8:
+
+            cache_entries.popitem(last=False)
 
         self._milky_way_tile_metadata_cache_key = cache_key
 
@@ -17840,6 +19606,263 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             self._milky_way_shader_tile_request_cache_values = cache
 
         return cache
+
+    @staticmethod
+    def _milky_way_tile_boundary_vectors(
+        tile_metadata: _SkyViewMilkyWayStaticTileMetadata,
+    ) -> np.ndarray | None:
+
+        u_min, u_max, _v_min, _v_max = tile_metadata.uv_bounds
+
+        dec_min_deg, dec_max_deg = tile_metadata.dec_bounds_deg
+
+        u_span = float(u_max) - float(u_min)
+
+        dec_span = float(dec_max_deg) - float(dec_min_deg)
+
+        if u_span <= 0.0 or dec_span <= 0.0 or u_span >= 0.25 or dec_span >= 45.0:
+
+            return None
+
+        u_edge = np.linspace(float(u_min), float(u_max), 5, dtype=np.float64)
+
+        dec_interior = np.linspace(float(dec_min_deg), float(dec_max_deg), 5, dtype=np.float64)[1:-1]
+
+        u_samples = np.concatenate(
+            (
+                u_edge,
+                u_edge,
+                np.full(3, float(u_min), dtype=np.float64),
+                np.full(3, float(u_max), dtype=np.float64),
+                np.array([0.5 * (float(u_min) + float(u_max))], dtype=np.float64),
+            )
+        )
+
+        dec_samples = np.concatenate(
+            (
+                np.full(5, float(dec_max_deg), dtype=np.float64),
+                np.full(5, float(dec_min_deg), dtype=np.float64),
+                dec_interior,
+                dec_interior,
+                np.array([0.5 * (float(dec_min_deg) + float(dec_max_deg))], dtype=np.float64),
+            )
+        )
+
+        # Match sky_view_milky_way_gl.py fragment shader tile_global_u = mod(0.5 - ra_fraction, 1.0)
+        ra_rad = (0.5 - u_samples) * (2.0 * math.pi)
+
+        dec_rad = np.deg2rad(dec_samples)
+
+        cos_dec = np.cos(dec_rad)
+
+        return np.column_stack((cos_dec * np.cos(ra_rad), cos_dec * np.sin(ra_rad), np.sin(dec_rad)))
+
+    def _milky_way_shader_tile_clip_bounds_batch(
+        self,
+        scene: _SkyViewRenderScene,
+        metadata_cache: _SkyViewMilkyWayTileMetadataCache,
+        tile_metas: list[_SkyViewMilkyWayStaticTileMetadata],
+    ) -> list[tuple[float, float, float, float]]:
+
+        full_clip = (-1.0, 1.0, -1.0, 1.0)
+
+        if not tile_metas:
+
+            return []
+
+        rect = getattr(scene, "viewport_rect", None)
+
+        if rect is None or float(rect.width()) <= 1.0 or float(rect.height()) <= 1.0:
+
+            return [full_clip] * len(tile_metas)
+
+        try:
+
+            field_width_deg = float(getattr(scene, "field_width_deg", 0.0))
+
+            field_height_deg = float(getattr(scene, "field_height_deg", 0.0))
+
+        except (TypeError, ValueError):
+
+            return [full_clip] * len(tile_metas)
+
+        if field_width_deg <= 1.0e-6 or field_height_deg <= 1.0e-6:
+
+            return [full_clip] * len(tile_metas)
+
+        half_h = math.radians(field_width_deg * 0.5)
+
+        half_v = math.radians(field_height_deg * 0.5)
+
+        corner_ang = math.hypot(half_h, half_v)
+
+        if corner_ang >= math.radians(105.0):
+
+            return [full_clip] * len(tile_metas)
+
+        camera_forward = getattr(scene, "camera_forward", None)
+
+        camera_up = getattr(scene, "camera_up", None)
+
+        horizon_to_equatorial = getattr(scene, "horizon_to_equatorial_matrix", None)
+
+        if camera_forward is None or camera_up is None or horizon_to_equatorial is None:
+
+            return [full_clip] * len(tile_metas)
+
+        try:
+
+            cam_f, cam_u, cam_r = self._reorthonormalized_camera_basis(
+                camera_forward,
+                camera_up,
+                previous_right=getattr(scene, "camera_right", None),
+            )
+
+            h2e = horizon_to_equatorial
+
+            eq_f = (
+                h2e[0][0] * cam_f[0] + h2e[0][1] * cam_f[1] + h2e[0][2] * cam_f[2],
+                h2e[1][0] * cam_f[0] + h2e[1][1] * cam_f[1] + h2e[1][2] * cam_f[2],
+                h2e[2][0] * cam_f[0] + h2e[2][1] * cam_f[1] + h2e[2][2] * cam_f[2],
+            )
+
+            eq_r = (
+                h2e[0][0] * cam_r[0] + h2e[0][1] * cam_r[1] + h2e[0][2] * cam_r[2],
+                h2e[1][0] * cam_r[0] + h2e[1][1] * cam_r[1] + h2e[1][2] * cam_r[2],
+                h2e[2][0] * cam_r[0] + h2e[2][1] * cam_r[1] + h2e[2][2] * cam_r[2],
+            )
+
+            eq_u = (
+                h2e[0][0] * cam_u[0] + h2e[0][1] * cam_u[1] + h2e[0][2] * cam_u[2],
+                h2e[1][0] * cam_u[0] + h2e[1][1] * cam_u[1] + h2e[1][2] * cam_u[2],
+                h2e[2][0] * cam_u[0] + h2e[2][1] * cam_u[1] + h2e[2][2] * cam_u[2],
+            )
+
+        except Exception:
+
+            return [full_clip] * len(tile_metas)
+
+        results: list[tuple[float, float, float, float]] = [full_clip] * len(tile_metas)
+
+        batch_indices: list[int] = []
+
+        batch_arrays: list[np.ndarray] = []
+
+        boundary_cache = metadata_cache.boundary_vectors
+
+        for idx, tile_metadata in enumerate(tile_metas):
+
+            tile_key = (int(tile_metadata.x_index), int(tile_metadata.y_index))
+
+            vecs = boundary_cache.get(tile_key)
+
+            if vecs is None and tile_key not in boundary_cache:
+
+                vecs = self._milky_way_tile_boundary_vectors(tile_metadata)
+
+                boundary_cache[tile_key] = vecs
+
+            if vecs is not None:
+
+                batch_indices.append(idx)
+
+                batch_arrays.append(vecs)
+
+        if not batch_arrays:
+
+            return results
+
+        all_vecs = np.stack(batch_arrays, axis=0)
+
+        basis_t = np.array(
+            (
+                (eq_f[0], eq_r[0], eq_u[0]),
+                (eq_f[1], eq_r[1], eq_u[1]),
+                (eq_f[2], eq_r[2], eq_u[2]),
+            ),
+            dtype=np.float64,
+        )
+
+        dots = all_vecs @ basis_t
+
+        dot_f = dots[..., 0]
+
+        dot_r = dots[..., 1]
+
+        dot_u = dots[..., 2]
+
+        safe_mask = np.all(dot_f > -0.25, axis=1)
+
+        all_behind_mask = np.all(dot_f <= -0.25, axis=1) if corner_ang < math.radians(69.5) else None
+
+        ang_d = np.arccos(np.clip(dot_f, -1.0, 1.0))
+
+        sin_d = np.sin(ang_d)
+
+        scale = np.where(ang_d <= 1.0e-9, 1.0, ang_d / np.where(sin_d > 1.0e-9, sin_d, 1.0))
+
+        x_norm = (scale * dot_r) / half_h
+
+        y_norm = (scale * dot_u) / half_v
+
+        x_min = np.min(x_norm, axis=1)
+
+        x_max = np.max(x_norm, axis=1)
+
+        y_min = np.min(y_norm, axis=1)
+
+        y_max = np.max(y_norm, axis=1)
+
+        dpr = max(1.0, float(getattr(scene, "device_pixel_ratio", 1.0)))
+
+        px_margin_x = 8.0 / max(1.0, float(rect.width()) * dpr)
+
+        px_margin_y = 8.0 / max(1.0, float(rect.height()) * dpr)
+
+        pad_x = np.maximum(max(0.025, px_margin_x), 0.06 * (x_max - x_min))
+
+        pad_y = np.maximum(max(0.025, px_margin_y), 0.06 * (y_max - y_min))
+
+        left_arr = x_min - pad_x
+
+        right_arr = x_max + pad_x
+
+        bottom_arr = y_min - pad_y
+
+        top_arr = y_max + pad_y
+
+        for batch_pos, result_idx in enumerate(batch_indices):
+
+            if not bool(safe_mask[batch_pos]):
+
+                if isinstance(all_behind_mask, np.ndarray) and bool(all_behind_mask[batch_pos]):
+
+                    results[result_idx] = (0.0, 0.0, 0.0, 0.0)
+
+                continue
+
+            left = float(left_arr[batch_pos])
+
+            right = float(right_arr[batch_pos])
+
+            bottom = float(bottom_arr[batch_pos])
+
+            top = float(top_arr[batch_pos])
+
+            if right <= -1.0 or left >= 1.0 or top <= -1.0 or bottom >= 1.0:
+
+                results[result_idx] = (0.0, 0.0, 0.0, 0.0)
+
+            else:
+
+                results[result_idx] = (
+                    max(-1.0, left),
+                    min(1.0, right),
+                    max(-1.0, bottom),
+                    min(1.0, top),
+                )
+
+        return results
 
     def _milky_way_visible_shader_tile_requests(
         self,
@@ -17951,7 +19974,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
             return ()
 
-        tile_requests: list[SkyViewMilkyWayTileDrawRequest] = []
+        tile_metas: list[_SkyViewMilkyWayStaticTileMetadata] = []
 
         skipped_empty_tiles = 0
 
@@ -17975,6 +19998,14 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
                 continue
 
+            tile_metas.append(tile_metadata)
+
+        clip_bounds_list = self._milky_way_shader_tile_clip_bounds_batch(scene, metadata_cache, tile_metas)
+
+        tile_requests: list[SkyViewMilkyWayTileDrawRequest] = []
+
+        for tile_metadata, tile_clip_bounds in zip(tile_metas, clip_bounds_list):
+
             request_token = benchmark_recorder.start_section("milky_way.shader_tile_request_object_construct") if benchmark_recorder is not None else None
 
             tile_requests.append(
@@ -17997,6 +20028,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
                     dec_bounds_deg=tile_metadata.dec_bounds_deg,
                     include_max_v=bool(tile_metadata.include_max_v),
                     tile_grid_shape=tile_metadata.tile_grid_shape,
+                    clip_bounds=tile_clip_bounds,
                     padded_tile=bool(tile_metadata.padded_tile),
                     gutter_pixels=int(tile_metadata.gutter_pixels),
                     content_region=tile_metadata.content_region,
@@ -19787,6 +21819,12 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
     def _draw_horizon_atmosphere(self, painter: QPainter, rect: QRectF, *, ground_path: QPainterPath | None = None) -> None:
 
+        horizon_glow, zenith_glow = self._skyglow_colors()
+
+        if horizon_glow[3] <= 1.0e-6 and zenith_glow[3] <= 1.0e-6:
+
+            return
+
         detail = self._active_sky_view_ground_detail()
 
         painter.save()
@@ -19805,7 +21843,19 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
             subtraction_start = perf_counter() if detail is not None else 0.0
 
-            sky_clip_path = self._full_rect_path(rect).subtracted(ground_path)
+            cached_geometry = self._ground_viewport_geometry_cache_value
+
+            if (
+                cached_geometry is not None
+                and cached_geometry.ground_path is ground_path
+                and self._ground_viewport_geometry_cache_key == self._ground_viewport_geometry_cache_token(rect)
+            ):
+
+                sky_clip_path = cached_geometry.sky_clip_path
+
+            else:
+
+                sky_clip_path = self._full_rect_path(rect).subtracted(ground_path)
 
             if detail is not None:
 
@@ -21631,30 +23681,62 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         visible_objects: list[_SkyVisibleObject],
         frame_state: _SkyViewCollectFrameState,
     ) -> list[_SkyVisibleObject]:
+        if not visible_objects:
+            return visible_objects
+        reproject_key = (
+            id(visible_objects),
+            frame_state.camera_forward,
+            frame_state.camera_up,
+            frame_state.camera_right,
+            frame_state.half_width_rad,
+            frame_state.half_height_rad,
+            frame_state.center_x,
+            frame_state.center_y,
+            frame_state.half_rect_width,
+            frame_state.half_rect_height,
+            self._equatorial_to_horizon_matrix,
+        )
+        if reproject_key == self._last_visible_reproject_key:
+            return visible_objects
+        if frame_state.half_width_rad <= 1.0e-9 or frame_state.half_height_rad <= 1.0e-9:
+            return visible_objects
 
-        for item in visible_objects:
+        count = len(visible_objects)
+        ra_rad = np.radians(np.fromiter((float(item.sky_object.ra_deg) % 360.0 for item in visible_objects), dtype=np.float64, count=count))
+        dec_rad = np.radians(np.fromiter((max(-90.0, min(90.0, float(item.sky_object.dec_deg))) for item in visible_objects), dtype=np.float64, count=count))
+        cos_dec = np.cos(dec_rad)
+        eq_vecs = np.empty((count, 3), dtype=np.float64)
+        eq_vecs[:, 0] = cos_dec * np.cos(ra_rad)
+        eq_vecs[:, 1] = cos_dec * np.sin(ra_rad)
+        eq_vecs[:, 2] = np.sin(dec_rad)
 
-            sky_object = item.sky_object
+        e2h = np.asarray(self._equatorial_to_horizon_matrix, dtype=np.float64)
+        hvecs = eq_vecs @ e2h.T
+        cam_fwd = np.asarray(frame_state.camera_forward, dtype=np.float64)
+        cam_rgt = np.asarray(frame_state.camera_right, dtype=np.float64)
+        cam_up = np.asarray(frame_state.camera_up, dtype=np.float64)
+        cf = np.clip(hvecs @ cam_fwd, -1.0, 1.0)
+        cr = hvecs @ cam_rgt
+        cu = hvecs @ cam_up
+        sin_d = np.hypot(cr, cu)
+        ang = np.arctan2(sin_d, cf)
+        safe_sin = np.where(sin_d > 1.0e-9, sin_d, 1.0)
+        scale = np.where(sin_d > 1.0e-9, ang / safe_sin, 1.0)
+        x_norm = (scale * cr) / frame_state.half_width_rad
+        y_norm = (scale * cu) / frame_state.half_height_rad
+        margin = frame_state.projection_normalized_margin
+        ok = (ang <= math.pi) & (np.abs(x_norm) <= margin) & (np.abs(y_norm) <= margin)
+        xs = frame_state.center_x + x_norm * frame_state.half_rect_width
+        ys = frame_state.center_y - y_norm * frame_state.half_rect_height
+        alts = np.degrees(np.arcsin(np.clip(hvecs[:, 2], -1.0, 1.0)))
 
-            equatorial_vector = self._equatorial_vector(float(sky_object.ra_deg), float(sky_object.dec_deg))
+        for idx in np.nonzero(ok)[0].tolist():
+            item = visible_objects[idx]
+            item.x = float(xs[idx])
+            item.y = float(ys[idx])
+            item.altitude_deg = float(alts[idx])
 
-            horizon_vector = self._matrix_vector_multiply(self._equatorial_to_horizon_matrix, equatorial_vector)
-
-            projected = self._project_normalized_horizon_vector_to_rect_with_frame_state(
-                horizon_vector,
-                frame_state,
-            )
-
-            if projected is None:
-
-                continue
-
-            item.x = float(projected[0])
-
-            item.y = float(projected[1])
-
-            item.altitude_deg = math.degrees(math.asin(max(-1.0, min(1.0, horizon_vector[2]))))
-
+        self._last_visible_reproject_key = reproject_key
         return visible_objects
 
     def _sync_horizon_transform_matrices(self) -> None:
@@ -21699,8 +23781,18 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         selected = self._selected_object
         if self._tracking_selected and selected is not None and not self._is_moon_sky_object(selected):
-            self._aim_tracking_camera(self._equatorial_to_horizon_vector(selected.ra_deg, selected.dec_deg))
-            return
+            direction = self._tracking_target_direction(selected)
+            if self._tracking_slewing:
+                target_fwd, target_up, target_right = self._reorthonormalized_camera_basis(
+                    direction,
+                    self._camera_up_for_forward(direction),
+                )
+                self._target_camera_forward = target_fwd
+                self._target_camera_up = target_up
+                self._target_camera_right = target_right
+            else:
+                self._aim_tracking_camera(direction)
+                return
         equatorial_vector = self._horizon_to_equatorial_vector(self._camera_forward)
 
         self._center_ra_deg, self._center_dec_deg = self._vector_to_equatorial(equatorial_vector)
@@ -22547,11 +24639,10 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
                 and not (self._show_ground and terrain_covers(ray))):
             return self.solar_object()
 
+        if self._pending_hit_targets_dirty:
+            self._materialize_pending_hit_targets()
+
         candidates = list(self._star_hit_grid.query(float(x), float(y)))
-
-        if not candidates:
-
-            candidates = list(self._last_projected_objects)
 
         candidates.extend(self._static_gpu_star_hit_candidates(float(x), float(y)))
 
@@ -22585,135 +24676,168 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
     ) -> list[tuple[float, float, float, SkyAtlasObject]]:
 
         if not self._static_gpu_star_projection_active() or not self._spatial_star_bins:
-
             return []
 
         rect = self._view_rect()
-
         if rect.width() <= 0.0 or rect.height() <= 0.0 or not rect.adjusted(-1.0, -1.0, 1.0, 1.0).contains(x, y):
-
             return []
 
         horizon_vector = self._screen_point_to_horizon_vector(QPointF(x, y), rect)
-
         equatorial_vector = self._horizon_to_equatorial_vector(horizon_vector)
-
         ra_deg, dec_deg = self._equatorial_vector_to_radec(equatorial_vector)
+        ra_deg = float(ra_deg) % 360.0
+        dec_deg = float(dec_deg)
 
         degrees_per_pixel = max(
             float(self._field_width_deg) / max(1.0, float(rect.width())),
             float(self._field_height_deg(rect)) / max(1.0, float(rect.height())),
         )
-
         angular_radius_deg = max(0.05, degrees_per_pixel * self._STATIC_STAR_PICK_RADIUS_PX)
+        angular_search_deg = angular_radius_deg * 1.15 + 0.02
 
         tile_size = float(self._SPATIAL_INDEX_TILE_DEG)
-
         ra_bin_count = max(1, int(math.ceil(360.0 / tile_size)))
-
         dec_bin_count = max(1, int(math.ceil(180.0 / tile_size)))
 
-        center_ra_index, center_dec_index = self._spatial_bin_key(ra_deg, dec_deg)
+        dec_lo = max(-90.0, dec_deg - angular_search_deg)
+        dec_hi = min(90.0, dec_deg + angular_search_deg)
+        dec_start = max(0, min(dec_bin_count - 1, int(math.floor((dec_lo + 90.0) / tile_size))))
+        dec_stop = max(0, min(dec_bin_count - 1, int(math.floor((dec_hi + 90.0) / tile_size))))
 
-        dec_steps = max(1, int(math.ceil(angular_radius_deg / tile_size)))
-
-        near_pole = abs(float(dec_deg)) + angular_radius_deg >= 88.0
-
+        near_pole = abs(dec_deg) + angular_search_deg >= 88.0
         if near_pole:
-
-            ra_indices = range(ra_bin_count)
-
+            ra_span_deg = 180.0
+            ra_indices: range | tuple[int, ...] = range(ra_bin_count)
         else:
+            max_abs_dec = min(89.5, abs(dec_deg) + angular_search_deg)
+            ra_span_deg = min(180.0, angular_search_deg / max(0.05, math.cos(math.radians(max_abs_dec))))
+            if ra_span_deg >= 179.0:
+                ra_indices = range(ra_bin_count)
+            else:
+                ra_lo_idx = int(math.floor(((ra_deg - ra_span_deg) % 360.0) / tile_size)) % ra_bin_count
+                ra_hi_idx = int(math.floor(((ra_deg + ra_span_deg) % 360.0) / tile_size)) % ra_bin_count
+                if ra_lo_idx <= ra_hi_idx:
+                    ra_indices = range(ra_lo_idx, ra_hi_idx + 1)
+                else:
+                    ra_indices = (*range(ra_lo_idx, ra_bin_count), *range(0, ra_hi_idx + 1))
 
-            ra_span_deg = angular_radius_deg / max(0.08, math.cos(math.radians(float(dec_deg))))
-
-            ra_steps = max(1, int(math.ceil(ra_span_deg / tile_size)))
-
-            ra_indices = tuple(
-                (center_ra_index + offset) % ra_bin_count
-                for offset in range(-ra_steps, ra_steps + 1)
-            )
-
-        dec_start = max(0, center_dec_index - dec_steps)
-
-        dec_stop = min(dec_bin_count - 1, center_dec_index + dec_steps)
-
-        magnitude_scan_cutoff = self._star_visible_magnitude_limit_for_current_fov() + STAR_VISIBILITY_FADE_WINDOW_MAG
+        # Hoist all frame-constant visibility, Moon-focus, and projection state out of the star loop.
+        base_star_limit = self._star_visible_magnitude_limit_for_current_fov()
+        fade_window = STAR_VISIBILITY_FADE_WINDOW_MAG
+        inv_two_fade = 1.0 / (fade_window * 2.0)
+        magnitude_scan_cutoff = base_star_limit + fade_window
+        moon_zoom_t = self._moon_focus_zoom_fraction()
+        moon_extreme_t = self._moon_focus_extreme_zoom_fraction() if moon_zoom_t > 0.0 else 0.0
+        selected_object = self._selected_object
+        show_ground = self._show_ground
+        ground_sin_cutoff = math.sin(math.radians(-0.9))
+        fade_offsets = self._field_fade_offsets
+        fade_all_zero = self._field_fade_all_zero_set
+        fade_progress = self._field_fade_progress
+        project = self._make_horizon_projector(rect, normalized_margin=1.02)
+        eq_to_hor = self._equatorial_to_horizon_vector
+        smoothstep = self._smoothstep
+        layer_offset_fn = self._star_visibility_layer_offset
+        appearance_for_mag = self._star_renderer.appearance_for_magnitude
+        mag_sort_key = self._magnitude_sort_key
+        spatial_star_bins = self._spatial_star_bins
+        coords_cache = self._spatial_star_bin_coords_cache
+        isfinite = math.isfinite
 
         hit_candidates: list[tuple[float, float, float, SkyAtlasObject]] = []
 
         for dec_index in range(dec_start, dec_stop + 1):
-
             for ra_index in ra_indices:
+                bin_key = (ra_index, dec_index)
+                bucket = spatial_star_bins.get(bin_key)
+                if not bucket:
+                    continue
+                if len(bucket) >= 64:
+                    cached_coords = coords_cache.get(bin_key)
+                    if cached_coords is None:
+                        b_len = len(bucket)
+                        ra_arr = np.fromiter((float(s.ra_deg) for s in bucket), dtype=np.float64, count=b_len)
+                        dec_arr = np.fromiter((float(s.dec_deg) for s in bucket), dtype=np.float64, count=b_len)
+                        cached_coords = (ra_arr, dec_arr)
+                        coords_cache[bin_key] = cached_coords
+                    else:
+                        ra_arr, dec_arr = cached_coords
+                    mask = (dec_arr >= dec_lo) & (dec_arr <= dec_hi)
+                    if not near_pole:
+                        dra_arr = np.abs(ra_arr - ra_deg)
+                        dra_arr = np.minimum(dra_arr, 360.0 - dra_arr)
+                        mask &= dra_arr <= ra_span_deg
+                    if not np.any(mask):
+                        continue
+                    candidate_stars: Sequence[SkyAtlasObject] = [bucket[idx] for idx in np.flatnonzero(mask).tolist()]
+                    sorted_early_break = False
+                else:
+                    candidate_stars = bucket
+                    sorted_early_break = True
 
-                for sky_object in self._spatial_star_bins.get((ra_index, dec_index), ()):
-
-                    magnitude = self._magnitude_sort_key(sky_object.magnitude)
-
+                for sky_object in candidate_stars:
+                    raw_mag = sky_object.magnitude
+                    if isinstance(raw_mag, (int, float)) and isfinite(raw_mag):
+                        magnitude = float(raw_mag)
+                    else:
+                        magnitude = mag_sort_key(raw_mag)
                     if magnitude > magnitude_scan_cutoff:
+                        if sorted_early_break:
+                            break
+                        continue
 
-                        break
+                    s_dec = sky_object.dec_deg
+                    if sorted_early_break:
+                        if s_dec < dec_lo or s_dec > dec_hi:
+                            continue
+                        if not near_pole:
+                            dra = abs(sky_object.ra_deg - ra_deg)
+                            if dra > 180.0:
+                                dra = 360.0 - dra
+                            if dra > ra_span_deg:
+                                continue
 
-                    visibility = self._visibility_alpha_for_magnitude(sky_object, magnitude)
-
-                    visibility, _size_scale = self._moon_focus_background_presentation(
-                        sky_object,
-                        visibility,
-                        magnitude,
-                    )
+                    if sky_object == selected_object:
+                        visibility = 1.0
+                    else:
+                        limit = base_star_limit - layer_offset_fn(magnitude)
+                        raw_alpha = (limit + fade_window - magnitude) * inv_two_fade
+                        if raw_alpha <= 0.0:
+                            continue
+                        visibility = 1.0 if raw_alpha >= 1.0 else smoothstep(raw_alpha)
+                        if fade_all_zero and sky_object in fade_all_zero:
+                            if fade_progress < 1.0:
+                                visibility *= smoothstep(fade_progress)
+                        elif fade_offsets:
+                            arrival = fade_offsets.get(sky_object, 1.0) + fade_progress
+                            if arrival < 1.0:
+                                visibility *= smoothstep(arrival)
+                        if moon_zoom_t > 0.0 and not self._is_moon_sky_object(sky_object):
+                            faint_weight = max(0.0, min(1.0, (magnitude - 1.2) / 5.8))
+                            alpha_scale = 1.0 - moon_zoom_t * (0.26 + 0.56 * faint_weight)
+                            if moon_extreme_t > 0.0:
+                                alpha_scale *= 1.0 - moon_extreme_t * (0.56 + 0.34 * faint_weight)
+                            visibility = max(0.0, min(1.0, visibility * alpha_scale))
 
                     if visibility <= 0.01:
-
                         continue
 
-                    star_horizon_vector = self._equatorial_to_horizon_vector(
-                        sky_object.ra_deg,
-                        sky_object.dec_deg,
-                    )
-
-                    altitude_deg = math.degrees(
-                        math.asin(max(-1.0, min(1.0, float(star_horizon_vector[2]))))
-                    )
-
-                    if self._show_ground and altitude_deg < -0.9 and sky_object != self._selected_object:
-
+                    star_horizon_vector = eq_to_hor(sky_object.ra_deg, s_dec)
+                    if show_ground and float(star_horizon_vector[2]) < ground_sin_cutoff and sky_object != selected_object:
                         continue
 
-                    projected = self._project_horizon_vector_to_rect(
-                        star_horizon_vector,
-                        rect,
-                        normalized_margin=1.02,
-                    )
-
+                    projected = project(star_horizon_vector)
                     if projected is None:
-
                         continue
 
-                    appearance = self._star_renderer.appearance_for_magnitude(
-                        magnitude,
-                        visibility=visibility,
-                    )
-
-                    hit_radius = max(
-                        5.5,
-                        min(
-                            12.0,
-                            float(appearance.compact_radius_px) + 3.0,
-                        ),
-                    )
-
-                    if abs(float(projected[0]) - x) > hit_radius or abs(float(projected[1]) - y) > hit_radius:
-
+                    appearance = appearance_for_mag(magnitude, visibility=visibility)
+                    hit_radius = max(5.5, min(12.0, float(appearance.compact_radius_px) + 3.0))
+                    px = float(projected[0])
+                    py = float(projected[1])
+                    if abs(px - x) > hit_radius or abs(py - y) > hit_radius:
                         continue
 
-                    hit_candidates.append(
-                        (
-                            float(projected[0]),
-                            float(projected[1]),
-                            hit_radius,
-                            sky_object,
-                        )
-                    )
+                    hit_candidates.append((px, py, hit_radius, sky_object))
 
         return hit_candidates
 
@@ -22860,7 +24984,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         self._dynamic_gpu_star_cache_key = None
         self._cached_overlay_label_key = None
         self._star_hit_grid.clear()
-        self._last_projected_objects.clear()
+        self._last_projected_objects = []
         self._hovered_object = None
         self._refresh_cached_star_field()
 
@@ -24160,7 +26284,9 @@ class _SkyAtlasOverlayContainer(QWidget):
         self._canvas = canvas
         self._dock_widget = dock_widget
         self._info_panel_widget = info_panel_widget
+        self._right_toolbar_widget: QWidget | None = None
         self._download_banner = None
+        self._toast_banner: QWidget | None = None
         self._popup_active = False
         self._dock_keyboard_focus = False
         self._dock_visible = False
@@ -24168,6 +26294,13 @@ class _SkyAtlasOverlayContainer(QWidget):
         self._dock_animation = QPropertyAnimation(self, b"dockReveal", self)
         self._dock_animation.setDuration(self._DOCK_ANIMATION_MS)
         self._dock_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._right_popup_active = False
+        self._right_toolbar_keyboard_focus = False
+        self._right_toolbar_visible = False
+        self._right_toolbar_reveal = 0.0
+        self._right_toolbar_animation = QPropertyAnimation(self, b"rightToolbarReveal", self)
+        self._right_toolbar_animation.setDuration(self._DOCK_ANIMATION_MS)
+        self._right_toolbar_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
         child_widgets = [self._canvas, self._dock_widget]
         if self._info_panel_widget is not None:
             child_widgets.append(self._info_panel_widget)
@@ -24196,6 +26329,28 @@ class _SkyAtlasOverlayContainer(QWidget):
         if self.rect().isValid() and self.width() > 0 and self.height() > 0:
             self.reposition_overlays()
 
+    def set_right_toolbar(self, toolbar: QWidget | None) -> None:
+        self._right_toolbar_widget = toolbar
+        if toolbar is not None:
+            toolbar.setParent(self)
+            toolbar.setMouseTracking(True)
+            toolbar.installEventFilter(self)
+            for button in toolbar.findChildren(QToolButton):
+                button.setMouseTracking(True)
+                button.installEventFilter(self)
+            toolbar.show()
+            toolbar.raise_()
+        if self.rect().isValid() and self.width() > 0 and self.height() > 0:
+            self.reposition_overlays()
+
+    def set_toast_banner(self, toast: QWidget | None) -> None:
+        self._toast_banner = toast
+        if toast is not None:
+            toast.setParent(self)
+            toast.raise_()
+        if self.rect().isValid() and self.width() > 0 and self.height() > 0:
+            self.reposition_overlays()
+
     def get_dock_reveal(self) -> float:
         return self._dock_reveal
 
@@ -24208,6 +26363,32 @@ class _SkyAtlasOverlayContainer(QWidget):
 
     dockReveal = Property(float, get_dock_reveal, set_dock_reveal)
 
+    def get_right_toolbar_reveal(self) -> float:
+        return self._right_toolbar_reveal
+
+    def set_right_toolbar_reveal(self, value: float) -> None:
+        resolved = max(0.0, min(1.0, float(value)))
+        if abs(resolved - self._right_toolbar_reveal) <= 1.0e-4:
+            return
+        self._right_toolbar_reveal = resolved
+        self.reposition_overlays()
+
+    rightToolbarReveal = Property(float, get_right_toolbar_reveal, set_right_toolbar_reveal)
+
+    def right_toolbar_visible_rect(self) -> QRect:
+        bounds = self.rect()
+        tb = self._right_toolbar_widget
+        if tb is None:
+            return QRect(bounds.width() - self._DOCK_MARGIN_PX - 88, max(self._DOCK_MARGIN_PX, (bounds.height() - 200) // 2), 88, 200)
+        tb.adjustSize()
+        tb_hint = tb.sizeHint()
+        tb_width = max(72, tb_hint.width())
+        tb_height = max(120, tb_hint.height())
+        visible_x = max(self._DOCK_MARGIN_PX, bounds.width() - self._DOCK_MARGIN_PX - tb_width)
+        tb_y = max(self._DOCK_MARGIN_PX, int(round((bounds.height() - tb_height) / 2.0)))
+        tb_y = min(tb_y, max(self._DOCK_MARGIN_PX, bounds.height() - self._DOCK_MARGIN_PX - tb_height))
+        return QRect(visible_x, tb_y, tb_width, tb_height)
+
     def set_popup_active(self, active: bool) -> None:
         self._popup_active = bool(active)
         if self._popup_active:
@@ -24215,20 +26396,44 @@ class _SkyAtlasOverlayContainer(QWidget):
             return
         self._update_dock_visibility(self.mapFromGlobal(QCursor.pos()))
 
+    def set_right_popup_active(self, active: bool) -> None:
+        self._right_popup_active = bool(active)
+        if self._right_popup_active:
+            self._set_right_toolbar_visible(True)
+            return
+        self._update_right_toolbar_visibility(self.mapFromGlobal(QCursor.pos()))
+
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if isinstance(watched, QToolButton):
+            in_right = self._right_toolbar_widget is not None and self._right_toolbar_widget.isAncestorOf(watched)
             if event.type() == QEvent.Type.FocusIn:
-                self._dock_keyboard_focus = event.reason() in (
+                keyboard_focus = event.reason() in (
                     Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason, Qt.FocusReason.ShortcutFocusReason,
                 )
-                if self._dock_keyboard_focus:
-                    self._set_dock_visible(True)
+                if in_right:
+                    self._right_toolbar_keyboard_focus = keyboard_focus
+                    if keyboard_focus:
+                        self._set_right_toolbar_visible(True)
+                else:
+                    self._dock_keyboard_focus = keyboard_focus
+                    if keyboard_focus:
+                        self._set_dock_visible(True)
             elif event.type() == QEvent.Type.FocusOut:
-                self._dock_keyboard_focus = False
-                QTimer.singleShot(0, self, lambda: self._update_dock_visibility(self.mapFromGlobal(QCursor.pos())))
-        if watched is self or watched is self._canvas or watched is self._dock_widget:
+                if in_right:
+                    self._right_toolbar_keyboard_focus = False
+                    QTimer.singleShot(0, self, lambda: self._update_right_toolbar_visibility(self.mapFromGlobal(QCursor.pos())))
+                else:
+                    self._dock_keyboard_focus = False
+                    QTimer.singleShot(0, self, lambda: self._update_dock_visibility(self.mapFromGlobal(QCursor.pos())))
+            elif in_right and event.type() in {QEvent.Type.MouseMove, QEvent.Type.Enter, QEvent.Type.Leave}:
+                pos = self.mapFromGlobal(QCursor.pos())
+                self._update_right_toolbar_visibility(pos)
+                self._update_dock_visibility(pos)
+        if watched is self or watched is self._canvas or watched is self._dock_widget or watched is self._right_toolbar_widget:
             if event.type() in {QEvent.Type.MouseMove, QEvent.Type.Enter, QEvent.Type.Leave}:
-                self._update_dock_visibility(self.mapFromGlobal(QCursor.pos()))
+                pos = self.mapFromGlobal(QCursor.pos())
+                self._update_dock_visibility(pos)
+                self._update_right_toolbar_visibility(pos)
         return False
 
     def resizeEvent(self, event: QResizeEvent) -> None:
@@ -24237,39 +26442,59 @@ class _SkyAtlasOverlayContainer(QWidget):
 
     def reposition_overlays(self) -> None:
         bounds = self.rect()
-        self._canvas.setGeometry(bounds)
-        if self._info_panel_widget is not None:
+        if self._canvas.geometry() != bounds:
+            self._canvas.setGeometry(bounds)
+        if self._info_panel_widget is not None and not self._info_panel_widget.isHidden():
             panel_width = min(365, max(265, bounds.width() - 2 * self._DOCK_MARGIN_PX))
             desired = self._info_panel_widget.content_height(panel_width - 4)
             panel_height = min(desired, max(140, bounds.height() - 3 * self._DOCK_MARGIN_PX - self._dock_widget.height()))
-            self._info_panel_widget.setGeometry(
+            panel_rect = QRect(
                 self._DOCK_MARGIN_PX,
                 self._DOCK_MARGIN_PX,
                 panel_width,
                 panel_height,
             )
+            if self._info_panel_widget.geometry() != panel_rect:
+                self._info_panel_widget.setGeometry(panel_rect)
         if isinstance(self._dock_widget, SkyAtlasDock):
             self._dock_widget.fit_width(bounds.width() - self._DOCK_MARGIN_PX * 2)
-        dock_width = min(max(240, self._dock_widget.sizeHint().width()), max(180, bounds.width() - self._DOCK_MARGIN_PX * 2))
-        dock_height = max(44, self._dock_widget.sizeHint().height())
+        dock_hint = self._dock_widget.sizeHint()
+        dock_width = min(max(240, dock_hint.width()), max(180, bounds.width() - self._DOCK_MARGIN_PX * 2))
+        dock_height = max(44, dock_hint.height())
         dock_x = int(round((bounds.width() - dock_width) / 2.0))
         visible_y = bounds.height() - self._DOCK_MARGIN_PX - dock_height
         hidden_y = bounds.height() - 8
         dock_y = int(round(hidden_y + ((visible_y - hidden_y) * self._dock_reveal)))
-        self._dock_widget.setGeometry(dock_x, dock_y, dock_width, dock_height)
+        dock_rect = QRect(dock_x, dock_y, dock_width, dock_height)
+        if self._dock_widget.geometry() != dock_rect:
+            self._dock_widget.setGeometry(dock_rect)
         if self._download_banner is not None and self._download_banner.isVisible():
             hint = self._download_banner.sizeHint()
             banner_width = min(max(360, hint.width() + 24), max(240, bounds.width() - 32))
             banner_height = max(56, hint.height())
             banner_x = int(round((bounds.width() - banner_width) / 2.0))
-            self._download_banner.setGeometry(banner_x, 12, banner_width, banner_height)
-        self._canvas.lower()
-        if self._info_panel_widget is not None:
-            self._info_panel_widget.raise_()
-        self._dock_widget.raise_()
-        if self._download_banner is not None:
-            self._download_banner.raise_()
-        self._canvas.setGeometry(bounds)
+            banner_rect = QRect(banner_x, 12, banner_width, banner_height)
+            if self._download_banner.geometry() != banner_rect:
+                self._download_banner.setGeometry(banner_rect)
+        if self._right_toolbar_widget is not None and not self._right_toolbar_widget.isHidden():
+            visible_rect = self.right_toolbar_visible_rect()
+            hidden_x = bounds.width() - 8
+            tb_x = int(round(hidden_x + ((visible_rect.x() - hidden_x) * self._right_toolbar_reveal)))
+            tb_rect = QRect(tb_x, visible_rect.y(), visible_rect.width(), visible_rect.height())
+            if self._right_toolbar_widget.geometry() != tb_rect:
+                self._right_toolbar_widget.setGeometry(tb_rect)
+        if self._toast_banner is not None and self._toast_banner.isVisible():
+            self._toast_banner.adjustSize()
+            toast_hint = self._toast_banner.sizeHint()
+            toast_width = min(max(180, toast_hint.width() + 24), max(180, bounds.width() - 32))
+            toast_height = max(32, toast_hint.height())
+            toast_x = int(round((bounds.width() - toast_width) / 2.0))
+            toast_y = 14
+            if self._download_banner is not None and self._download_banner.isVisible():
+                toast_y = self._download_banner.geometry().bottom() + 10
+            toast_rect = QRect(toast_x, toast_y, toast_width, toast_height)
+            if self._toast_banner.geometry() != toast_rect:
+                self._toast_banner.setGeometry(toast_rect)
 
     def reposition_download_banner(self) -> None:
         banner = self._download_banner
@@ -24314,6 +26539,44 @@ class _SkyAtlasOverlayContainer(QWidget):
         if should_show == self._dock_visible:
             return
         self._set_dock_visible(should_show)
+
+    def _set_right_toolbar_visible(self, visible: bool) -> None:
+        target = 1.0 if visible else 0.0
+        self._right_toolbar_visible = visible
+        if self._right_toolbar_animation.state() == QAbstractAnimation.State.Running:
+            try:
+                current_target = float(self._right_toolbar_animation.endValue())
+            except (TypeError, ValueError):
+                current_target = self._right_toolbar_reveal
+            if abs(current_target - target) <= 1.0e-6:
+                return
+        if abs(self._right_toolbar_reveal - target) <= 1.0e-3:
+            if self._right_toolbar_animation.state() == QAbstractAnimation.State.Running:
+                self._right_toolbar_animation.stop()
+            return
+        remaining = abs(target - self._right_toolbar_reveal)
+        self._right_toolbar_animation.stop()
+        self._right_toolbar_animation.setStartValue(self._right_toolbar_reveal)
+        self._right_toolbar_animation.setEndValue(target)
+        self._right_toolbar_animation.setDuration(max(60, int(round(self._DOCK_ANIMATION_MS * remaining))))
+        self._right_toolbar_animation.start()
+
+    def _update_right_toolbar_visibility(self, position: QPoint) -> None:
+        if self._right_toolbar_widget is None:
+            return
+        if self._right_popup_active or self._right_toolbar_keyboard_focus:
+            self._set_right_toolbar_visible(True)
+            return
+        inside_bounds = (
+            0 <= position.x() <= self.width()
+            and 0 <= position.y() <= self.height()
+        )
+        reveal_threshold = self.width() - self._DOCK_REVEAL_BAND_PX
+        tb_rect = self._right_toolbar_widget.geometry().adjusted(-8, -8, 8, 8)
+        should_show = inside_bounds and (position.x() >= reveal_threshold or tb_rect.contains(position))
+        if should_show == self._right_toolbar_visible:
+            return
+        self._set_right_toolbar_visible(should_show)
 
 
 class _SkyAtlasPopupOverlay(QWidget):
@@ -30133,6 +32396,8 @@ class MainWindow(QMainWindow):
         if app is not None:
 
             app.aboutToQuit.connect(self._handle_application_about_to_quit)
+
+        self._configure_windows_fullscreen_gl_border()
 
     def _handle_application_about_to_quit(self) -> None:
         self._force_stop_background_workers()
@@ -36147,16 +38412,14 @@ class MainWindow(QMainWindow):
         self._sky_view_milky_way_enabled_checkbox = QCheckBox("Milky Way")
         self._sky_view_milky_way_enabled_checkbox.setChecked(True)
         self._sky_view_milky_way_enabled_checkbox.toggled.connect(self._handle_sky_view_milky_way_enabled_toggled)
-        self._sky_view_milky_way_render_mode_combo = QComboBox()
-        self._sky_view_milky_way_render_mode_combo.addItem("Basic Milky Way", "basic")
-        self._sky_view_milky_way_render_mode_combo.addItem("Advanced Milky Way (16k)", "advanced")
-        self._sky_view_milky_way_render_mode_combo.addItem("High Detail Milky Way (32k)", "advanced_high_detail")
+        self._sky_view_milky_way_render_mode_combo = AtlasPanelComboBox()
         self._sky_view_milky_way_render_mode_combo.addItem("Diffuse Milky Way", "full")
+        self._sky_view_milky_way_render_mode_combo.addItem("High Detail Milky Way (32k)", "advanced_high_detail")
         self._sky_view_milky_way_render_mode_combo.setCurrentIndex(
             max(0, self._sky_view_milky_way_render_mode_combo.findData("full"))
         )
         self._sky_view_milky_way_render_mode_combo.currentIndexChanged.connect(self._handle_sky_view_milky_way_render_mode_changed)
-        self._sky_view_milky_way_resolution_combo = QComboBox()
+        self._sky_view_milky_way_resolution_combo = AtlasPanelComboBox()
         self._sky_view_milky_way_resolution_combo.addItem("Off", "off")
         self._sky_view_milky_way_resolution_combo.addItem("Low", "low")
         self._sky_view_milky_way_resolution_combo.addItem("Medium", "medium")
@@ -36179,7 +38442,7 @@ class MainWindow(QMainWindow):
         self._sky_view_milky_way_brightness_slider.valueChanged.connect(self._handle_sky_view_milky_way_brightness_changed)
         self._sky_view_milky_way_brightness_value_label = QLabel(f"{self._sky_view_milky_way_brightness_slider.value() / 100:.2f}x")
         self._sky_view_milky_way_brightness_value_label.setMinimumWidth(44)
-        self._sky_view_milky_way_tone_preset_combo = QComboBox()
+        self._sky_view_milky_way_tone_preset_combo = AtlasPanelComboBox()
         self._sky_view_milky_way_tone_preset_combo.addItem("Atlas", "atlas")
         self._sky_view_milky_way_tone_preset_combo.addItem("Dark sky", "dark-sky")
         self._sky_view_milky_way_tone_preset_combo.addItem("Source-like", "source-like")
@@ -36225,7 +38488,7 @@ class MainWindow(QMainWindow):
         self._sky_view_custom_overlay_enabled_checkbox.toggled.connect(self._handle_sky_view_custom_overlay_enabled_toggled)
         self._sky_view_custom_overlay_edit_surveys_button = QPushButton("Edit Surveys")
         self._sky_view_custom_overlay_edit_surveys_button.clicked.connect(self._open_sky_view_custom_overlay_surveys_dialog)
-        self._sky_view_custom_overlay_survey_combo = QComboBox()
+        self._sky_view_custom_overlay_survey_combo = AtlasPanelComboBox()
         self._sky_view_custom_overlay_survey_combo.setMinimumWidth(180)
         self._sky_view_custom_overlay_survey_combo.currentIndexChanged.connect(
             self._handle_sky_view_custom_overlay_survey_combo_changed
@@ -36279,7 +38542,7 @@ class MainWindow(QMainWindow):
         self._sky_view_constellation_labels_checkbox = QCheckBox("Labels")
         self._sky_view_constellation_labels_checkbox.setChecked(True)
         self._sky_view_constellation_labels_checkbox.toggled.connect(self._handle_sky_view_constellation_labels_visible_toggled)
-        self._sky_view_constellation_color_combo = QComboBox()
+        self._sky_view_constellation_color_combo = AtlasPanelComboBox()
         self._sky_view_constellation_color_combo.addItem("Blue-white", "#dfe7f2")
         self._sky_view_constellation_color_combo.addItem("Gray-white", "#cbd5e1")
         self._sky_view_constellation_color_combo.addItem("Soft cyan", "#bae6fd")
@@ -36320,7 +38583,7 @@ class MainWindow(QMainWindow):
         self._sky_view_constellation_label_size_value_label.setMinimumWidth(44)
         self._sky_view_moon_debug_overlay_checkbox = QCheckBox("Moon diagnostics overlay")
         self._sky_view_moon_debug_overlay_checkbox.toggled.connect(self._handle_sky_view_moon_debug_controls_changed)
-        self._sky_view_moon_debug_render_mode_combo = QComboBox()
+        self._sky_view_moon_debug_render_mode_combo = AtlasPanelComboBox()
         self._sky_view_moon_debug_render_mode_combo.addItem("Normal", "normal")
         self._sky_view_moon_debug_render_mode_combo.addItem("Albedo only", "albedo_only")
         self._sky_view_moon_debug_render_mode_combo.addItem("Lighting only", "lighting_only")
@@ -36872,7 +39135,12 @@ class MainWindow(QMainWindow):
         self._sky_view_search_button = QToolButton(dock_widget)
         self._sky_view_search_button.setObjectName("skyDockSearch")
 
-        self._sky_view_search_button.setToolTip("Search the sky")
+        find_shortcut_text = QKeySequence(QKeySequence.StandardKey.Find).toString(
+            QKeySequence.SequenceFormat.NativeText
+        )
+        self._sky_view_search_button.setToolTip(
+            f"Search the sky ({find_shortcut_text})" if find_shortcut_text else "Search the sky"
+        )
 
         self._sky_view_search_button.clicked.connect(self._show_sky_view_search_popup)
 
@@ -36967,8 +39235,6 @@ class MainWindow(QMainWindow):
         ))
 
         self._sky_view_canvas = _SkyAtlasViewWidget(self)
-        self._sky_view_track_button.clicked.connect(self._sky_view_canvas.set_tracking_selected)
-        self._sky_view_canvas.trackingChanged.connect(self._sky_view_track_button.setChecked)
         self._sky_view_canvas._solar_surface.changed.connect(refresh_solar_status)
         refresh_solar_status()
 
@@ -36978,6 +39244,10 @@ class MainWindow(QMainWindow):
         self._sky_view_canvas.reset_view(animate=False)
         self._apply_sky_view_custom_overlay_settings_from_disk()
         self._apply_sky_atlas_display_settings_from_disk()
+
+        self._sky_view_search_shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Find), panel)
+        self._sky_view_search_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._sky_view_search_shortcut.activated.connect(self._handle_sky_view_search_shortcut)
 
         self._sky_view_moon_debug_cycle_shortcut = QShortcut(QKeySequence("Ctrl+Shift+M"), panel)
         self._sky_view_moon_debug_cycle_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
@@ -36989,9 +39259,56 @@ class MainWindow(QMainWindow):
 
         self._sky_view_canvas.objectInfoChanged.connect(self._handle_sky_view_canvas_object_info_changed)
 
+        self._sky_view_canvas.trackingChanged.connect(self._sync_sky_view_tracking_button)
+
+        self._sky_view_canvas.fovConfigChanged.connect(self._sync_sky_view_fov_controls_from_canvas)
+
         self._sky_view_canvas.starRendererCompatibilityActivated.connect(
             self._handle_sky_view_star_renderer_compatibility_activated
         )
+
+        self._sky_view_fov_menu = self._create_sky_view_fov_menu(panel)
+        self._sky_view_screenshot_menu = self._create_sky_view_screenshot_menu(panel)
+        self._sky_view_last_screenshot_dir: Path | None = None
+
+        right_toolbar = SkyAtlasSideToolbar(panel)
+        self._sky_view_right_toolbar = right_toolbar
+
+        self._sky_view_right_track_button = QToolButton(right_toolbar)
+        self._sky_view_right_track_button.setObjectName("skyToolbarTrack")
+        self._sky_view_right_track_button.setCheckable(True)
+        self._sky_view_right_track_button.setEnabled(False)
+        self._sky_view_right_track_button.setToolTip("Track selected object (Space) — select an object first")
+        self._sky_view_right_track_button.clicked.connect(self._toggle_sky_view_tracking_from_toolbar)
+
+        self._sky_view_fov_button = QToolButton(right_toolbar)
+        self._sky_view_fov_button.setObjectName("skyToolbarFov")
+        self._sky_view_fov_button.setCheckable(True)
+        self._sky_view_fov_button.setChecked(False)
+        self._sky_view_fov_button.setToolTip("FOV calculator · Preview camera/telescope framing on the sky")
+        self._sky_view_fov_button.clicked.connect(self._show_sky_view_fov_popup)
+
+        self._sky_view_screenshot_button = QToolButton(right_toolbar)
+        self._sky_view_screenshot_button.setObjectName("skyToolbarScreenshot")
+        self._sky_view_screenshot_button.setToolTip("Screenshot · Save the screen or clean sky field locally")
+        self._sky_view_screenshot_button.clicked.connect(self._show_sky_view_screenshot_popup)
+
+        right_toolbar.set_commands(
+            (
+                (self._sky_view_right_track_button, "Track"),
+                (self._sky_view_fov_button, "FOV"),
+                (self._sky_view_screenshot_button, "Screenshot"),
+            ),
+            divider_after=(0,),
+        )
+
+        self._sky_view_toast_banner = QLabel(panel)
+        self._sky_view_toast_banner.setObjectName("skyViewToastBanner")
+        self._sky_view_toast_banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._sky_view_toast_banner.hide()
+        self._sky_view_toast_timer = QTimer(self)
+        self._sky_view_toast_timer.setSingleShot(True)
+        self._sky_view_toast_timer.timeout.connect(self._sky_view_toast_banner.hide)
 
         self._sky_view_catalog_download_banner = self._create_sky_atlas_catalog_download_banner()
         self._sky_view_catalog_download_banner.hide()
@@ -37003,6 +39320,8 @@ class MainWindow(QMainWindow):
             panel,
         )
         self._sky_view_overlay_container.set_download_banner(self._sky_view_catalog_download_banner)
+        self._sky_view_overlay_container.set_right_toolbar(self._sky_view_right_toolbar)
+        self._sky_view_overlay_container.set_toast_banner(self._sky_view_toast_banner)
 
         self._sky_view_fullscreen_popup_overlay = _SkyAtlasPopupOverlay(
             self._hide_sky_view_fullscreen_popup,
@@ -37060,6 +39379,43 @@ class MainWindow(QMainWindow):
             #skyViewBottomDock QToolButton:pressed { background: #344b61; }
             #skyViewBottomDock QToolButton:focus { border: 1px solid #a6d5f5; }
             #skyViewBottomDock QToolButton:checked:hover { background: #214957;
+            }
+            #skyViewRightToolbar {
+                background-color: rgba(12, 20, 34, 240);
+                border: 1px solid #46556d;
+                border-radius: 14px;
+            }
+            #skySideToolbarGrip { background: #667b92; border: none; border-radius: 1px; }
+            #skySideToolbarGrip[tracking="true"] { background: #eab75a; }
+            #skySideToolbarDivider { background: #344355; border: none; }
+            #skyViewRightToolbar QToolButton {
+                font-family: "Segoe UI", sans-serif; font-size: 11px; font-weight: 600;
+                color: #d7e3ef; border: 1px solid transparent; border-radius: 9px;
+                background: transparent; padding: 6px 4px;
+            }
+            #skyViewRightToolbar QToolButton:hover { background: #293b51; color: white; }
+            #skyViewRightToolbar QToolButton:pressed { background: #344b61; }
+            #skyViewRightToolbar QToolButton:focus { border: 1px solid #a6d5f5; }
+            #skyViewRightToolbar QToolButton:disabled { color: rgba(160, 178, 200, 105); }
+            #skyViewRightToolbar QToolButton:checked {
+                background: #183b46; color: #b8f1ec; border: 1px solid #60b8b5;
+            }
+            #skyViewRightToolbar QToolButton:checked:hover { background: #214957; }
+            #skyViewRightToolbar QToolButton#skyToolbarTrack:checked {
+                background: #3d2e14; color: #ffe09c; border: 1px solid #eab75a;
+            }
+            #skyViewRightToolbar QToolButton#skyToolbarTrack:checked:hover {
+                background: #4e3b19; color: #fff0c8;
+            }
+            #skyViewToastBanner {
+                background-color: rgba(14, 24, 38, 238);
+                border: 1px solid rgba(115, 198, 190, 165);
+                border-radius: 10px;
+                color: #e6f7fa;
+                font-family: "Segoe UI", sans-serif;
+                font-size: 12px;
+                font-weight: 600;
+                padding: 6px 14px;
             }
             #skyViewPopupCard {
                 background-color: rgba(2, 7, 19, 235);
@@ -37121,6 +39477,10 @@ class MainWindow(QMainWindow):
 
         self._sync_sky_view_toolbar_icons()
 
+        self._sync_sky_view_tracking_button()
+
+        self._sync_sky_view_fov_controls_from_canvas(self._sky_view_canvas.fov_config())
+
         self._prepare_sky_view_date_time_menu()
 
         self._refresh_sky_view_search_results(select_first=False)
@@ -37144,10 +39504,10 @@ class MainWindow(QMainWindow):
             #skyObjectContent QLabel#nightHeading { color: #e6f3fa; font-size: 15px; font-weight: 600; }
             #skyObjectContent QLabel#nightPeak { color: #f3cc84; font-size: 14px; font-weight: 600; }
             #skyObjectContent QFrame#rule { background: #354557; border: none; }
-            #skyObjectContent QToolButton#trackTarget { color: #d6eaf0; background: #203341;
+            #skyObjectContent QToolButton#astrobinTarget { color: #d6eaf0; background: #203341;
                 border: 1px solid #455c6b; border-radius: 5px; padding: 3px 9px; }
-            #skyObjectContent QToolButton#trackTarget:checked { background: #214953; color: #c3f5ed; }
-            #skyObjectContent QToolButton#trackTarget:focus { border-color: #9ed5e1; }
+            #skyObjectContent QToolButton#astrobinTarget:hover { background: #264254; border-color: #6f9db3; color: #eef8fc; }
+            #skyObjectContent QToolButton#astrobinTarget:focus { border-color: #9ed5e1; }
         """)
         layout = QVBoxLayout(panel.content)
         layout.setContentsMargins(15, 13, 15, 12)
@@ -37212,15 +39572,15 @@ class MainWindow(QMainWindow):
         self._sky_view_literature_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         actions = QHBoxLayout()
         actions.addWidget(self._sky_view_literature_label, 1)
-        self._sky_view_track_button = QToolButton()
-        self._sky_view_track_button.setObjectName("trackTarget")
-        self._sky_view_track_button.setText("Track")
-        self._sky_view_track_button.setToolTip("Center and track the selected object (Space). Pan to stop.")
-        self._sky_view_track_button.setCheckable(True)
-        self._sky_view_track_button.toggled.connect(
-            lambda active: self._sky_view_track_button.setText("Tracking" if active else "Track")
+        self._sky_view_astrobin_button = QToolButton()
+        self._sky_view_astrobin_button.setObjectName("astrobinTarget")
+        self._sky_view_astrobin_button.setText("AstroBin")
+        self._sky_view_astrobin_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._sky_view_astrobin_button.setToolTip(
+            "Search AstroBin for images around this object's coordinates and current FOV"
         )
-        actions.addWidget(self._sky_view_track_button, alignment=Qt.AlignmentFlag.AlignRight)
+        self._sky_view_astrobin_button.clicked.connect(self._open_sky_view_selected_object_astrobin_search)
+        actions.addWidget(self._sky_view_astrobin_button, alignment=Qt.AlignmentFlag.AlignRight)
         layout.addLayout(actions)
         layout.addStretch(1)
         self._sync_sky_view_object_panel(None)
@@ -37233,74 +39593,117 @@ class MainWindow(QMainWindow):
 
             return
 
-        if hasattr(self, "_sky_view_object_panel"):
+        def set_text_if_changed(label: QLabel, text: str) -> bool:
+            if label.text() == text:
+                return False
+            label.setText(text)
+            return True
 
-            self._sky_view_object_panel.setVisible(sky_object is not None)
+        previous_object = getattr(self, "_sky_view_card_last_object", None)
+        same_object = (
+            sky_object is not None
+            and previous_object is not None
+            and (
+                sky_object is previous_object
+                or (
+                    sky_object.name == previous_object.name
+                    and sky_object.catalog == previous_object.catalog
+                    and sky_object.object_type == previous_object.object_type
+                )
+            )
+        )
+        self._sky_view_card_last_object = sky_object
+        if not same_object:
+            self._sky_view_card_last_sync_wall_time = None
+
+        visibility_changed = False
+        if hasattr(self, "_sky_view_object_panel"):
+            target_visible = sky_object is not None
+            if self._sky_view_object_panel.isVisible() != target_visible:
+                self._sky_view_object_panel.setVisible(target_visible)
+                visibility_changed = True
+
+        layout_changed = visibility_changed or not same_object
 
         if sky_object is None:
 
-            self._sky_view_object_name_label.setText("No object selected")
+            set_text_if_changed(self._sky_view_object_name_label, "No object selected")
 
-            self._sky_view_object_catalog_label.setText("")
+            set_text_if_changed(self._sky_view_object_catalog_label, "")
 
-            self._sky_view_object_type_pill.setText("")
+            set_text_if_changed(self._sky_view_object_type_pill, "")
 
-            self._sky_view_magnitude_value_label.setText("-")
+            set_text_if_changed(self._sky_view_magnitude_value_label, "-")
 
-            self._sky_view_altitude_value_label.setText("-")
+            set_text_if_changed(self._sky_view_altitude_value_label, "-")
 
-            self._sky_view_azimuth_value_label.setText("-")
+            set_text_if_changed(self._sky_view_azimuth_value_label, "-")
 
-            self._sky_view_ra_value_label.setText("-")
+            set_text_if_changed(self._sky_view_ra_value_label, "-")
 
-            self._sky_view_dec_value_label.setText("-")
+            set_text_if_changed(self._sky_view_dec_value_label, "-")
 
-            self._sky_view_constellation_value_label.setText("-")
+            set_text_if_changed(self._sky_view_constellation_value_label, "-")
 
             if hasattr(self, "_sky_view_literature_label"):
 
-                self._sky_view_literature_label.clear()
+                if self._sky_view_literature_label.text():
+                    self._sky_view_literature_label.clear()
 
-                self._sky_view_literature_label.hide()
+                if not self._sky_view_literature_label.isHidden():
+                    self._sky_view_literature_label.hide()
+
+            if hasattr(self, "_sky_view_astrobin_button"):
+                self._sky_view_astrobin_button.setEnabled(False)
+                if not self._sky_view_astrobin_button.isHidden():
+                    self._sky_view_astrobin_button.hide()
 
         else:
 
-            title, aliases = object_names(sky_object)
-            self._sky_view_object_name_label.setText(title)
-            self._sky_view_object_catalog_label.setText("  ·  ".join(aliases[:4]))
-            self._sky_view_object_catalog_label.setToolTip("  ·  ".join(aliases))
-            self._sky_view_object_catalog_label.setVisible(bool(aliases))
-            kind = sky_object.object_type or "Object"
-            if self._sky_view_object_type_pill.text() != kind:
-                color = category_color(kind)
-                self._sky_view_object_type_pill.setStyleSheet(
-                    f"QLabel {{ color: {color}; background: #213247; border-radius: 5px; padding: 2px 7px; font-weight: 600; }}"
-                )
-                self._sky_view_object_type_pill.setText(kind)
+            if not same_object:
+                title, aliases = object_names(sky_object)
+                set_text_if_changed(self._sky_view_object_name_label, title)
+                aliases_text = "  ·  ".join(aliases[:4])
+                set_text_if_changed(self._sky_view_object_catalog_label, aliases_text)
+                self._sky_view_object_catalog_label.setToolTip("  ·  ".join(aliases))
+                self._sky_view_object_catalog_label.setVisible(bool(aliases))
+                kind = sky_object.object_type or "Object"
+                if self._sky_view_object_type_pill.text() != kind:
+                    color = category_color(kind)
+                    self._sky_view_object_type_pill.setStyleSheet(
+                        f"QLabel {{ color: {color}; background: #213247; border-radius: 5px; padding: 2px 7px; font-weight: 600; }}"
+                    )
+                    self._sky_view_object_type_pill.setText(kind)
 
-            self._sky_view_magnitude_value_label.setText(self._format_sky_view_magnitude_value(sky_object.magnitude))
+                literature_html = self._format_sky_view_literature_links(sky_object)
+                set_text_if_changed(self._sky_view_literature_label, literature_html)
+                self._sky_view_literature_label.setVisible(bool(literature_html))
+
+            if hasattr(self, "_sky_view_astrobin_button"):
+                self._sky_view_astrobin_button.setEnabled(True)
+                if self._sky_view_astrobin_button.isHidden():
+                    self._sky_view_astrobin_button.show()
+
+            set_text_if_changed(self._sky_view_constellation_value_label, sky_object.constellation)
+
+            set_text_if_changed(self._sky_view_magnitude_value_label, self._format_sky_view_magnitude_value(sky_object.magnitude))
 
             altitude_deg, azimuth_deg = self._sky_view_object_alt_az_degrees(sky_object)
 
-            self._sky_view_altitude_value_label.setText(self._format_sky_view_altitude_value(altitude_deg))
+            set_text_if_changed(self._sky_view_altitude_value_label, self._format_sky_view_altitude_value(altitude_deg))
 
-            self._sky_view_azimuth_value_label.setText(self._format_sky_view_azimuth_value(azimuth_deg))
+            set_text_if_changed(self._sky_view_azimuth_value_label, self._format_sky_view_azimuth_value(azimuth_deg))
 
-            self._sky_view_ra_value_label.setText(self._format_sky_view_ra_value(sky_object.ra_deg))
+            set_text_if_changed(self._sky_view_ra_value_label, self._format_sky_view_ra_value(sky_object.ra_deg))
 
-            self._sky_view_dec_value_label.setText(self._format_sky_view_dec_value(sky_object.dec_deg))
-
-            self._sky_view_constellation_value_label.setText(sky_object.constellation)
-
-            self._sky_view_literature_label.setText(self._format_sky_view_literature_links(sky_object))
-
-            self._sky_view_literature_label.setVisible(bool(self._sky_view_literature_label.text()))
+            set_text_if_changed(self._sky_view_dec_value_label, self._format_sky_view_dec_value(sky_object.dec_deg))
 
         canvas = getattr(self, "_sky_view_canvas", None)
         zone = getattr(getattr(self, "_settings", None), "observation_timezone", "UTC")
         self._sky_view_night_panel.set_target(sky_object, canvas, zone)
+        self._sync_sky_view_tracking_button()
         overlay = getattr(self, "_sky_view_overlay_container", None)
-        if sky_object and overlay:
+        if sky_object and overlay and layout_changed:
             overlay.reposition_overlays()
 
     @staticmethod
@@ -37318,6 +39721,526 @@ class MainWindow(QMainWindow):
             f'<a style="color:#91dbe8" href="{escape(link.url, quote=True)}">{escape(link.label)}</a>'
             for link in links
         )
+
+    def _open_sky_view_selected_object_astrobin_search(self) -> str | None:
+        canvas = getattr(self, "_sky_view_canvas", None)
+        if canvas is None:
+            return None
+        sky_object = canvas.selected_object()
+        if sky_object is None:
+            return None
+        field_width_deg = float(getattr(canvas, "_field_width_deg", 60.0))
+        url = sky_atlas_astrobin_search_url(sky_object.ra_deg, sky_object.dec_deg, field_width_deg)
+        QDesktopServices.openUrl(QUrl(url))
+        return url
+
+    def _sync_sky_view_tracking_button(self, _tracking: bool | None = None) -> None:
+        button = getattr(self, "_sky_view_right_track_button", None)
+        canvas = getattr(self, "_sky_view_canvas", None)
+        if button is None or canvas is None:
+            return
+        selected = canvas.selected_object()
+        tracking = canvas.is_tracking_selected()
+        button.blockSignals(True)
+        button.setEnabled(selected is not None)
+        button.setChecked(tracking)
+        button.setText("Tracking" if tracking else "Track")
+        if selected is None:
+            button.setToolTip("Track selected object (Space) — select an object first")
+        elif tracking:
+            button.setToolTip(f"Tracking {selected.name} — click or press Space to stop")
+        else:
+            button.setToolTip(f"Track {selected.name} (Space)")
+        button.setAccessibleName(button.toolTip())
+        button.blockSignals(False)
+        right_toolbar = getattr(self, "_sky_view_right_toolbar", None)
+        if isinstance(right_toolbar, SkyAtlasSideToolbar):
+            right_toolbar.set_tracking_indicator(tracking)
+
+    def _toggle_sky_view_tracking_from_toolbar(self) -> None:
+        canvas = getattr(self, "_sky_view_canvas", None)
+        if canvas is None:
+            return
+        if canvas.selected_object() is None:
+            self._sync_sky_view_tracking_button()
+            return
+        canvas.set_tracking_selected(not canvas.is_tracking_selected())
+        self._sync_sky_view_tracking_button()
+        canvas.setFocus()
+
+    def _create_sky_view_fov_menu(self, panel: QWidget) -> QMenu:
+        menu = QMenu(panel)
+        menu.aboutToShow.connect(lambda: self._sync_sky_view_fov_controls_from_canvas(self._sky_view_canvas.fov_config()))
+
+        card = QWidget(menu)
+        card.setObjectName("skyViewPopupCard")
+        card.setStyleSheet(ATLAS_SETTINGS_STYLE)
+        card.setMinimumWidth(360)
+
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(9)
+        layout.addWidget(panel_heading("FOV calculator", title=True))
+
+        self._sky_view_fov_enabled_checkbox = QCheckBox("Show FOV frame on sky")
+        self._sky_view_fov_enabled_checkbox.setChecked(False)
+        self._sky_view_fov_enabled_checkbox.toggled.connect(self._apply_sky_view_fov_from_controls)
+        layout.addWidget(self._sky_view_fov_enabled_checkbox)
+
+        layout.addWidget(panel_heading("Optics & sensor"))
+
+        default_focal = 500.0
+        settings = getattr(self, "_settings", None)
+        if settings is not None and getattr(settings, "telescope_focal_length_mm", None):
+            try:
+                candidate_focal = float(settings.telescope_focal_length_mm)
+                if 4.0 <= candidate_focal <= 20000.0:
+                    default_focal = candidate_focal
+            except (TypeError, ValueError):
+                pass
+
+        self._sky_view_fov_focal_spin = QDoubleSpinBox()
+        self._sky_view_fov_focal_spin.setRange(4.0, 20000.0)
+        self._sky_view_fov_focal_spin.setDecimals(1)
+        self._sky_view_fov_focal_spin.setSingleStep(10.0)
+        self._sky_view_fov_focal_spin.setAccelerated(True)
+        self._sky_view_fov_focal_spin.setSuffix(" mm")
+        self._sky_view_fov_focal_spin.setValue(default_focal)
+        self._sky_view_fov_focal_spin.valueChanged.connect(self._apply_sky_view_fov_from_controls)
+
+        self._sky_view_fov_preset_combo = AtlasPanelComboBox()
+        self._sky_view_fov_preset_combo.addItem("Custom", "custom")
+        for preset in SKY_ATLAS_SENSOR_PRESETS:
+            self._sky_view_fov_preset_combo.addItem(preset.label, preset.key)
+        default_preset_index = self._sky_view_fov_preset_combo.findData("apsc_imx571")
+        if default_preset_index >= 0:
+            self._sky_view_fov_preset_combo.setCurrentIndex(default_preset_index)
+        self._sky_view_fov_preset_combo.currentIndexChanged.connect(self._handle_sky_view_fov_preset_changed)
+
+        self._sky_view_fov_width_spin = QDoubleSpinBox()
+        self._sky_view_fov_width_spin.setRange(0.5, 200.0)
+        self._sky_view_fov_width_spin.setDecimals(2)
+        self._sky_view_fov_width_spin.setSingleStep(0.5)
+        self._sky_view_fov_width_spin.setAccelerated(True)
+        self._sky_view_fov_width_spin.setSuffix(" mm")
+        self._sky_view_fov_width_spin.setValue(23.5)
+        self._sky_view_fov_width_spin.valueChanged.connect(self._handle_sky_view_fov_sensor_dim_changed)
+
+        self._sky_view_fov_height_spin = QDoubleSpinBox()
+        self._sky_view_fov_height_spin.setRange(0.5, 200.0)
+        self._sky_view_fov_height_spin.setDecimals(2)
+        self._sky_view_fov_height_spin.setSingleStep(0.5)
+        self._sky_view_fov_height_spin.setAccelerated(True)
+        self._sky_view_fov_height_spin.setSuffix(" mm")
+        self._sky_view_fov_height_spin.setValue(15.7)
+        self._sky_view_fov_height_spin.valueChanged.connect(self._handle_sky_view_fov_sensor_dim_changed)
+
+        control_grid(
+            layout,
+            (
+                ("Focal length", self._sky_view_fov_focal_spin),
+                ("Sensor preset", self._sky_view_fov_preset_combo),
+                ("Sensor width", self._sky_view_fov_width_spin),
+                ("Sensor height", self._sky_view_fov_height_spin),
+            ),
+        )
+
+        layout.addWidget(panel_heading("Rotation (Position Angle)"))
+
+        rotation_row = QHBoxLayout()
+        rotation_row.setSpacing(8)
+        self._sky_view_fov_rotation_slider = QSlider(Qt.Orientation.Horizontal)
+        self._sky_view_fov_rotation_slider.setRange(0, 3600)
+        self._sky_view_fov_rotation_slider.setSingleStep(10)
+        self._sky_view_fov_rotation_slider.setPageStep(150)
+        self._sky_view_fov_rotation_slider.setValue(0)
+        self._sky_view_fov_rotation_slider.setAccessibleName("FOV rotation angle slider")
+        self._sky_view_fov_rotation_slider.valueChanged.connect(self._handle_sky_view_fov_rotation_slider_changed)
+
+        self._sky_view_fov_rotation_spin = QDoubleSpinBox()
+        self._sky_view_fov_rotation_spin.setRange(0.0, 360.0)
+        self._sky_view_fov_rotation_spin.setDecimals(1)
+        self._sky_view_fov_rotation_spin.setSingleStep(1.0)
+        self._sky_view_fov_rotation_spin.setAccelerated(True)
+        self._sky_view_fov_rotation_spin.setWrapping(True)
+        self._sky_view_fov_rotation_spin.setSuffix("°")
+        self._sky_view_fov_rotation_spin.setFixedWidth(114)
+        self._sky_view_fov_rotation_spin.setValue(0.0)
+        self._sky_view_fov_rotation_spin.valueChanged.connect(self._handle_sky_view_fov_rotation_spin_changed)
+
+        rotation_row.addWidget(self._sky_view_fov_rotation_slider, 1)
+        rotation_row.addWidget(self._sky_view_fov_rotation_spin)
+        layout.addLayout(rotation_row)
+
+        quick_rot_row = QHBoxLayout()
+        quick_rot_row.setSpacing(5)
+        self._sky_view_fov_rot_ccw_button = QPushButton("−90°")
+        self._sky_view_fov_rot_ccw_button.clicked.connect(lambda: self._step_sky_view_fov_rotation(-90.0))
+        self._sky_view_fov_rot_nudge_ccw_button = QPushButton("−15°")
+        self._sky_view_fov_rot_nudge_ccw_button.clicked.connect(lambda: self._step_sky_view_fov_rotation(-15.0))
+        self._sky_view_fov_rot_reset_button = QPushButton("0°")
+        self._sky_view_fov_rot_reset_button.clicked.connect(lambda: self._set_sky_view_fov_rotation_value(0.0))
+        self._sky_view_fov_rot_nudge_cw_button = QPushButton("+15°")
+        self._sky_view_fov_rot_nudge_cw_button.clicked.connect(lambda: self._step_sky_view_fov_rotation(15.0))
+        self._sky_view_fov_rot_cw_button = QPushButton("+90°")
+        self._sky_view_fov_rot_cw_button.clicked.connect(lambda: self._step_sky_view_fov_rotation(90.0))
+        for btn in (
+            self._sky_view_fov_rot_ccw_button,
+            self._sky_view_fov_rot_nudge_ccw_button,
+            self._sky_view_fov_rot_reset_button,
+            self._sky_view_fov_rot_nudge_cw_button,
+            self._sky_view_fov_rot_cw_button,
+        ):
+            quick_rot_row.addWidget(btn)
+        layout.addLayout(quick_rot_row)
+
+        summary_frame = QFrame(card)
+        summary_frame.setObjectName("skyAtlasCatalogEstimate")
+        summary_layout = QVBoxLayout(summary_frame)
+        summary_layout.setContentsMargins(10, 8, 10, 8)
+        summary_layout.setSpacing(3)
+        self._sky_view_fov_summary_label = QLabel("")
+        self._sky_view_fov_summary_label.setWordWrap(True)
+        self._sky_view_fov_summary_label.setStyleSheet("font-weight: 600; color: #c7f0f7;")
+        summary_hint = QLabel("Tip: drag the top circle handle on the sky to rotate smoothly (hold Shift for 15° steps).")
+        summary_hint.setWordWrap(True)
+        summary_hint.setStyleSheet("color: #9bb3c8; font-size: 11px;")
+        summary_layout.addWidget(self._sky_view_fov_summary_label)
+        summary_layout.addWidget(summary_hint)
+        layout.addWidget(summary_frame)
+
+        footer_row = QHBoxLayout()
+        footer_row.setSpacing(8)
+        self._sky_view_fov_swap_button = QPushButton("Swap W/H")
+        self._sky_view_fov_swap_button.clicked.connect(self._swap_sky_view_fov_sensor_axes)
+        self._sky_view_fov_fit_button = QPushButton("Zoom to fit FOV")
+        self._sky_view_fov_fit_button.clicked.connect(self._zoom_sky_view_to_fov)
+        footer_row.addWidget(self._sky_view_fov_swap_button)
+        footer_row.addWidget(self._sky_view_fov_fit_button, 1)
+        layout.addLayout(footer_row)
+
+        self._sky_view_fov_menu_action = QWidgetAction(self)
+        self._sky_view_fov_menu_action.setDefaultWidget(card)
+        menu.addAction(self._sky_view_fov_menu_action)
+
+        # Initialize canvas defaults (disabled until enabled by user).
+        self._sky_view_canvas.set_fov_config(
+            SkyAtlasFovConfig(
+                enabled=False,
+                focal_length_mm=default_focal,
+                sensor_width_mm=23.5,
+                sensor_height_mm=15.7,
+                rotation_deg=0.0,
+            )
+        )
+        self._update_sky_view_fov_summary_label()
+        return menu
+
+    def _show_sky_view_fov_popup(self) -> None:
+        canvas = getattr(self, "_sky_view_canvas", None)
+        if canvas is not None:
+            self._sky_view_fov_button.setChecked(canvas.fov_config().enabled)
+        self._show_sky_view_popup_menu(self._sky_view_fov_button, self._sky_view_fov_menu)
+
+    def _update_sky_view_fov_summary_label(self) -> None:
+        label = getattr(self, "_sky_view_fov_summary_label", None)
+        if label is None:
+            return
+        metrics = compute_sky_atlas_fov(
+            self._sky_view_fov_focal_spin.value(),
+            self._sky_view_fov_width_spin.value(),
+            self._sky_view_fov_height_spin.value(),
+        )
+        label.setText(f"Field of view: {metrics.detailed_summary()}")
+
+    def _handle_sky_view_fov_preset_changed(self) -> None:
+        key = self._sky_view_fov_preset_combo.currentData()
+        for preset in SKY_ATLAS_SENSOR_PRESETS:
+            if preset.key == key:
+                self._sky_view_fov_width_spin.blockSignals(True)
+                self._sky_view_fov_height_spin.blockSignals(True)
+                self._sky_view_fov_width_spin.setValue(preset.width_mm)
+                self._sky_view_fov_height_spin.setValue(preset.height_mm)
+                self._sky_view_fov_width_spin.blockSignals(False)
+                self._sky_view_fov_height_spin.blockSignals(False)
+                break
+        self._apply_sky_view_fov_from_controls()
+
+    def _handle_sky_view_fov_sensor_dim_changed(self) -> None:
+        matched_key = matching_sensor_preset_key(
+            self._sky_view_fov_width_spin.value(),
+            self._sky_view_fov_height_spin.value(),
+        )
+        idx = self._sky_view_fov_preset_combo.findData(matched_key)
+        if idx >= 0 and self._sky_view_fov_preset_combo.currentIndex() != idx:
+            self._sky_view_fov_preset_combo.blockSignals(True)
+            self._sky_view_fov_preset_combo.setCurrentIndex(idx)
+            self._sky_view_fov_preset_combo.blockSignals(False)
+        self._apply_sky_view_fov_from_controls()
+
+    def _handle_sky_view_fov_rotation_slider_changed(self, value: int) -> None:
+        angle = normalize_rotation_deg(value / 10.0)
+        self._sky_view_fov_rotation_spin.blockSignals(True)
+        self._sky_view_fov_rotation_spin.setValue(angle)
+        self._sky_view_fov_rotation_spin.blockSignals(False)
+        self._apply_sky_view_fov_from_controls(tau_seconds=0.025)
+
+    def _handle_sky_view_fov_rotation_spin_changed(self, value: float) -> None:
+        angle = normalize_rotation_deg(value)
+        if abs(angle - value) > 1.0e-6:
+            self._sky_view_fov_rotation_spin.blockSignals(True)
+            self._sky_view_fov_rotation_spin.setValue(angle)
+            self._sky_view_fov_rotation_spin.blockSignals(False)
+        slider_val = int(round(angle * 10.0)) % 3600
+        self._sky_view_fov_rotation_slider.blockSignals(True)
+        self._sky_view_fov_rotation_slider.setValue(slider_val)
+        self._sky_view_fov_rotation_slider.blockSignals(False)
+        self._apply_sky_view_fov_from_controls()
+
+    def _set_sky_view_fov_rotation_value(self, angle_deg: float) -> None:
+        normalized = normalize_rotation_deg(angle_deg)
+        self._sky_view_fov_rotation_spin.setValue(normalized)
+
+    def _step_sky_view_fov_rotation(self, delta_deg: float) -> None:
+        self._set_sky_view_fov_rotation_value(self._sky_view_fov_rotation_spin.value() + float(delta_deg))
+
+    def _swap_sky_view_fov_sensor_axes(self) -> None:
+        w = self._sky_view_fov_width_spin.value()
+        h = self._sky_view_fov_height_spin.value()
+        self._sky_view_fov_width_spin.blockSignals(True)
+        self._sky_view_fov_height_spin.blockSignals(True)
+        self._sky_view_fov_width_spin.setValue(h)
+        self._sky_view_fov_height_spin.setValue(w)
+        self._sky_view_fov_width_spin.blockSignals(False)
+        self._sky_view_fov_height_spin.blockSignals(False)
+        self._handle_sky_view_fov_sensor_dim_changed()
+
+    def _apply_sky_view_fov_from_controls(self, *_args: object, tau_seconds: float = 0.070) -> None:
+        self._update_sky_view_fov_summary_label()
+        canvas = getattr(self, "_sky_view_canvas", None)
+        if canvas is None:
+            return
+        config = SkyAtlasFovConfig(
+            enabled=self._sky_view_fov_enabled_checkbox.isChecked(),
+            focal_length_mm=self._sky_view_fov_focal_spin.value(),
+            sensor_width_mm=self._sky_view_fov_width_spin.value(),
+            sensor_height_mm=self._sky_view_fov_height_spin.value(),
+            rotation_deg=self._sky_view_fov_rotation_spin.value(),
+        )
+        canvas.set_fov_config(config, animate=True, tau_seconds=tau_seconds)
+        if hasattr(self, "_sky_view_fov_button"):
+            self._sky_view_fov_button.setChecked(config.enabled)
+
+    def _sync_sky_view_fov_controls_from_canvas(self, config: SkyAtlasFovConfig) -> None:
+        if not hasattr(self, "_sky_view_fov_enabled_checkbox"):
+            return
+        self._sky_view_fov_enabled_checkbox.blockSignals(True)
+        self._sky_view_fov_focal_spin.blockSignals(True)
+        self._sky_view_fov_width_spin.blockSignals(True)
+        self._sky_view_fov_height_spin.blockSignals(True)
+        self._sky_view_fov_rotation_spin.blockSignals(True)
+        self._sky_view_fov_rotation_slider.blockSignals(True)
+        self._sky_view_fov_preset_combo.blockSignals(True)
+        try:
+            self._sky_view_fov_enabled_checkbox.setChecked(config.enabled)
+            self._sky_view_fov_focal_spin.setValue(config.focal_length_mm)
+            self._sky_view_fov_width_spin.setValue(config.sensor_width_mm)
+            self._sky_view_fov_height_spin.setValue(config.sensor_height_mm)
+            angle = normalize_rotation_deg(config.rotation_deg)
+            self._sky_view_fov_rotation_spin.setValue(angle)
+            self._sky_view_fov_rotation_slider.setValue(int(round(angle * 10.0)) % 3600)
+            matched_key = matching_sensor_preset_key(config.sensor_width_mm, config.sensor_height_mm)
+            idx = self._sky_view_fov_preset_combo.findData(matched_key)
+            if idx >= 0:
+                self._sky_view_fov_preset_combo.setCurrentIndex(idx)
+        finally:
+            self._sky_view_fov_enabled_checkbox.blockSignals(False)
+            self._sky_view_fov_focal_spin.blockSignals(False)
+            self._sky_view_fov_width_spin.blockSignals(False)
+            self._sky_view_fov_height_spin.blockSignals(False)
+            self._sky_view_fov_rotation_spin.blockSignals(False)
+            self._sky_view_fov_rotation_slider.blockSignals(False)
+            self._sky_view_fov_preset_combo.blockSignals(False)
+        if hasattr(self, "_sky_view_fov_button"):
+            self._sky_view_fov_button.setChecked(config.enabled)
+        self._update_sky_view_fov_summary_label()
+
+    def _zoom_sky_view_to_fov(self) -> None:
+        canvas = getattr(self, "_sky_view_canvas", None)
+        if canvas is None:
+            return
+        if not self._sky_view_fov_enabled_checkbox.isChecked():
+            self._sky_view_fov_enabled_checkbox.setChecked(True)
+        metrics = compute_sky_atlas_fov(
+            self._sky_view_fov_focal_spin.value(),
+            self._sky_view_fov_width_spin.value(),
+            self._sky_view_fov_height_spin.value(),
+        )
+        rect = canvas._view_rect()
+        aspect = max(0.3, float(rect.width()) / max(1.0, float(rect.height())))
+        target_width = max(metrics.diagonal_deg * 1.45, metrics.diagonal_deg * 1.45 * aspect * 0.72)
+        target_width = max(canvas._minimum_field_width_deg(), min(180.0, target_width))
+        canvas._set_camera_target(canvas._center_ra_deg, canvas._center_dec_deg, target_width, animate=True)
+
+    def _create_sky_view_screenshot_menu(self, panel: QWidget) -> QMenu:
+        menu = QMenu(panel)
+        card = QWidget(menu)
+        card.setObjectName("skyViewPopupCard")
+        card.setStyleSheet(ATLAS_SETTINGS_STYLE)
+        card.setMinimumWidth(330)
+
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(10)
+        layout.addWidget(panel_heading("Screenshot", title=True))
+
+        intro = QLabel("Save the current Sky Atlas view locally as a PNG or JPEG image.")
+        intro.setWordWrap(True)
+        intro.setStyleSheet("color: #adc2d6; font-size: 12px;")
+        layout.addWidget(intro)
+
+        self._sky_view_screenshot_screen_button = QPushButton("Capture screen (with menus and text)")
+        self._sky_view_screenshot_screen_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._sky_view_screenshot_screen_button.clicked.connect(
+            lambda: self._save_sky_view_screenshot(field_only=False)
+        )
+        screen_hint = QLabel("Includes the sky, object panel, toolbar, and bottom-left coordinate readout.")
+        screen_hint.setWordWrap(True)
+        screen_hint.setStyleSheet("color: #93abc2; font-size: 11px;")
+        layout.addWidget(self._sky_view_screenshot_screen_button)
+        layout.addWidget(screen_hint)
+
+        self._sky_view_screenshot_field_button = QPushButton("Capture field only")
+        self._sky_view_screenshot_field_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._sky_view_screenshot_field_button.clicked.connect(
+            lambda: self._save_sky_view_screenshot(field_only=True)
+        )
+        field_hint = QLabel(
+            "Saves only the sky field without menus, HUD text, or controls. "
+            "Keeps active constellations, grids, horizon, and overlays."
+        )
+        field_hint.setWordWrap(True)
+        field_hint.setStyleSheet("color: #93abc2; font-size: 11px;")
+        layout.addWidget(self._sky_view_screenshot_field_button)
+        layout.addWidget(field_hint)
+
+        self._sky_view_screenshot_menu_action = QWidgetAction(self)
+        self._sky_view_screenshot_menu_action.setDefaultWidget(card)
+        menu.addAction(self._sky_view_screenshot_menu_action)
+        return menu
+
+    def _show_sky_view_screenshot_popup(self) -> None:
+        self._show_sky_view_popup_menu(self._sky_view_screenshot_button, self._sky_view_screenshot_menu)
+
+    def _show_sky_view_toast(self, message: str, *, duration_ms: int = 2800) -> None:
+        toast = getattr(self, "_sky_view_toast_banner", None)
+        timer = getattr(self, "_sky_view_toast_timer", None)
+        if toast is None or timer is None:
+            return
+        toast.setText(message)
+        toast.adjustSize()
+        toast.show()
+        toast.raise_()
+        self._refresh_sky_view_overlay_geometry()
+        timer.start(max(500, int(duration_ms)))
+
+    def _capture_sky_view_full_screen_image(self) -> QImage:
+        canvas = self._sky_view_canvas
+        overlay_container = getattr(self, "_sky_view_overlay_container", None)
+        canvas.repaint()
+        base = canvas.grabFramebuffer().convertToFormat(QImage.Format.Format_ARGB32)
+        if base.isNull() or overlay_container is None:
+            return base
+        # Normalize base DPR to 1.0 so QPainter operates in exact framebuffer pixel coordinates.
+        base.setDevicePixelRatio(1.0)
+        logical_w = max(1.0, float(canvas.width()))
+        logical_h = max(1.0, float(canvas.height()))
+        scale_x = float(base.width()) / logical_w
+        scale_y = float(base.height()) / logical_h
+        container_rect = overlay_container.rect()
+        painter = QPainter(base)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            for widget in (
+                getattr(self, "_sky_view_object_panel", None),
+                getattr(self, "_sky_view_overlay_menu_bar", None),
+                getattr(self, "_sky_view_right_toolbar", None),
+                getattr(self, "_sky_view_catalog_download_banner", None),
+            ):
+                if widget is None or widget.isHidden() or not widget.isVisible():
+                    continue
+                geom = widget.geometry()
+                if not geom.isValid() or not geom.intersects(container_rect):
+                    continue
+                sub_w = max(1, int(round(geom.width() * scale_x)))
+                sub_h = max(1, int(round(geom.height() * scale_y)))
+                sub_img = QImage(sub_w, sub_h, QImage.Format.Format_ARGB32_Premultiplied)
+                sub_img.fill(Qt.GlobalColor.transparent)
+                sub_img.setDevicePixelRatio(scale_x)
+                widget.render(sub_img)
+                target = QRectF(
+                    geom.x() * scale_x,
+                    geom.y() * scale_y,
+                    geom.width() * scale_x,
+                    geom.height() * scale_y,
+                )
+                painter.drawImage(target, sub_img)
+        finally:
+            painter.end()
+        return base.convertToFormat(QImage.Format.Format_RGB32)
+
+    def _capture_sky_view_screenshot_image(self, *, field_only: bool) -> QImage:
+        self._hide_sky_view_fullscreen_popup()
+        screenshot_menu = getattr(self, "_sky_view_screenshot_menu", None)
+        if isinstance(screenshot_menu, QMenu) and screenshot_menu.isVisible():
+            screenshot_menu.hide()
+        toast = getattr(self, "_sky_view_toast_banner", None)
+        if toast is not None and toast.isVisible():
+            toast.hide()
+        QCoreApplication.processEvents()
+        if field_only:
+            return self._sky_view_canvas.capture_clean_field_image().convertToFormat(QImage.Format.Format_RGB32)
+        return self._capture_sky_view_full_screen_image()
+
+    def _default_sky_view_screenshot_path(self, *, field_only: bool) -> Path:
+        directory = getattr(self, "_sky_view_last_screenshot_dir", None)
+        if directory is None or not directory.exists():
+            pictures = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.PicturesLocation)
+            directory = Path(pictures) if pictures and Path(pictures).exists() else Path.home()
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        suffix = "field" if field_only else "screen"
+        return directory / f"sky-atlas-{suffix}-{stamp}.png"
+
+    def _save_sky_view_screenshot(self, *, field_only: bool) -> Path | None:
+        image = self._capture_sky_view_screenshot_image(field_only=field_only)
+        if image.isNull():
+            self._show_sky_view_toast("Could not capture Sky Atlas screenshot.")
+            return None
+        default_path = self._default_sky_view_screenshot_path(field_only=field_only)
+        title = "Save Sky Atlas Field Screenshot" if field_only else "Save Sky Atlas Screenshot"
+        selected_path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            title,
+            str(default_path),
+            "PNG Image (*.png);;JPEG Image (*.jpg *.jpeg)",
+        )
+        if not selected_path:
+            return None
+        save_path = Path(selected_path)
+        if not save_path.suffix:
+            save_path = save_path.with_suffix(".jpg" if "JPEG" in selected_filter else ".png")
+        quality = 95 if save_path.suffix.casefold() in {".jpg", ".jpeg"} else -1
+        if not image.save(str(save_path), quality=quality):
+            QMessageBox.warning(self, title, f"Could not save screenshot to:\n{save_path}")
+            return None
+        self._sky_view_last_screenshot_dir = save_path.parent
+        mode_label = "field screenshot" if field_only else "screenshot"
+        if hasattr(self, "_sky_view_status_label"):
+            self._sky_view_status_label.setText(f"Saved {mode_label}: {save_path.name}")
+        self.statusBar().showMessage(f"Saved Sky Atlas {mode_label}: {save_path}", 6000)
+        self._show_sky_view_toast(f"Saved {mode_label}: {save_path.name}")
+        return save_path
 
     @staticmethod
     def _format_sky_view_magnitude_value(magnitude: float | None) -> str:
@@ -38018,6 +40941,11 @@ class MainWindow(QMainWindow):
 
             self._sky_view_search_dialog = None
 
+    def _handle_sky_view_search_shortcut(self) -> None:
+        if self._current_app_mode() != AppMode.SKY_VIEW:
+            return
+        self._show_sky_view_search_popup()
+
     def _show_sky_view_search_popup(self) -> None:
 
         existing = getattr(self, "_sky_view_search_dialog", None)
@@ -38032,7 +40960,8 @@ class MainWindow(QMainWindow):
 
             existing.activateWindow()
 
-            existing.search_input.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+            existing.search_input.setFocus(Qt.FocusReason.ShortcutFocusReason)
+            existing.search_input.selectAll()
 
             return
 
@@ -38054,6 +40983,9 @@ class MainWindow(QMainWindow):
 
         dialog.activateWindow()
 
+        dialog.search_input.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        dialog.search_input.selectAll()
+
     def _refresh_sky_view_overlay_geometry(self) -> None:
 
         overlay_container = getattr(self, "_sky_view_overlay_container", None)
@@ -38074,6 +41006,14 @@ class MainWindow(QMainWindow):
 
             overlay_container.set_popup_active(active)
 
+    def _set_sky_view_right_popup_active(self, active: bool) -> None:
+
+        overlay_container = getattr(self, "_sky_view_overlay_container", None)
+
+        if isinstance(overlay_container, _SkyAtlasOverlayContainer):
+
+            overlay_container.set_right_popup_active(active)
+
     def _show_sky_view_popup_menu(self, button: QWidget, menu: QMenu) -> None:
 
         if menu is getattr(self, "_sky_view_date_time_menu", None):
@@ -38089,14 +41029,27 @@ class MainWindow(QMainWindow):
             self._prepare_sky_view_solar_status()
         self._prepare_sky_view_popup_menu_size(menu)
 
-        # A combo list needs its own Qt popup. Hosting the Atmosphere card
-        # inside the atlas avoids a competing native QMenu mouse grab.
-        use_overlay = is_atmosphere or self._should_use_sky_view_fullscreen_popup_overlay(button)
+        # A combo list needs its own Qt popup. Hosting cards that contain combo
+        # boxes inside the atlas avoids a competing native QMenu mouse grab.
+        uses_combo_overlay = menu in {
+            getattr(self, "_sky_view_atmosphere_menu", None),
+            getattr(self, "_sky_view_options_menu", None),
+            getattr(self, "_sky_view_custom_overlay_menu", None),
+            getattr(self, "_sky_view_fov_menu", None),
+            getattr(self, "_sky_view_screenshot_menu", None),
+        }
+        use_overlay = uses_combo_overlay or self._should_use_sky_view_fullscreen_popup_overlay(button)
         if use_overlay and self._show_sky_view_fullscreen_popup(button, menu):
 
             return
 
         self._hide_sky_view_fullscreen_popup()
+
+        popup_card_widget = self._sky_view_popup_card_widget(menu)
+
+        if popup_card_widget is not None and (popup_card_widget.parentWidget() is not menu or popup_card_widget.isHidden()):
+
+            self._restore_sky_view_popup_card_to_menu(menu, popup_card_widget)
 
         self._set_sky_view_popup_active(True)
 
@@ -38841,6 +41794,13 @@ class MainWindow(QMainWindow):
         self._sky_view_settings_button.setIcon(dock_icon("gear"))
 
         self._sky_view_options_button.setIcon(dock_icon("options"))
+
+        if hasattr(self, "_sky_view_right_track_button"):
+            self._sky_view_right_track_button.setIcon(dock_icon("track"))
+        if hasattr(self, "_sky_view_fov_button"):
+            self._sky_view_fov_button.setIcon(dock_icon("fov"))
+        if hasattr(self, "_sky_view_screenshot_button"):
+            self._sky_view_screenshot_button.setIcon(dock_icon("screenshot"))
 
         host_window = self.window()
 
@@ -100403,6 +103363,11 @@ class MainWindow(QMainWindow):
 
     def _sky_view_popup_card_widget(self, menu: QMenu) -> QWidget | None:
 
+        if menu is getattr(self, "_sky_view_fullscreen_popup_menu", None):
+            stored_card = getattr(self, "_sky_view_fullscreen_popup_card_widget", None)
+            if isinstance(stored_card, QWidget):
+                return stored_card
+
         for action in menu.actions():
 
             if isinstance(action, QWidgetAction):
@@ -100481,17 +103446,26 @@ class MainWindow(QMainWindow):
 
         button_bottom_left = button.mapTo(overlay_container, QPoint(0, button.height()))
 
-        popup_x = int(round(button_top_left.x() + (button.width() - popup_size.width()) / 2.0))
+        right_toolbar = getattr(self, "_sky_view_right_toolbar", None)
+        if isinstance(right_toolbar, QWidget) and (button is right_toolbar or right_toolbar.isAncestorOf(button)):
+            visible_tb_rect = overlay_container.right_toolbar_visible_rect()
+            popup_x = visible_tb_rect.x() - popup_size.width() - 12
+            popup_x = max(8, min(popup_x, overlay_bounds.width() - popup_size.width() - 8))
+            button_y_in_tb = button.mapTo(right_toolbar, QPoint(0, 0)).y()
+            popup_y = int(round(visible_tb_rect.y() + button_y_in_tb + (button.height() - popup_size.height()) / 2.0))
+            popup_y = max(8, min(popup_y, overlay_bounds.height() - popup_size.height() - 8))
+        else:
+            popup_x = int(round(button_top_left.x() + (button.width() - popup_size.width()) / 2.0))
 
-        popup_x = max(8, min(popup_x, overlay_bounds.width() - popup_size.width() - 8))
+            popup_x = max(8, min(popup_x, overlay_bounds.width() - popup_size.width() - 8))
 
-        popup_y = button_top_left.y() - popup_size.height() - 12
+            popup_y = button_top_left.y() - popup_size.height() - 12
 
-        if popup_y < 8:
+            if popup_y < 8:
 
-            popup_y = button_bottom_left.y() + 12
+                popup_y = button_bottom_left.y() + 12
 
-        popup_y = max(8, min(popup_y, overlay_bounds.height() - popup_size.height() - 8))
+            popup_y = max(8, min(popup_y, overlay_bounds.height() - popup_size.height() - 8))
 
         popup_card_widget.setGeometry(popup_x, popup_y, popup_size.width(), popup_size.height())
 
@@ -100519,6 +103493,14 @@ class MainWindow(QMainWindow):
 
         self._hide_sky_view_fullscreen_popup()
 
+        widget_action: QWidgetAction | None = None
+        for action in menu.actions():
+            if isinstance(action, QWidgetAction) and action.defaultWidget() is popup_card_widget:
+                widget_action = action
+                break
+        if widget_action is not None:
+            menu.removeAction(widget_action)
+
         popup_overlay.setGeometry(overlay_container.rect())
 
         popup_card_widget.hide()
@@ -100539,7 +103521,18 @@ class MainWindow(QMainWindow):
 
         self._sky_view_fullscreen_popup_button = button
 
-        self._set_sky_view_popup_active(True)
+        self._sky_view_fullscreen_popup_card_widget = popup_card_widget
+
+        self._sky_view_fullscreen_popup_widget_action = widget_action
+
+        right_toolbar = getattr(self, "_sky_view_right_toolbar", None)
+        from_right_toolbar = isinstance(right_toolbar, QWidget) and (
+            button is right_toolbar or right_toolbar.isAncestorOf(button)
+        )
+        if from_right_toolbar:
+            self._set_sky_view_right_popup_active(True)
+        else:
+            self._set_sky_view_popup_active(True)
 
         popup_overlay.raise_()
 
@@ -100581,11 +103574,47 @@ class MainWindow(QMainWindow):
 
         popup_card_widget.raise_()
 
+    def _restore_sky_view_popup_card_to_menu(
+        self,
+        menu: QMenu,
+        popup_card_widget: QWidget,
+        widget_action: QWidgetAction | None = None,
+    ) -> None:
+
+        if widget_action is None:
+            for action in menu.actions():
+
+                if isinstance(action, QWidgetAction) and action.defaultWidget() is popup_card_widget:
+
+                    widget_action = action
+
+                    break
+
+        if widget_action is not None and widget_action in menu.actions():
+
+            menu.removeAction(widget_action)
+
+        popup_card_widget.setParent(menu)
+
+        popup_card_widget.move(0, 0)
+
+        # Clear explicit WA_WState_Hidden while keeping the hidden QMenu itself closed,
+        # then re-attach the QWidgetAction so QMenu re-registers its internal layout item.
+        popup_card_widget.show()
+
+        if widget_action is not None:
+
+            menu.addAction(widget_action)
+
+        menu.adjustSize()
+
     def _hide_sky_view_fullscreen_popup(self) -> None:
 
         popup_overlay = getattr(self, "_sky_view_fullscreen_popup_overlay", None)
 
         popup_menu = getattr(self, "_sky_view_fullscreen_popup_menu", None)
+
+        popup_widget_action = getattr(self, "_sky_view_fullscreen_popup_widget_action", None)
 
         popup_card_widget = self._sky_view_popup_card_widget(popup_menu) if isinstance(popup_menu, QMenu) else None
 
@@ -100593,9 +103622,11 @@ class MainWindow(QMainWindow):
 
         if popup_card_widget is not None and isinstance(popup_menu, QMenu):
 
-            popup_card_widget.hide()
-
-            popup_card_widget.setParent(popup_menu)
+            self._restore_sky_view_popup_card_to_menu(
+                popup_menu,
+                popup_card_widget,
+                widget_action=popup_widget_action if isinstance(popup_widget_action, QWidgetAction) else None,
+            )
 
         if isinstance(popup_overlay, _SkyAtlasPopupOverlay):
 
@@ -100605,9 +103636,14 @@ class MainWindow(QMainWindow):
 
         self._sky_view_fullscreen_popup_button = None
 
+        self._sky_view_fullscreen_popup_card_widget = None
+
+        self._sky_view_fullscreen_popup_widget_action = None
+
         if had_popup:
 
             self._set_sky_view_popup_active(False)
+            self._set_sky_view_right_popup_active(False)
 
     def _close_sky_view_popup(self, menu: QMenu) -> None:
 
@@ -101003,8 +104039,12 @@ class MainWindow(QMainWindow):
             selected = self._sky_view_canvas.selected_object()
             if selected and self._sky_view_object_panel.isVisible():
                 minute = int(resolved_time.timestamp() // 60)
-                if getattr(self, "_sky_view_card_minute", None) != minute:
+                last_sync_wall = getattr(self, "_sky_view_card_last_sync_wall_time", None)
+                if getattr(self, "_sky_view_card_minute", None) != minute and (
+                    last_sync_wall is None or (wall_time - float(last_sync_wall)) >= 0.20
+                ):
                     self._sky_view_card_minute = minute
+                    self._sky_view_card_last_sync_wall_time = wall_time
                     self._sync_sky_view_object_panel(selected)
 
             paints_requested = 1
@@ -101120,6 +104160,51 @@ class MainWindow(QMainWindow):
 
         self.statusBar().showMessage(f"Moon debug mode: {combo.currentText()}", 2500)
 
+    def _configure_windows_fullscreen_gl_border(self) -> None:
+
+        """Preserve DWM compositing in Windows fullscreen so popups render above QOpenGLWidget."""
+
+        if os.name != "nt" or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+
+            return
+
+        try:
+
+            self.winId()
+
+            window_handle = self.windowHandle()
+
+            if window_handle is not None and not window_handle.property("_q_has_border_in_fullscreen"):
+
+                window_handle.destroy()
+
+                window_handle.setProperty("_q_has_border_in_fullscreen", True)
+
+                window_handle.create()
+
+        except Exception:
+
+            pass
+
+    def _close_all_sky_view_popups(self) -> None:
+
+        self._hide_sky_view_fullscreen_popup()
+
+        for attr_name in (
+            "_sky_view_options_menu",
+            "_sky_view_atmosphere_menu",
+            "_sky_view_custom_overlay_menu",
+            "_sky_view_search_menu",
+            "_sky_view_date_time_menu",
+            "_sky_view_location_menu",
+        ):
+
+            menu = getattr(self, attr_name, None)
+
+            if isinstance(menu, QMenu) and menu.isVisible():
+
+                menu.close()
+
     def _sync_full_screen_window_chrome(self) -> None:
 
         immersive = self.isFullScreen()
@@ -101141,6 +104226,12 @@ class MainWindow(QMainWindow):
         super().changeEvent(event)
 
         if event.type() == QEvent.Type.WindowStateChange:
+
+            was_full_screen = bool(getattr(event, "oldState", lambda: Qt.WindowState.WindowNoState)() & Qt.WindowState.WindowFullScreen)
+
+            if was_full_screen != self.isFullScreen():
+
+                self._close_all_sky_view_popups()
 
             self._sync_full_screen_window_chrome()
 

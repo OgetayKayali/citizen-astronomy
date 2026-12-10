@@ -1357,6 +1357,9 @@ class PhotometryPipeline:
             comparison_pool = {}
             fields = [result.solved_field for _, result in solved_results if result.solved_field]
             filters = tuple(sorted({scan.metadata.filter_name for scan, _ in solved_results if scan.metadata.filter_name}))
+            pool_size = max(1, settings.nearby_reference_count) + 2
+            if settings.nearby_reference_count == 2 and settings.comparison_pair_method in ("pair_scatter", "field_scatter"):
+                pool_size = 12
             # Sample both orientations and the middle of a dithered sequence.
             # Pool reserves let the per-frame selector substitute a valid comparison.
             for index in sorted({0, len(fields) // 2, len(fields) - 1}):
@@ -1365,7 +1368,7 @@ class PhotometryPipeline:
                     eligible, field_catalog.variable_stars + automatic_variable_stars,
                     minimum_magnitude=settings.reference_star_min_magnitude,
                     maximum_magnitude=settings.reference_star_max_magnitude,
-                    per_target_count=max(1, settings.nearby_reference_count) + 2,
+                    per_target_count=pool_size,
                     target_stars=automatic_variable_stars, filter_names=filters,
                 ):
                     comparison_pool[star.source_id] = star
@@ -1408,7 +1411,7 @@ class PhotometryPipeline:
 
                 progress_callback,
 
-                f"Selected {len(automatic_reference_stars)} Gaia reference star(s) for differential photometry; using up to {settings.nearby_reference_count} magnitude-matched comparison star(s) per variable.",
+                f"Selected {len(automatic_reference_stars)} Gaia reference candidate(s); using up to {settings.nearby_reference_count} comparisons per variable ({settings.comparison_pair_method}).",
 
             )
 
@@ -1651,7 +1654,10 @@ class PhotometryPipeline:
 
         _emit_progress(progress_callback, f"Applying differential photometry to {len(measurements)} measurement row(s).")
 
-        measurements = apply_differential_photometry(measurements, nearby_reference_count=settings.nearby_reference_count)
+        measurements = apply_differential_photometry(
+            measurements, nearby_reference_count=settings.nearby_reference_count,
+            comparison_pair_method="catalog" if using_manual_mode else settings.comparison_pair_method,
+        )
 
         _emit_progress(progress_callback, "Scoring measurement quality and marking low-quality points for the cleaned view.")
 
@@ -3942,6 +3948,7 @@ def _processing_report_cache_inputs(
         "reference_star_min_magnitude": settings.reference_star_min_magnitude,
         "reference_star_max_magnitude": settings.reference_star_max_magnitude,
         "nearby_reference_count": int(settings.nearby_reference_count),
+        "comparison_pair_method": settings.comparison_pair_method,
         "transformation": {
             "version": 1, "enabled": settings.transformation_enabled,
             "profiles": settings.transformation_profiles, "selected": settings.transformation_profile_id,

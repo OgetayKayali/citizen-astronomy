@@ -29,6 +29,9 @@ _GLYPHS = {
     "options": '<path d="M3.5 6h4m4.5 0h8.5m-17 6H14m4.5 0h2m-17 6h2m4.5 0h10.5"/><g class="accent"><circle cx="9.7" cy="6" r="2.2"/><circle cx="16.2" cy="12" r="2.2"/><circle cx="7.7" cy="18" r="2.2"/></g>',
     "fullscreen": '<path d="M14.3 3.8h5.9v5.9m0-5.9-6.4 6.4M9.7 20.2H3.8v-5.9m0 5.9 6.4-6.4"/>',
     "fullscreen-exit": '<path d="M20.2 3.8 14 10m0-5.8V10h5.8M3.8 20.2 10 14m0 5.8V14H4.2"/>',
+    "track": '<circle cx="12" cy="12" r="6.8"/><path class="accent" d="M12 2.4v3.4M12 18.2v3.4M2.4 12h3.4M18.2 12h3.4"/><circle class="solid" cx="12" cy="12" r="2.1"/>',
+    "fov": '<path d="M4.2 8.8V5.8h3.4M19.8 8.8V5.8h-3.4M4.2 15.2v3h3.4M19.8 15.2v3h-3.4"/><rect class="accent" x="5.4" y="7" width="13.2" height="10" rx="1.2"/><path class="accent" d="M12 10.2v3.6M10.2 12h3.6"/>',
+    "screenshot": '<path d="M3.6 8.2a2 2 0 0 1 2-2h2.2l1.4-2h5.6l1.4 2h2.2a2 2 0 0 1 2 2v9.6a2 2 0 0 1-2 2H5.6a2 2 0 0 1-2-2Z"/><circle class="accent" cx="12" cy="12.8" r="3.4"/><circle class="solid" cx="17.5" cy="9.2" r="0.9"/>',
 }
 
 
@@ -112,6 +115,7 @@ class SkyAtlasDock(QWidget):
             divider.setFixedSize(1, 29)
 
     def set_commands(self, commands: tuple[tuple[QWidget, str], ...]) -> None:
+        self._last_fit_key = None
         self._buttons = tuple(button for button, _ in commands)
         for button, label in commands:
             if isinstance(button, AtlasPlaybackControl):
@@ -128,6 +132,10 @@ class SkyAtlasDock(QWidget):
     def fit_width(self, available: int) -> None:
         if not self._buttons:
             return
+        fit_key = (int(available), tuple((id(w), w.text() if hasattr(w, "text") else None) for w in self._buttons))
+        if getattr(self, "_last_fit_key", None) == fit_key:
+            return
+        self._last_fit_key = fit_key
         self.ensurePolished()
         margins = self.layout().contentsMargins()
         usable = available - margins.left() - margins.right() - 4
@@ -173,3 +181,63 @@ class SkyAtlasDock(QWidget):
                         QWidget.setTabOrder(previous, target)
                     previous = target
         self.layout().invalidate()
+
+
+class SkyAtlasSideToolbar(QWidget):
+    """Collapsible right-side vertical toolbar for Sky Atlas tracking status and tools."""
+
+    _BUTTON_WIDTH_PX = 74
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setObjectName("skyViewRightToolbar")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self._buttons: tuple[QToolButton, ...] = ()
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(3, 8, 7, 8)
+        outer.setSpacing(4)
+        self._grip = QFrame(self)
+        self._grip.setObjectName("skySideToolbarGrip")
+        self._grip.setFixedSize(2, 34)
+        outer.addWidget(self._grip, alignment=Qt.AlignmentFlag.AlignVCenter)
+        self._layout = QVBoxLayout()
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(4)
+        outer.addLayout(self._layout)
+
+    def set_tracking_indicator(self, active: bool) -> None:
+        self._grip.setProperty("tracking", bool(active))
+        self._grip.style().unpolish(self._grip)
+        self._grip.style().polish(self._grip)
+        self._grip.update()
+
+    def set_commands(self, commands: tuple[tuple[QToolButton, str], ...], *, divider_after: tuple[int, ...] = (0,)) -> None:
+        while self._layout.count():
+            item = self._layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None and widget.objectName() == "skySideToolbarDivider":
+                widget.deleteLater()
+        self._buttons = tuple(button for button, _ in commands)
+        divider_indices = set(divider_after)
+        previous: QToolButton | None = None
+        for index, (button, label) in enumerate(commands):
+            button.setText(label)
+            if not button.accessibleName():
+                button.setAccessibleName(button.toolTip() or label)
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            button.setIconSize(QSize(22, 22))
+            button.setFixedWidth(self._BUTTON_WIDTH_PX)
+            button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+            button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignHCenter)
+            if previous is not None:
+                QWidget.setTabOrder(previous, button)
+            previous = button
+            if index in divider_indices and index < len(commands) - 1:
+                divider = QFrame(self)
+                divider.setObjectName("skySideToolbarDivider")
+                divider.setFixedSize(46, 1)
+                self._layout.addWidget(divider, alignment=Qt.AlignmentFlag.AlignHCenter)
+        self._layout.invalidate()
+        self.adjustSize()

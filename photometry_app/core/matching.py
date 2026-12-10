@@ -7,6 +7,7 @@ from statistics import median
 from datetime import timedelta
 from photometry_app.core.standard_magnitude import get_band_magnitudes, normalize_photometric_band
 from photometry_app.core.scan_comps import DEFAULT_COMPS_PER_SET
+from photometry_app.core.reference_pairs import rank_reference_pairs
 
 import numpy as np
 from astropy.coordinates import SkyCoord
@@ -102,6 +103,7 @@ def select_reference_stars(
 def apply_differential_photometry(
     measurements: list[PhotometryMeasurement],
     nearby_reference_count: int = DEFAULT_COMPS_PER_SET,
+    comparison_pair_method: str = "catalog",
 ) -> list[PhotometryMeasurement]:
     grouped_references: dict[tuple[str, str | None], list[PhotometryMeasurement]] = defaultdict(list)
 
@@ -128,6 +130,25 @@ def apply_differential_photometry(
             flux_samples[_baseline_key(measurement)].append(measurement.flux / (measurement.duration_seconds or 1.0))
 
     typical_snr = {key: median(values) for key, values in snr_samples.items() if len(values) >= 3}
+    pair_ranks = {}
+    if nearby_reference_count == 2 and comparison_pair_method in ("pair_scatter", "field_scatter"):
+        # Include exposures on which every reference failed in the training denominator.
+        nights = defaultdict(dict)
+        for row in measurements:
+            nights[_baseline_key(row)[:-1]][str(row.file_path)] = _time_sort_key(row)
+        for night, times in nights.items():
+            training = sorted(times, key=times.get)[:len(times)//2]
+            if len(training) < 10:
+                continue
+            samples = {}
+            for index, path in enumerate(training):
+                for ref in grouped_references.get((path, night[1]), []):
+                    if ref.is_variable or _baseline_key(ref)[:-1] != night:
+                        continue
+                    if ref.source_id not in samples:
+                        samples[ref.source_id] = np.full(len(training), np.nan)
+                    samples[ref.source_id][index] = -2.5 * math.log10(ref.flux / (ref.duration_seconds or 1.0))
+            pair_ranks[night] = rank_reference_pairs(samples, comparison_pair_method)
     baselines = {key: median(values) for key, values in flux_samples.items() if len(values) >= 3}
     field_baselines = defaultdict(list)
     for key, baseline in baselines.items():
@@ -161,6 +182,12 @@ def apply_differential_photometry(
             if requested_ids:
                 nearby_references = [item for item in reference_rows if item.source_id in requested_ids]
                 nearby_references.sort(key=lambda item: requested_ids.index(item.source_id))
+            elif (ranks := pair_ranks.get(_baseline_key(measurement)[:-1])):
+                available = {r.source_id: r for r in reference_rows if r.source_id != measurement.source_id}
+                pair = next((p for p in ranks if p[0] in available and p[1] in available), None)
+                nearby_references = ([available[s] for s in pair] if pair else
+                                     _select_comparison_measurements(reference_rows, measurement,
+                                                                     nearby_reference_count, typical_snr))
             else:
                 nearby_references = _select_comparison_measurements(
                     reference_rows,

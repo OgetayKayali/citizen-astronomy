@@ -14,12 +14,12 @@ from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from time import perf_counter
+from time import monotonic, perf_counter
 from typing import Any
 
 import numpy as np
 from PySide6.QtCore import QLineF, QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QStaticText, QTransform
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen, QStaticText, QTransform
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +97,8 @@ class _ProjectedConstellationGeometry:
     cache_status: str
     segments_considered: int = 0
     labels_considered: int = 0
+    has_lines: bool = True
+    has_labels: bool = True
 
 
 class ConstellationDataLoader:
@@ -104,6 +106,7 @@ class ConstellationDataLoader:
         self._data_dir = Path(data_dir) if data_dir is not None else Path(__file__).resolve().parents[1] / "data"
         self._cached_source_key: tuple[object, ...] | None = None
         self._cached_data: ConstellationOverlayData | None = None
+        self._last_stat_monotonic = 0.0
         self.last_cache_status = "not-loaded"
 
     @property
@@ -114,9 +117,16 @@ class ConstellationDataLoader:
         benchmark_recorder = get_benchmark_recorder() if BENCHMARK_ENABLED else None
 
         benchmark_token = benchmark_recorder.start_section("constellation.data_load") if benchmark_recorder is not None else None
+        now = monotonic()
+        if self._cached_data is not None and (now - self._last_stat_monotonic) < 2.0:
+            self.last_cache_status = "hit"
+            if benchmark_recorder is not None:
+                benchmark_recorder.stop_section(benchmark_token, metadata={"cache_status": "hit"})
+            return self._cached_data
         lines_path = self._data_dir / "constellations.lines.json"
         labels_path = self._data_dir / "constellations.json"
         source_key = self._source_key(lines_path, labels_path)
+        self._last_stat_monotonic = now
         if self._cached_data is not None and self._cached_source_key == source_key:
             self.last_cache_status = "hit"
             if benchmark_recorder is not None:
@@ -372,9 +382,24 @@ class ConstellationLineRenderer:
 class ConstellationLabelRenderer:
     def __init__(self) -> None:
         self._static_text_cache: OrderedDict[tuple[str, float], tuple[QStaticText, float, float]] = OrderedDict()
+        self._label_size_cache: OrderedDict[tuple[str, float], tuple[float, float]] = OrderedDict()
         self._cache_limit = 256
         self.last_cache_hits = 0
         self.last_cache_misses = 0
+
+    def _cached_label_size(self, text: str, font: QFont, label_size_pt: float) -> tuple[float, float, bool]:
+        cache_key = (text, round(float(label_size_pt), 2))
+        cached = self._label_size_cache.get(cache_key)
+        if cached is not None:
+            self._label_size_cache.move_to_end(cache_key)
+            return cached[0], cached[1], True
+        metrics = QFontMetricsF(font)
+        size = (float(metrics.horizontalAdvance(text)), float(metrics.height()))
+        self._label_size_cache[cache_key] = size
+        self._label_size_cache.move_to_end(cache_key)
+        while len(self._label_size_cache) > self._cache_limit:
+            self._label_size_cache.popitem(last=False)
+        return size[0], size[1], False
 
     def collect_draws(
         self,
@@ -398,7 +423,7 @@ class ConstellationLabelRenderer:
         draws: list[tuple[QFont, QPointF, str, QColor, QColor]] = []
         for projected_label in labels:
             text = projected_label.label.name
-            _static_text, width, height, cache_hit = self._cached_static_text(text, font, settings.label_size_pt)
+            width, height, cache_hit = self._cached_label_size(text, font, settings.label_size_pt)
             if cache_hit:
                 self.last_cache_hits += 1
             else:
@@ -516,6 +541,7 @@ class ConstellationOverlay:
         settings: ConstellationOverlaySettings,
         *,
         gpu_label_drawer: Callable[[tuple[tuple[QFont, QPointF, str, QColor, QColor], ...], QRectF], bool] | None = None,
+        gpu_line_drawer: Callable[[ConstellationOverlayData, ConstellationOverlaySettings, QRectF], int | None] | None = None,
     ) -> ConstellationOverlayMetrics:
         benchmark_recorder = get_benchmark_recorder() if BENCHMARK_ENABLED else None
 
@@ -535,21 +561,38 @@ class ConstellationOverlay:
                 benchmark_recorder.stop_section(benchmark_token, metadata={"cache_status": "data-error"})
             return self.last_metrics
 
-        geometry = self.projected_geometry(scene, data)
         drawn_line_count = 0
         drawn_label_count = 0
+        gpu_lines_used = False
+        geometry: _ProjectedConstellationGeometry | None = None
         painter.save()
         try:
             viewport_rect = getattr(scene, "viewport_rect", QRectF())
             painter.setClipRect(viewport_rect)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            if settings.show_lines:
+            if settings.show_lines and gpu_line_drawer is not None:
+                gpu_drawn = gpu_line_drawer(data, settings, QRectF(viewport_rect))
+                if gpu_drawn is not None:
+                    drawn_line_count = int(gpu_drawn)
+                    gpu_lines_used = True
+            need_cpu_lines = bool(settings.show_lines and not gpu_lines_used)
+            need_labels = bool(settings.show_labels)
+            if need_cpu_lines or need_labels:
+                geometry = self.projected_geometry(
+                    scene,
+                    data,
+                    include_lines=need_cpu_lines,
+                    include_labels=need_labels,
+                )
+            if need_cpu_lines and geometry is not None:
                 drawn_line_count = self._line_renderer.draw(painter, geometry.lines, settings)
-            if settings.show_labels:
+            if need_labels and geometry is not None:
                 field_width_deg = float(getattr(scene, "field_width_deg", 180.0))
                 if gpu_label_drawer is not None:
                     collected = self._label_renderer.collect_draws(geometry.labels, settings, field_width_deg)
-                    if collected and gpu_label_drawer(collected, QRectF(viewport_rect)):
+                    if not collected:
+                        drawn_label_count = 0
+                    elif gpu_label_drawer(collected, QRectF(viewport_rect)):
                         drawn_label_count = len(collected)
                     else:
                         drawn_label_count = self._label_renderer.draw(
@@ -568,38 +611,49 @@ class ConstellationOverlay:
         finally:
             painter.restore()
 
+        projected_line_count = len(geometry.lines) if (geometry is not None and geometry.has_lines) else 0
+        projected_label_count = len(geometry.labels) if (geometry is not None and geometry.has_labels) else 0
+        cache_status = geometry.cache_status if geometry is not None else "gpu"
         self.last_metrics = ConstellationOverlayMetrics(
             line_segment_count=len(data.line_segments),
             drawn_line_count=drawn_line_count,
             label_count=len(data.labels),
             drawn_label_count=drawn_label_count,
-            projected_line_count=len(geometry.lines),
-            projected_label_count=len(geometry.labels),
+            projected_line_count=projected_line_count,
+            projected_label_count=projected_label_count,
             label_text_cache_hits=self._label_renderer.last_cache_hits,
             label_text_cache_misses=self._label_renderer.last_cache_misses,
             overlay_seconds=perf_counter() - start_seconds,
-            cache_status=geometry.cache_status,
+            cache_status=cache_status,
             data_cache_status=self._data_loader.last_cache_status,
         )
         if benchmark_recorder is not None:
             benchmark_recorder.stop_section(
                 benchmark_token,
                 metadata={
-                    "cache_status": geometry.cache_status,
+                    "cache_status": cache_status,
                     "data_cache_status": self._data_loader.last_cache_status,
                     "line_segments": len(data.line_segments),
                     "drawn_lines": drawn_line_count,
                     "labels": len(data.labels),
                     "drawn_labels": drawn_label_count,
-                    "projected_lines": len(geometry.lines),
-                    "projected_labels": len(geometry.labels),
+                    "projected_lines": projected_line_count,
+                    "projected_labels": projected_label_count,
                     "label_text_cache_hits": self._label_renderer.last_cache_hits,
                     "label_text_cache_misses": self._label_renderer.last_cache_misses,
+                    "gpu_lines_used": gpu_lines_used,
                 },
             )
         return self.last_metrics
 
-    def projected_geometry(self, scene: object, data: ConstellationOverlayData | None = None) -> _ProjectedConstellationGeometry:
+    def projected_geometry(
+        self,
+        scene: object,
+        data: ConstellationOverlayData | None = None,
+        *,
+        include_lines: bool = True,
+        include_labels: bool = True,
+    ) -> _ProjectedConstellationGeometry:
         benchmark_recorder = get_benchmark_recorder() if BENCHMARK_ENABLED else None
 
         benchmark_token = benchmark_recorder.start_section("constellation.projected_geometry") if benchmark_recorder is not None else None
@@ -607,7 +661,11 @@ class ConstellationOverlay:
         benchmark_cache_token = benchmark_recorder.start_section("constellation.projected_geometry_cache_lookup") if benchmark_recorder is not None else None
         cache_key = self._projected_cache_key(scene, resolved_data.source_key)
         cached_geometry = self._projected_cache.get(cache_key)
-        if cached_geometry is not None:
+        if (
+            cached_geometry is not None
+            and (not include_lines or cached_geometry.has_lines)
+            and (not include_labels or cached_geometry.has_labels)
+        ):
             self._projected_cache.move_to_end(cache_key)
             if benchmark_recorder is not None:
                 benchmark_recorder.stop_section(benchmark_cache_token, metadata={"cache_status": "hit"})
@@ -618,6 +676,8 @@ class ConstellationOverlay:
                 "hit",
                 cached_geometry.segments_considered,
                 cached_geometry.labels_considered,
+                cached_geometry.has_lines,
+                cached_geometry.has_labels,
             )
 
         if benchmark_recorder is not None:
@@ -625,14 +685,32 @@ class ConstellationOverlay:
 
         viewport_rect = getattr(scene, "viewport_rect", QRectF())
         benchmark_rebuild_token = benchmark_recorder.start_section("constellation.projected_geometry_cache_rebuild") if benchmark_recorder is not None else None
-        projected_lines = self._project_lines(scene, viewport_rect, resolved_data.line_unit_vectors)
-        projected_labels = self._project_labels(scene, viewport_rect, resolved_data.labels, resolved_data.label_unit_vectors)
+        if cached_geometry is not None and cached_geometry.has_lines:
+            projected_lines = cached_geometry.lines
+            has_lines = True
+        elif include_lines:
+            projected_lines = self._project_lines(scene, viewport_rect, resolved_data.line_unit_vectors)
+            has_lines = True
+        else:
+            projected_lines = ()
+            has_lines = False
+        if cached_geometry is not None and cached_geometry.has_labels:
+            projected_labels = cached_geometry.labels
+            has_labels = True
+        elif include_labels:
+            projected_labels = self._project_labels(scene, viewport_rect, resolved_data.labels, resolved_data.label_unit_vectors)
+            has_labels = True
+        else:
+            projected_labels = ()
+            has_labels = False
         geometry = _ProjectedConstellationGeometry(
             projected_lines,
             projected_labels,
             "miss",
-            int(resolved_data.line_unit_vectors.shape[0]) if resolved_data.line_unit_vectors.ndim >= 1 else 0,
-            len(resolved_data.labels),
+            int(resolved_data.line_unit_vectors.shape[0]) if (has_lines and resolved_data.line_unit_vectors.ndim >= 1) else 0,
+            len(resolved_data.labels) if has_labels else 0,
+            has_lines,
+            has_labels,
         )
         self._projected_cache[cache_key] = geometry
         self._projected_cache.move_to_end(cache_key)
@@ -903,7 +981,8 @@ class ConstellationOverlay:
         cos_distance = np.clip(horizon_vectors @ forward, np.float32(-1.0), np.float32(1.0))
         angular_distance = np.arccos(cos_distance)
         sin_distance = np.sin(angular_distance)
-        scale = np.where(np.abs(sin_distance) > np.float32(1.0e-6), angular_distance / sin_distance, np.float32(1.0))
+        safe_sin = np.where(np.abs(sin_distance) > np.float32(1.0e-6), sin_distance, np.float32(1.0))
+        scale = np.where(np.abs(sin_distance) > np.float32(1.0e-6), angular_distance / safe_sin, np.float32(1.0))
         x_rad = scale * (horizon_vectors @ right)
         y_rad = scale * (horizon_vectors @ up)
         x_normalized = x_rad / half_width_rad
