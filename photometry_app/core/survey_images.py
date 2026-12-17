@@ -12,8 +12,18 @@ from types import MappingProxyType
 from typing import Any
 
 from astroquery.hips2fits import hips2fits
+from astropy import units as u
+from astropy.coordinates import SkyCoord
+from astropy.io import fits
 from astropy.wcs import WCS
 import numpy as np
+import requests
+
+from photometry_app.core.service_mirrors import (
+    HIPS2FITS_MIRRORS,
+    HIPS2FITS_PRIMARY_URL,
+    hips2fits_url_candidates,
+)
 
 
 _CACHE_DIRECTORY_NAME = "sky-explorer-surveys"
@@ -667,8 +677,150 @@ def _cache_key(metadata: Mapping[str, Any]) -> str:
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
+_SKYVIEW_ENDPOINT = "https://skyview.gsfc.nasa.gov/current/cgi/runquery.pl"
+_SKYVIEW_SURVEY_BY_KEY: Mapping[str, str] = MappingProxyType(
+    {
+        "dss2_blue": "DSS2 Blue",
+        "dss2_red": "DSS2 Red",
+        "dss2_ir": "DSS2 IR",
+        "twomass_j": "2MASS-J",
+        "twomass_h": "2MASS-H",
+        "twomass_k": "2MASS-K",
+        "wise_w1": "WISE 3.4",
+        "wise_w2": "WISE 4.6",
+        "wise_w3": "WISE 12",
+        "wise_w4": "WISE 22",
+        "sdss_u": "SDSSu",
+        "sdss_g": "SDSSg",
+        "sdss_r": "SDSSr",
+        "sdss_i": "SDSSi",
+        "sdss_z": "SDSSz",
+        "galex_fuv": "GALEX Far UV",
+        "galex_nuv": "GALEX Near UV",
+    }
+)
+
+
+def _query_hips2fits_mirror(url: str, survey: SurveyDefinition, query_wcs: WCS) -> Any:
+    payload = hips2fits.query_with_wcs(
+        hips=survey.hips_id,
+        wcs=query_wcs,
+        format="fits",
+        get_query_payload=True,
+    )
+    if not isinstance(payload, Mapping):
+        raise ValueError("Could not build hips2fits query payload for mirror fallback.")
+    response = requests.get(
+        url,
+        params=dict(payload),
+        timeout=(4.0, 20.0),
+        headers={"User-Agent": "CitizenAstronomy/survey-images"},
+    )
+    response.raise_for_status()
+    return fits.HDUList.fromstring(response.content)
+
+
+def _query_skyview_fallback(survey: SurveyDefinition, query_wcs: WCS) -> Any:
+    skyview_survey = _SKYVIEW_SURVEY_BY_KEY.get(survey.key)
+    if not skyview_survey:
+        return None
+    if query_wcs.array_shape is None or len(query_wcs.array_shape) != 2:
+        return None
+    height, width = int(query_wcs.array_shape[0]), int(query_wcs.array_shape[1])
+    if width <= 0 or height <= 0:
+        return None
+
+    cx, cy = (width - 1) * 0.5, (height - 1) * 0.5
+    center_ra, center_dec = query_wcs.pixel_to_world_values(cx, cy)
+    center_ra = float(center_ra) % 360.0
+    center_dec = float(center_dec)
+    if not (math.isfinite(center_ra) and math.isfinite(center_dec)):
+        return None
+
+    corners_x = np.array([0.0, float(width - 1), 0.0, float(width - 1)], dtype=float)
+    corners_y = np.array([0.0, 0.0, float(height - 1), float(height - 1)], dtype=float)
+    corner_ra, corner_dec = query_wcs.pixel_to_world_values(corners_x, corners_y)
+    center_coord = SkyCoord(center_ra * u.deg, center_dec * u.deg, frame="icrs")
+    corner_coords = SkyCoord(np.asarray(corner_ra) * u.deg, np.asarray(corner_dec) * u.deg, frame="icrs")
+    max_sep_deg = float(np.nanmax(center_coord.separation(corner_coords).deg))
+    if not math.isfinite(max_sep_deg) or max_sep_deg <= 0.0:
+        return None
+
+    size_deg = max(1.0e-3, min(10.0, max_sep_deg * 2.15))
+    pixels = max(32, min(1024, int(round(max(width, height) * 1.25))))
+    response = requests.get(
+        _SKYVIEW_ENDPOINT,
+        params={
+            "Position": f"{center_ra:.6f},{center_dec:.6f}",
+            "Survey": skyview_survey,
+            "Coordinates": "J2000",
+            "Projection": "Tan",
+            "Size": f"{size_deg:.6f}",
+            "Pixels": str(pixels),
+            "Return": "FITS",
+        },
+        timeout=(6.0, 25.0),
+        headers={"User-Agent": "CitizenAstronomy/survey-images"},
+    )
+    response.raise_for_status()
+    if not response.content.startswith(b"SIMPLE"):
+        raise ValueError(f"NASA SkyView returned a non-FITS response for {survey.title}.")
+
+    with fits.HDUList.fromstring(response.content) as hdus:
+        image_hdu = next((hdu for hdu in hdus if getattr(hdu, "data", None) is not None), None)
+        if image_hdu is None or image_hdu.data is None:
+            raise ValueError(f"NASA SkyView returned an empty FITS image for {survey.title}.")
+        src_data = np.asarray(image_hdu.data, dtype=np.float32)
+        if src_data.ndim > 2:
+            src_data = np.squeeze(src_data)
+        if src_data.ndim != 2:
+            raise ValueError(f"NASA SkyView returned unsupported shape {src_data.shape}.")
+        src_wcs = WCS(image_hdu.header).celestial
+
+    from scipy import ndimage
+
+    yy, xx = np.mgrid[0:height, 0:width]
+    ra_grid, dec_grid = query_wcs.pixel_to_world_values(xx, yy)
+    src_x, src_y = src_wcs.world_to_pixel_values(ra_grid, dec_grid)
+    resampled = ndimage.map_coordinates(
+        src_data,
+        [np.asarray(src_y, dtype=np.float64), np.asarray(src_x, dtype=np.float64)],
+        order=1,
+        mode="constant",
+        cval=np.nan,
+        prefilter=False,
+    )
+    return fits.HDUList(
+        [fits.PrimaryHDU(data=np.asarray(resampled, dtype=np.float32), header=query_wcs.to_header(relax=True))]
+    )
+
+
 def _query_hips2fits(survey: SurveyDefinition, query_wcs: WCS) -> Any:
-    return hips2fits.query_with_wcs(hips=survey.hips_id, wcs=query_wcs, format="fits")
+    candidates = hips2fits_url_candidates(getattr(hips2fits, "server", HIPS2FITS_PRIMARY_URL))
+    primary_url = str(getattr(hips2fits, "server", HIPS2FITS_PRIMARY_URL) or HIPS2FITS_PRIMARY_URL)
+    last_error: Exception | None = None
+
+    for url in candidates:
+        try:
+            if url == primary_url:
+                result = hips2fits.query_with_wcs(hips=survey.hips_id, wcs=query_wcs, format="fits")
+            else:
+                result = _query_hips2fits_mirror(url, survey, query_wcs)
+        except Exception as exc:
+            last_error = exc
+            HIPS2FITS_MIRRORS.record_failure(url)
+            continue
+        HIPS2FITS_MIRRORS.record_success(url)
+        return result
+
+    try:
+        skyview_result = _query_skyview_fallback(survey, query_wcs)
+    except Exception:
+        skyview_result = None
+    if skyview_result is not None:
+        return skyview_result
+    assert last_error is not None
+    raise last_error
 
 
 def _image_data_from_response(response: Any, *, width: int, height: int) -> np.ndarray:

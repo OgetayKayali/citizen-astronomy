@@ -29,6 +29,7 @@ from matplotlib.ticker import AutoMinorLocator
 
 
 
+from photometry_app.core.heliocentric_time import HeliocentricEpoch
 from photometry_app.core.image_io import RAW_CAMERA_IMAGE_SUFFIXES, read_image_data
 
 from photometry_app.core.models import LightCurvePoint, LightCurveSeries, PhotometryMeasurement
@@ -36,7 +37,7 @@ from photometry_app.core.models import LightCurvePoint, LightCurveSeries, Photom
 from photometry_app.core.settings import default_custom_theme_colors
 
 
-LIGHT_CURVE_DATETIME_AXIS_LABEL = "Observation Time (UTC)"
+LIGHT_CURVE_DATETIME_AXIS_LABEL = "Exposure midpoint (UTC)"
 
 
 
@@ -1236,7 +1237,7 @@ def plot_light_curve(
 
     phase_anchor_mode: str = "first_observation",
 
-    phase_anchor_jd: float | None = None,
+    phase_anchor_jd: float | HeliocentricEpoch | None = None,
 
     theme: str = "normal",
 
@@ -1660,7 +1661,7 @@ def build_light_curve_plot_payload(
 
     phase_anchor_mode: str = "first_observation",
 
-    phase_anchor_jd: float | None = None,
+    phase_anchor_jd: float | HeliocentricEpoch | None = None,
 
     reference_layers: list[object] | None = None,
 
@@ -1727,11 +1728,16 @@ def build_light_curve_plot_payload(
     phase_period_days = (phase_period_hours / 24.0) if phase_period_hours is not None and phase_period_hours > 0 else None
 
     resolved_phase_anchor_jd = (
-        _phase_anchor_jd(series, y_axis_mode, phase_anchor_mode, phase_anchor_jd=phase_anchor_jd)
+        _phase_anchor_jd(series, y_axis_mode, phase_anchor_mode, phase_anchor_jd=phase_anchor_jd.hjd if isinstance(phase_anchor_jd, HeliocentricEpoch) else phase_anchor_jd)
         if phase_mode
         else None
     )
 
+    heliocentric_dates = {}
+    if phase_mode and isinstance(phase_anchor_jd, HeliocentricEpoch):
+        dates = [p.observation_time for p in series.points if p.observation_time is not None]
+        if dates:
+            heliocentric_dates = dict(zip(dates, phase_anchor_jd.observation_dates(dates), strict=True))
     for point in series.points:
 
         value = _light_curve_point_value(point, y_axis_mode)
@@ -1740,8 +1746,12 @@ def build_light_curve_plot_payload(
 
             continue
 
-        x_value = _phase_axis_value(point.observation_time, phase_period_days, resolved_phase_anchor_jd) if phase_mode else _time_axis_value(point.observation_time, x_axis_mode)
-
+        if heliocentric_dates and phase_period_days:
+            x_value = ((heliocentric_dates[point.observation_time] - resolved_phase_anchor_jd) / phase_period_days) % 1.0
+        elif phase_mode:
+            x_value = _phase_axis_value(point.observation_time, phase_period_days, resolved_phase_anchor_jd)
+        else:
+            x_value = _time_axis_value(point.observation_time, x_axis_mode)
         if x_value is None:
 
             continue
@@ -1788,7 +1798,7 @@ def build_light_curve_plot_payload(
 
             y_axis_label=y_axis_label,
 
-            x_axis_label="Phase" if phase_mode else ("Julian Date (JD)" if x_axis_mode == "jd" else LIGHT_CURVE_DATETIME_AXIS_LABEL),
+            x_axis_label="Phase" if phase_mode else ("Exposure midpoint (JD UTC)" if x_axis_mode == "jd" else LIGHT_CURVE_DATETIME_AXIS_LABEL),
 
             x_axis_mode="phase" if phase_mode else ("jd" if x_axis_mode == "jd" else "datetime"),
 
@@ -2099,7 +2109,7 @@ def build_overview_light_curve_plot_payload(
 
             y_axis_label=y_axis_label,
 
-            x_axis_label="Julian Date (JD)" if resolved_x_axis_mode == "jd" else LIGHT_CURVE_DATETIME_AXIS_LABEL,
+            x_axis_label="Exposure midpoint (JD UTC)" if resolved_x_axis_mode == "jd" else LIGHT_CURVE_DATETIME_AXIS_LABEL,
 
             x_axis_mode="jd" if resolved_x_axis_mode == "jd" else "datetime",
 
@@ -2119,7 +2129,7 @@ def build_overview_light_curve_plot_payload(
 
         y_axis_label=y_axis_label,
 
-        x_axis_label="Julian Date (JD)" if resolved_x_axis_mode == "jd" else LIGHT_CURVE_DATETIME_AXIS_LABEL,
+        x_axis_label="Exposure midpoint (JD UTC)" if resolved_x_axis_mode == "jd" else LIGHT_CURVE_DATETIME_AXIS_LABEL,
 
         x_axis_mode="jd" if resolved_x_axis_mode == "jd" else "datetime",
 
@@ -2363,7 +2373,7 @@ def _phase_anchor_jd(
     series: LightCurveSeries,
     y_axis_mode: str,
     anchor_mode: str,
-    phase_anchor_jd: float | None = None,
+    phase_anchor_jd: float | HeliocentricEpoch | None = None,
 ) -> float | None:
 
     if phase_anchor_jd is not None:
@@ -3341,21 +3351,11 @@ def _light_curve_point_error(point: object, y_axis_mode: str) -> float | None:
 
     if y_axis_mode == "calibrated_magnitude":
 
-        if point.calibrated_magnitude_error is not None:
-
-            return point.calibrated_magnitude_error
-
-        return point.differential_magnitude_error
+        return point.calibrated_magnitude_error
 
     if y_axis_mode == "standard_magnitude":
 
-        standard_error = getattr(point, "standard_magnitude_error", None)
-
-        if standard_error is not None:
-
-            return standard_error
-
-        return point.differential_magnitude_error
+        return getattr(point, "standard_magnitude_error", None)
 
     if y_axis_mode == "instrumental_magnitude":
 
@@ -3380,10 +3380,6 @@ def _light_curve_point_error(point: object, y_axis_mode: str) -> float | None:
         if point.differential_magnitude_error is not None:
 
             return abs(value) * point.differential_magnitude_error * (np.log(10.0) / 2.5)
-
-        if point.flux_error is not None and point.comparison_reference_flux is not None and point.comparison_reference_flux > 0:
-
-            return point.flux_error / point.comparison_reference_flux
 
         return None
 

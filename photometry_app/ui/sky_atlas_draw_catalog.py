@@ -13,7 +13,9 @@ from time import sleep
 import numpy as np
 
 from photometry_app.core.sky_atlas import SKY_ATLAS_DEEP_SKY_CATALOG_NAMES, SkyAtlasObject
+from photometry_app.core.sky_atlas_object_filters import classify_sky_atlas_object_bit
 from photometry_app.core.sky_atlas_star_field import StarField, read_cached_star_field
+from photometry_app.ui.sky_atlas_deep_sky_images import deep_sky_image_for_object
 from photometry_app.ui.sky_view_star_renderer import StarRenderer
 
 
@@ -51,6 +53,8 @@ class VectorizedObjectTable:
     has_magnitude: np.ndarray
     is_star: np.ndarray
     is_dso_catalog: np.ndarray
+    subtype_bits: np.ndarray
+    has_photo: np.ndarray
     unmeasured_non_star_indices: np.ndarray
     is_sorted_by_magnitude: bool
 
@@ -66,6 +70,8 @@ def build_vectorized_object_table(objects: Objects) -> VectorizedObjectTable:
             has_magnitude=np.empty((0,), dtype=bool),
             is_star=np.empty((0,), dtype=bool),
             is_dso_catalog=np.empty((0,), dtype=bool),
+            subtype_bits=np.empty((0,), dtype=np.uint32),
+            has_photo=np.empty((0,), dtype=bool),
             unmeasured_non_star_indices=np.empty((0,), dtype=np.intp),
             is_sorted_by_magnitude=True,
         )
@@ -84,6 +90,8 @@ def build_vectorized_object_table(objects: Objects) -> VectorizedObjectTable:
     is_star = np.fromiter((obj.object_type.casefold() == "star" for obj in objects), dtype=bool, count=count)
     dso_cats = SKY_ATLAS_DEEP_SKY_CATALOG_NAMES
     is_dso_catalog = np.fromiter((obj.catalog in dso_cats for obj in objects), dtype=bool, count=count)
+    subtype_bits = np.fromiter((classify_sky_atlas_object_bit(obj) for obj in objects), dtype=np.uint32, count=count)
+    has_photo = np.fromiter((deep_sky_image_for_object(obj) is not None for obj in objects), dtype=bool, count=count)
     unmeasured_non_star_indices = np.nonzero((~is_star) & (~has_magnitude))[0]
     is_sorted = bool(count <= 1 or np.all(magnitudes[:-1] <= magnitudes[1:]))
     return VectorizedObjectTable(
@@ -93,6 +101,8 @@ def build_vectorized_object_table(objects: Objects) -> VectorizedObjectTable:
         has_magnitude=has_magnitude,
         is_star=is_star,
         is_dso_catalog=is_dso_catalog,
+        subtype_bits=subtype_bits,
+        has_photo=has_photo,
         unmeasured_non_star_indices=unmeasured_non_star_indices,
         is_sorted_by_magnitude=is_sorted,
     )

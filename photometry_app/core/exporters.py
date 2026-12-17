@@ -31,7 +31,7 @@ import astropy.units as u
 
 from astropy.coordinates import AltAz, EarthLocation, SkyCoord
 
-from astropy.time import Time
+from astropy.time import Time, TimeDelta
 
 from astropy.utils import iers
 
@@ -44,6 +44,7 @@ from PySide6.QtGui import QImage
 
 
 from photometry_app.core.animation_export import export_qimages_to_gif
+from photometry_app.core.error_calculations import flux_error_to_mag_error
 
 from photometry_app.core.image_io import read_header
 
@@ -1006,6 +1007,7 @@ def _write_measurements_csv(measurements: list[PhotometryMeasurement], output_pa
                 "file_path",
 
                 "observation_time",
+                "exposure_start_utc",
                 "exposure_midpoint_utc",
 
                 "filter_name",
@@ -1073,6 +1075,7 @@ def _write_measurements_csv(measurements: list[PhotometryMeasurement], output_pa
                     str(measurement.file_path),
 
                     measurement.observation_time.isoformat() if measurement.observation_time else "",
+                    measurement.exposure_start_utc.isoformat() if measurement.exposure_start_utc else "",
                     measurement.midpoint_utc.isoformat() if measurement.midpoint_utc else "",
 
                     measurement.filter_name or "",
@@ -1146,6 +1149,7 @@ def _write_light_curves_csv(light_curves: list[LightCurveSeries], output_path: P
                 "filter_name",
 
                 "observation_time",
+                "exposure_midpoint_utc",
 
                 "file_path",
 
@@ -1166,6 +1170,7 @@ def _write_light_curves_csv(light_curves: list[LightCurveSeries], output_path: P
                 "excluded_from_analysis",
 
                 "exclusion_reasons",
+                "flags",
 
             ]
 
@@ -1188,6 +1193,7 @@ def _write_light_curves_csv(light_curves: list[LightCurveSeries], output_path: P
                         series.filter_name,
 
                         point.observation_time.isoformat() if point.observation_time else "",
+                        point.observation_time.isoformat() if point.observation_time else "",
 
                         str(point.file_path),
 
@@ -1208,6 +1214,7 @@ def _write_light_curves_csv(light_curves: list[LightCurveSeries], output_path: P
                         point.excluded_from_analysis,
 
                         "; ".join(point.exclusion_reasons),
+                        "; ".join(point.flags),
 
                     ]
 
@@ -1345,6 +1352,7 @@ def _science_observation_rows(
 
                 filter_name=measurement.filter_name or "",
 
+                exposure_start_utc=measurement.exposure_start_utc.isoformat() if measurement.exposure_start_utc else "",
                 observation_time_utc=measurement.midpoint_utc.isoformat() if measurement.midpoint_utc else "",
 
                 julian_date_utc=_julian_date_utc(measurement.midpoint_utc),
@@ -1434,6 +1442,7 @@ def _science_observation_rows(
                 comparison_method=_science_comparison_method(measurement),
 
                 comparison_reference_flux=measurement.comparison_reference_flux,
+                ensemble_diagnostics=json.dumps(measurement.ensemble_diagnostics, sort_keys=True),
 
                 comparison_scatter=measurement.comparison_scatter,
 
@@ -1515,7 +1524,12 @@ def _science_measurement_value(
 
     if measurement.instrumental_magnitude is not None:
 
-        return "instrumental_magnitude", measurement.instrumental_magnitude, measurement.flux_error
+        mag_error = None
+        if measurement.flux is not None and measurement.flux_error is not None:
+            value = flux_error_to_mag_error(measurement.flux, measurement.flux_error)
+            if np.isfinite(value):
+                mag_error = float(value)
+        return "instrumental_magnitude", measurement.instrumental_magnitude, mag_error
 
     if measurement.flux is not None:
 
@@ -1694,7 +1708,7 @@ def _write_science_observations_json(rows: list[ScienceObservation], output_path
 
     payload = {
 
-        "schema": "science-observation-v3",
+        "schema": "science-observation-v4",
 
         "field_names": ScienceObservation.field_names(),
 
@@ -1872,10 +1886,14 @@ def _write_reduction_manifest_json(
 
     observation_times = sorted(
 
-        [measurement.observation_time.isoformat() for measurement in measurements if measurement.observation_time is not None]
+        [measurement.exposure_start_utc.isoformat() for measurement in measurements if measurement.exposure_start_utc is not None]
 
     )
 
+    # Evaluate each distinct shutter interval once (many stars share a frame).
+    intervals = {(m.exposure_start_utc, m.duration_seconds) for m in measurements}
+    ends = [(Time(start) + TimeDelta(seconds, format="sec")).utc for start, seconds in intervals
+            if start is not None and seconds is not None]
     filter_names = sorted({measurement.filter_name for measurement in measurements if measurement.filter_name})
 
     aperture_radii = [measurement.aperture_radius for measurement in measurements if measurement.aperture_radius is not None]
@@ -1888,9 +1906,9 @@ def _write_reduction_manifest_json(
 
         "export_profile": "science-ready-v1",
 
-        "observation_schema": "science-observation-v3",
+        "observation_schema": "science-observation-v4",
 
-        "submission_metadata": asdict(science_metadata or ScienceExportMetadata()),
+        "submission_metadata": {**asdict(science_metadata or ScienceExportMetadata()), "time_standard": "UTC"},
 
         "object_name": report.object_name,
 
@@ -1902,7 +1920,11 @@ def _write_reduction_manifest_json(
 
         "observation_start_utc": observation_times[0] if observation_times else None,
 
-        "observation_end_utc": observation_times[-1] if observation_times else None,
+        "observation_end_utc": max(ends).isot + "Z" if ends else None,
+        "timestamp_conventions": {"measurement_observation_time": "exposure start UTC",
+                                  "light_curve_observation_time": "exposure midpoint UTC",
+                                  "science_julian_date_utc": "topocentric exposure midpoint JD UTC",
+                                  "transit_bjd_tdb": "barycentric exposure midpoint JD TDB"},
 
         "accepted_observation_count": len(accepted_rows),
 
@@ -1996,9 +2018,9 @@ def _write_provenance_manifest_json(
 
         "schema": "science-provenance-v1",
 
-        "observation_schema": "science-observation-v3",
+        "observation_schema": "science-observation-v4",
 
-        "submission_metadata": asdict(science_metadata or ScienceExportMetadata()),
+        "submission_metadata": {**asdict(science_metadata or ScienceExportMetadata()), "time_standard": "UTC"},
 
         "object_name": report.object_name,
 
@@ -2294,9 +2316,9 @@ def _aavso_extended_observation(
 
         return None, "measurement_excluded_or_saturated"
 
-    if measurement.observation_time is None:
+    if measurement.midpoint_utc is None:
 
-        return None, "observation_time_missing"
+        return None, "exposure_midpoint_missing"
 
 
 

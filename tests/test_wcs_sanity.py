@@ -649,6 +649,269 @@ class WcsSanityTest(unittest.TestCase):
         self.assertEqual(result.candidate_count, 10)
         self.assertTrue(any("10% of field radius" in line for line in progress))
 
+    def test_evaluate_wcs_sanity_passes_dense_galactic_cluster_with_default_options(self) -> None:
+        """Default options must pass a valid wide-field Galactic-plane cluster like M 35."""
+        rng = np.random.default_rng(42)
+        width, height = 6248, 4176
+        wcs = _tan_wcs(width, height, crval=(92.26763, 24.34139), scale_arcsec=3.117)
+        header = wcs.to_header(relax=True)
+        cx, cy = width / 2.0, height / 2.0
+
+        detected: list[_DetectedSource] = []
+        gaia: list[CatalogStar] = []
+        # 15 bright unsaturated cluster detections inside the 10% (376 px) probe circle.
+        angles = np.linspace(0.0, 2.0 * np.pi, 15, endpoint=False)
+        radii = np.linspace(45.0, 340.0, 15)
+        for index, (angle, radius) in enumerate(zip(angles, radii)):
+            x_val = cx + float(radius * np.cos(angle))
+            y_val = cy + float(radius * np.sin(angle))
+            world = wcs.pixel_to_world(x_val, y_val)
+            detected.append(
+                _DetectedSource(
+                    x=x_val + float(rng.normal(0.0, 0.25)),
+                    y=y_val + float(rng.normal(0.0, 0.25)),
+                    peak=35000.0 + index * 900.0,
+                    snr=2200.0 + index * 60.0,
+                    fwhm_px=2.23,
+                )
+            )
+            gaia.append(
+                _catalog_star(
+                    f"bright-{index}",
+                    float(world.ra.deg),
+                    float(world.dec.deg),
+                    9.5 + index * 0.15,
+                )
+            )
+            # Place a faint G=17.5 neighbor 3 px away from EVERY bright star (formerly wiped all 15 out).
+            faint_world = wcs.pixel_to_world(x_val + 2.8, y_val - 2.1)
+            gaia.append(
+                _catalog_star(
+                    f"faint-near-{index}",
+                    float(faint_world.ra.deg),
+                    float(faint_world.dec.deg),
+                    17.5,
+                )
+            )
+
+        # Flood the 376 px probe circle with 4,970 faint G=14.5-18.0 background stars (5,000 total).
+        bg_count = 4970
+        bg_r = 376.0 * np.sqrt(rng.uniform(0.0, 1.0, bg_count))
+        bg_t = rng.uniform(0.0, 2.0 * np.pi, bg_count)
+        bg_x = cx + bg_r * np.cos(bg_t)
+        bg_y = cy + bg_r * np.sin(bg_t)
+        bg_world = wcs.pixel_to_world(bg_x, bg_y)
+        bg_mags = rng.uniform(14.5, 18.0, bg_count)
+        for index in range(bg_count):
+            gaia.append(
+                _catalog_star(
+                    f"bg-{index}",
+                    float(bg_world.ra.deg[index]),
+                    float(bg_world.dec.deg[index]),
+                    float(bg_mags[index]),
+                )
+            )
+
+        solved_field = SolvedField(
+            center_ra_deg=92.26763,
+            center_dec_deg=24.34139,
+            radius_deg=3.254,
+            width=width,
+            height=height,
+            wcs_path=Path("m35.fit"),
+        )
+        with (
+            patch("photometry_app.core.wcs_sanity._detect_image_sources", return_value=detected),
+            patch("photometry_app.core.wcs_sanity.CatalogService") as catalog_cls,
+        ):
+            catalog_cls.return_value.query_gaia_stars_limited.return_value = gaia
+            result = evaluate_wcs_sanity(
+                Path("m35.fit"),
+                header,
+                solved_field,
+                options=WcsSanityOptions(),  # default parameters!
+                cache_dir=Path("."),
+            )
+        self.assertTrue(result.passed, msg=str(result.reasons))
+        self.assertGreaterEqual(result.candidate_count, 8)
+        self.assertEqual(result.match_count, result.candidate_count)
+
+    def test_evaluate_wcs_sanity_rejects_shifted_wcs_in_dense_galactic_field(self) -> None:
+        """Dense G <= 18 Gaia background must not false-accept a genuinely bad WCS."""
+        rng = np.random.default_rng(77)
+        width, height = 6248, 4176
+        true_wcs = _tan_wcs(width, height, crval=(92.26763, 24.34139), scale_arcsec=3.117)
+        bad_wcs = _tan_wcs(width, height, crval=(92.295, 24.365), scale_arcsec=3.117)
+        header = bad_wcs.to_header(relax=True)
+        cx, cy = width / 2.0, height / 2.0
+
+        detected: list[_DetectedSource] = []
+        gaia: list[CatalogStar] = []
+        angles = np.linspace(0.0, 2.0 * np.pi, 15, endpoint=False)
+        radii = np.linspace(45.0, 340.0, 15)
+        for index, (angle, radius) in enumerate(zip(angles, radii)):
+            x_val = cx + float(radius * np.cos(angle))
+            y_val = cy + float(radius * np.sin(angle))
+            world = true_wcs.pixel_to_world(x_val, y_val)
+            detected.append(
+                _DetectedSource(
+                    x=x_val,
+                    y=y_val,
+                    peak=35000.0 + index * 900.0,
+                    snr=2200.0,
+                    fwhm_px=2.23,
+                )
+            )
+            gaia.append(
+                _catalog_star(
+                    f"bright-{index}",
+                    float(world.ra.deg),
+                    float(world.dec.deg),
+                    10.0 + index * 0.1,
+                )
+            )
+        bg_count = 4985
+        bg_r = 376.0 * np.sqrt(rng.uniform(0.0, 1.0, bg_count))
+        bg_t = rng.uniform(0.0, 2.0 * np.pi, bg_count)
+        bg_world = bad_wcs.pixel_to_world(cx + bg_r * np.cos(bg_t), cy + bg_r * np.sin(bg_t))
+        bg_mags = rng.uniform(14.5, 18.0, bg_count)
+        for index in range(bg_count):
+            gaia.append(
+                _catalog_star(
+                    f"bg-{index}",
+                    float(bg_world.ra.deg[index]),
+                    float(bg_world.dec.deg[index]),
+                    float(bg_mags[index]),
+                )
+            )
+
+        solved_field = SolvedField(
+            center_ra_deg=92.295,
+            center_dec_deg=24.365,
+            radius_deg=3.254,
+            width=width,
+            height=height,
+            wcs_path=Path("m35_bad.fit"),
+        )
+        with (
+            patch("photometry_app.core.wcs_sanity._detect_image_sources", return_value=detected),
+            patch("photometry_app.core.wcs_sanity.CatalogService") as catalog_cls,
+        ):
+            catalog_cls.return_value.query_gaia_stars_limited.return_value = gaia
+            result = evaluate_wcs_sanity(
+                Path("m35_bad.fit"),
+                header,
+                solved_field,
+                options=WcsSanityOptions(),
+                cache_dir=Path("."),
+            )
+        self.assertFalse(result.passed, msg=str(result.reasons))
+
+    def test_evaluate_wcs_sanity_passes_deep_faint_detections_at_g16_to_18(self) -> None:
+        """Progressive brightness tiers still step down to G <= 18 for deep narrow fields."""
+        width = height = 400
+        wcs = _tan_wcs(width, height, scale_arcsec=1.0)
+        header = wcs.to_header(relax=True)
+        detected = []
+        gaia = []
+        for index in range(12):
+            x_val = 120.0 + (index % 4) * 50.0
+            y_val = 120.0 + (index // 4) * 50.0
+            world = wcs.pixel_to_world(x_val, y_val)
+            detected.append(
+                _DetectedSource(x=x_val, y=y_val, peak=800.0 + index * 20.0, snr=40.0, fwhm_px=2.5)
+            )
+            gaia.append(
+                _catalog_star(
+                    f"deep-{index}",
+                    float(world.ra.deg),
+                    float(world.dec.deg),
+                    16.4 + index * 0.1,
+                )
+            )
+        solved_field = SolvedField(
+            center_ra_deg=180.0,
+            center_dec_deg=10.0,
+            radius_deg=0.1,
+            width=width,
+            height=height,
+            wcs_path=Path("deep.fit"),
+        )
+        with (
+            patch("photometry_app.core.wcs_sanity._detect_image_sources", return_value=detected),
+            patch("photometry_app.core.wcs_sanity.CatalogService") as catalog_cls,
+        ):
+            catalog_cls.return_value.query_gaia_stars_limited.return_value = gaia
+            result = evaluate_wcs_sanity(
+                Path("deep.fit"),
+                header,
+                solved_field,
+                options=WcsSanityOptions(),
+                cache_dir=Path("."),
+            )
+        self.assertTrue(result.passed, msg=str(result.reasons))
+        self.assertGreaterEqual(result.candidate_count, 8)
+        self.assertEqual(result.match_count, result.candidate_count)
+
+    def test_evaluate_wcs_sanity_passes_ultra_crowded_core_and_rejects_shifted(self) -> None:
+        """Even if comparable-brightness neighbors crowd every bright star, strict crowded-core match passes good WCS and rejects shifted WCS."""
+        width, height = 6248, 4176
+        true_wcs = _tan_wcs(width, height, crval=(92.26763, 24.34139), scale_arcsec=3.117)
+        bad_wcs = _tan_wcs(width, height, crval=(92.295, 24.365), scale_arcsec=3.117)
+        cx, cy = width / 2.0, height / 2.0
+
+        detected: list[_DetectedSource] = []
+        gaia: list[CatalogStar] = []
+        angles = np.linspace(0.0, 2.0 * np.pi, 15, endpoint=False)
+        radii = np.linspace(55.0, 330.0, 15)
+        for index, (angle, radius) in enumerate(zip(angles, radii)):
+            x_val = cx + float(radius * np.cos(angle))
+            y_val = cy + float(radius * np.sin(angle))
+            world = true_wcs.pixel_to_world(x_val, y_val)
+            detected.append(
+                _DetectedSource(
+                    x=x_val + 0.15,
+                    y=y_val - 0.1,
+                    peak=30000.0 + index * 600.0,
+                    snr=1500.0,
+                    fwhm_px=2.23,
+                )
+            )
+            gaia.append(_catalog_star(f"core-{index}", float(world.ra.deg), float(world.dec.deg), 10.5))
+            # Comparable-brightness neighbor only 4.5 px away (< 5.56 px isolation radius).
+            comp_world = true_wcs.pixel_to_world(x_val + 4.5, y_val)
+            gaia.append(_catalog_star(f"comp-{index}", float(comp_world.ra.deg), float(comp_world.dec.deg), 10.9))
+        # Keep 8 isolated faint stars so len(isolated) >= 5 and sanity doesn't skip.
+        for index in range(8):
+            fx = cx - 250.0 + index * 65.0
+            fy = cy - 260.0 + (index % 2) * 35.0
+            fworld = true_wcs.pixel_to_world(fx, fy)
+            gaia.append(_catalog_star(f"iso-{index}", float(fworld.ra.deg), float(fworld.dec.deg), 15.5))
+
+        good_field = SolvedField(92.26763, 24.34139, 3.254, width, height, Path("crowded.fit"))
+        bad_field = SolvedField(92.295, 24.365, 3.254, width, height, Path("crowded_bad.fit"))
+        with (
+            patch("photometry_app.core.wcs_sanity._detect_image_sources", return_value=detected),
+            patch("photometry_app.core.wcs_sanity.CatalogService") as catalog_cls,
+        ):
+            catalog_cls.return_value.query_gaia_stars_limited.return_value = gaia
+            good_result = evaluate_wcs_sanity(
+                Path("crowded.fit"),
+                true_wcs.to_header(relax=True),
+                good_field,
+                options=WcsSanityOptions(),
+                cache_dir=Path("."),
+            )
+            bad_result = evaluate_wcs_sanity(
+                Path("crowded_bad.fit"),
+                bad_wcs.to_header(relax=True),
+                bad_field,
+                options=WcsSanityOptions(),
+                cache_dir=Path("."),
+            )
+        self.assertTrue(good_result.passed, msg=str(good_result.reasons))
+        self.assertFalse(bad_result.passed, msg=str(bad_result.reasons))
+
 
 if __name__ == "__main__":
     unittest.main()

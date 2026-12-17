@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "citizen-photometry"
-version = "0.1.1a25"
+version = "0.1.1a26"
 description = "Desktop tool for citizen-science photometry from FITS image series."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -68,9 +68,11 @@ photometry_app = [
     "data/m8_lagoon.jpg",
     "data/milky_way_diffuse.png",
     "data/sky_atlas_bright_objects.json",
+    "data/sky_atlas_desi_ngc.zip",
     "data/sky_atlas_messier.json",
     "data/sky_atlas_markers.png",
     "data/sky_atlas_ngc.json.gz",
+    "data/sky_atlas_object_subtypes.json.gz",
     "data/sky_atlas_star_designations.json.gz",
     "data/sky_atlas_star_names.json",
     "data/transit_limb_darkening.csv",

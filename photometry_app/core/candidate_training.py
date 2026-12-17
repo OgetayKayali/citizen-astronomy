@@ -16,7 +16,7 @@ from typing import Any
 import numpy as np
 
 from photometry_app.core.discovery import MovingObjectCandidate
-from photometry_app.core.models import CatalogStar, FileScanResult, LightCurveSeries, PhotometryMeasurement
+from photometry_app.core.models import CatalogStar, FileScanResult, LightCurveSeries, PhotometryMeasurement, quality_flags
 from photometry_app.core.settings import AppSettings
 from photometry_app.core.transient import TransientCandidate
 
@@ -393,7 +393,7 @@ def differential_source_training_features(
     measurement_count = len(measurements)
     valid_point_count = sum(1 for measurement in measurements if measurement.differential_magnitude is not None)
     excluded_point_count = sum(1 for measurement in measurements if measurement.excluded_from_analysis)
-    flagged_count = sum(1 for measurement in measurements if measurement.flags)
+    flagged_count = sum(1 for measurement in measurements if quality_flags(measurement.flags))
     saturated_count = sum(1 for measurement in measurements if measurement.is_saturated)
     near_saturated_count = sum(1 for measurement in measurements if measurement.is_near_saturated)
     if unique_file_count is None:

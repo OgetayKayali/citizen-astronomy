@@ -19,10 +19,12 @@ from photometry_app.core.local_wcs import (
     _fit_gaia_wcs,
     _gaia_wcs_fallback_query_attempts,
     _query_gaia_stars_for_wcs_fallback,
+    _select_focused_wcs_match_sources,
     _select_wcs_match_sources,
     _should_retry_gaia_wcs_catalog_query,
     infer_metadata_wcs_seed,
     recover_wcs_racing_available_solvers,
+    solve_wcs_from_metadata_and_gaia,
 )
 from photometry_app.core.models import CatalogStar, FileScanResult, ObservationMetadata, PlateSolveResult, SolvedField, WcsStatus
 from photometry_app.core.wcs import (
@@ -717,3 +719,198 @@ class AlignedFrameReuseKeyTest(unittest.TestCase):
         self.assertIsNotNone(key_a)
         self.assertIsNotNone(key_b)
         self.assertNotEqual(key_a, key_b)
+
+    def test_metadata_seeded_gaia_fit_solves_wide_field_from_central_cone(self) -> None:
+        """Wide-field (6248x4176) fallback solves from a 0.35 deg central Gaia cone."""
+        rng = np.random.default_rng(2026)
+        width, height = 6248, 4176
+        scale_arcsec = 3.117
+        rotation_rad = np.deg2rad(37.0)
+        cosine = float(np.cos(rotation_rad))
+        sine = float(np.sin(rotation_rad))
+
+        true_wcs = celestial_wcs(Header())
+        true_wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+        true_wcs.wcs.cunit = ["deg", "deg"]
+        true_wcs.wcs.crval = [92.26763, 24.34139]
+        true_wcs.wcs.crpix = [(width + 1) / 2.0, (height + 1) / 2.0]
+        rotation = np.asarray([[cosine, -sine], [sine, cosine]], dtype=float)
+        true_wcs.wcs.cd = (scale_arcsec / 3600.0) * rotation @ np.diag([-1.0, 1.0])
+
+        cx, cy = width / 2.0, height / 2.0
+        cone_radius_px = 0.35 * 3600.0 / scale_arcsec  # ~404 px
+        core_count = 90
+        r = cone_radius_px * 0.92 * np.sqrt(rng.uniform(0.0, 1.0, core_count))
+        t = rng.uniform(0.0, 2.0 * np.pi, core_count)
+        core_x = cx + r * np.cos(t)
+        core_y = cy + r * np.sin(t)
+        world = true_wcs.pixel_to_world(core_x, core_y)
+
+        gaia_stars: list[CatalogStar] = []
+        raw_crop_detections: list[_DetectedSource] = []
+        for idx in range(core_count):
+            gaia_stars.append(
+                CatalogStar(
+                    catalog="gaia-dr3",
+                    source_id=f"core-{idx}",
+                    name=f"core-{idx}",
+                    ra_deg=float(world.ra.deg[idx]),
+                    dec_deg=float(world.dec.deg[idx]),
+                    magnitude=9.0 + idx * 0.05,
+                    is_variable=False,
+                )
+            )
+            raw_crop_detections.append(
+                _DetectedSource(
+                    x=float(core_x[idx] + rng.normal(0.0, 0.2)),
+                    y=float(core_y[idx] + rng.normal(0.0, 0.2)),
+                    peak=25000.0 - idx * 150.0,
+                )
+            )
+
+        # Add 1,000 bright stars in the surrounding crop ring outside the 0.35 deg cone.
+        ring_r = rng.uniform(cone_radius_px * 1.1, cone_radius_px * 2.4, 1000)
+        ring_t = rng.uniform(0.0, 2.0 * np.pi, 1000)
+        for idx in range(1000):
+            raw_crop_detections.append(
+                _DetectedSource(
+                    x=float(cx + ring_r[idx] * np.cos(ring_t[idx])),
+                    y=float(cy + ring_r[idx] * np.sin(ring_t[idx])),
+                    peak=30000.0 - idx * 10.0,
+                )
+            )
+
+        crop_half = int(np.ceil(cone_radius_px * 2.5))
+        selected = _select_focused_wcs_match_sources(
+            raw_crop_detections,
+            width=width,
+            height=height,
+            crop_bounds=(
+                max(0, width // 2 - crop_half),
+                min(width, width // 2 + crop_half),
+                max(0, height // 2 - crop_half),
+                min(height, height // 2 + crop_half),
+            ),
+            focus_radius_px=cone_radius_px,
+        )
+        seed = MetadataWcsSeed(
+            center_ra_deg=92.26763,
+            center_dec_deg=24.34139,
+            pixel_scale_x_arcsec=scale_arcsec,
+            pixel_scale_y_arcsec=scale_arcsec,
+            width=width,
+            height=height,
+        )
+        fitted = _fit_gaia_wcs(selected, gaia_stars, seed)
+        self.assertIsNotNone(fitted)
+        assert fitted is not None
+        fitted_wcs, match_count, rms_pixels = fitted
+        self.assertGreaterEqual(match_count, 50)
+        self.assertLess(rms_pixels, 1.0)
+        fitted_center = fitted_wcs.pixel_to_world(cx, cy)
+        self.assertLess(fitted_center.separation(seed.center).arcsec, 3.0)
+
+    def test_gaia_wcs_fallback_quantizes_drifting_centers_for_cache_reuse(self) -> None:
+        """Sub-arcsecond guiding drift between frames must hit the same recovery Gaia cache key."""
+        service = Mock()
+        service.query_gaia_stars_limited.return_value = [
+            CatalogStar("gaia-dr3", "1", "1", 92.27, 24.34, 11.0, False)
+        ]
+        field_a = SolvedField(92.27078, 24.34251, 3.25, 6248, 4176, Path("a.fit"))
+        field_b = SolvedField(92.27097, 24.34249, 3.25, 6248, 4176, Path("b.fit"))
+
+        _query_gaia_stars_for_wcs_fallback(service, field_a)
+        _query_gaia_stars_for_wcs_fallback(service, field_b)
+
+        queried_a = service.query_gaia_stars_limited.call_args_list[0].args[0]
+        queried_b = service.query_gaia_stars_limited.call_args_list[1].args[0]
+        self.assertEqual(queried_a.center_ra_deg, queried_b.center_ra_deg)
+        self.assertEqual(queried_a.center_dec_deg, queried_b.center_dec_deg)
+        self.assertAlmostEqual(queried_a.radius_deg, 0.35, places=4)
+
+    def test_solve_wcs_from_metadata_and_gaia_end_to_end_on_wide_field_fits(self) -> None:
+        """End-to-end wide-field FITS recovery crops detection around the 0.35 deg Gaia cone and solves."""
+        rng = np.random.default_rng(909)
+        width, height = 2400, 1600
+        scale_arcsec = 6.0  # 4.0 deg x 2.67 deg wide field -> 0.35 deg cone is 210 px radius
+        rotation_rad = np.deg2rad(29.0)
+        cosine = float(np.cos(rotation_rad))
+        sine = float(np.sin(rotation_rad))
+
+        true_wcs = celestial_wcs(Header())
+        true_wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+        true_wcs.wcs.cunit = ["deg", "deg"]
+        true_wcs.wcs.crval = [92.26763, 24.34139]
+        true_wcs.wcs.crpix = [(width + 1) / 2.0, (height + 1) / 2.0]
+        rotation = np.asarray([[cosine, -sine], [sine, cosine]], dtype=float)
+        true_wcs.wcs.cd = (scale_arcsec / 3600.0) * rotation @ np.diag([-1.0, 1.0])
+
+        image = rng.normal(100.0, 5.0, (height, width)).astype(np.float32)
+        cx, cy = width / 2.0, height / 2.0
+        cone_radius_px = 0.35 * 3600.0 / scale_arcsec  # 210 px
+
+        def paint_star(x_pos: float, y_pos: float, amplitude: float) -> None:
+            ix = int(round(x_pos))
+            iy = int(round(y_pos))
+            if ix < 5 or ix >= width - 5 or iy < 5 or iy >= height - 5:
+                return
+            yy, xx = np.mgrid[iy - 4 : iy + 5, ix - 4 : ix + 5]
+            psf = amplitude * np.exp(-0.5 * ((xx - x_pos) ** 2 + (yy - y_pos) ** 2) / (1.1 ** 2))
+            image[iy - 4 : iy + 5, ix - 4 : ix + 5] += psf.astype(np.float32)
+
+        # Paint 55 stars inside the central 0.35 deg cone (spaced >= 16 px apart).
+        core_points: list[tuple[float, float]] = []
+        while len(core_points) < 55:
+            rr = cone_radius_px * 0.90 * float(np.sqrt(rng.uniform(0.0, 1.0)))
+            tt = float(rng.uniform(0.0, 2.0 * np.pi))
+            px, py = cx + rr * np.cos(tt), cy + rr * np.sin(tt)
+            if all(np.hypot(px - ox, py - oy) >= 16.0 for ox, oy in core_points):
+                core_points.append((px, py))
+
+        gaia_stars: list[CatalogStar] = []
+        for idx, (px, py) in enumerate(core_points):
+            paint_star(px, py, 12000.0 - idx * 120.0)
+            world = true_wcs.pixel_to_world(px, py)
+            gaia_stars.append(
+                CatalogStar(
+                    catalog="gaia-dr3",
+                    source_id=f"wf-{idx}",
+                    name=f"wf-{idx}",
+                    ra_deg=float(world.ra.deg),
+                    dec_deg=float(world.dec.deg),
+                    magnitude=9.0 + idx * 0.06,
+                    is_variable=False,
+                )
+            )
+
+        # Paint 600 brighter stars outside the central cone so naive full-frame thinning starves the center.
+        for idx in range(600):
+            px = float(rng.uniform(30.0, width - 30.0))
+            py = float(rng.uniform(30.0, height - 30.0))
+            if np.hypot(px - cx, py - cy) < cone_radius_px * 1.15:
+                continue
+            paint_star(px, py, 20000.0)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            fits_path = root / "wide_m35.fit"
+            header = Header()
+            header["RA"] = 92.26763
+            header["DEC"] = 24.34139
+            header["PIXSCALE"] = scale_arcsec
+            fits.PrimaryHDU(data=image, header=header).writeto(fits_path)
+
+            service = Mock()
+            service.query_gaia_stars_limited.return_value = gaia_stars
+            result = solve_wcs_from_metadata_and_gaia(
+                fits_path,
+                root / "cache",
+                catalog_service=service,
+            )
+
+            self.assertEqual(result.status, WcsStatus.SOLVED, msg=str(result.reasons))
+            self.assertIsNotNone(result.solved_field)
+            assert result.solved_field is not None
+            self.assertAlmostEqual(result.solved_field.center_ra_deg, 92.26763, delta=0.01)
+            self.assertAlmostEqual(result.solved_field.center_dec_deg, 24.34139, delta=0.01)
+

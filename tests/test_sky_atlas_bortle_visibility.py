@@ -74,10 +74,19 @@ def test_skyglow_updates_selection_candidates_without_changing_catalog_limit(atl
     assert atlas._is_object_visible_at_current_zoom(nebula)
 
 
-def test_extinction_is_independent_of_landscape_visibility(atlas):
-    assert atlas._atmospheric_extinction_alpha(4.0) < atlas._atmospheric_extinction_alpha(80.0)
-    atlas.set_atmosphere_enabled(False)
+def test_extinction_requires_horizon_and_atmosphere(atlas):
+    # With Horizon hidden (show_ground=False), stars stay uniformly bright above and below 0°.
+    assert atlas._atmospheric_extinction_alpha(80.0) == 1.0
+    assert atlas._atmospheric_extinction_alpha(4.0) == 1.0
+    assert atlas._atmospheric_extinction_alpha(-25.0) == 1.0
+
+    # With Horizon enabled and Atmosphere enabled, low-altitude extinction applies above the horizon.
     atlas.set_show_ground(True)
+    assert atlas._atmospheric_extinction_alpha(4.0) < atlas._atmospheric_extinction_alpha(80.0)
+    assert atlas._atmospheric_extinction_alpha(-25.0) == 0.0
+
+    # Disabling Atmosphere removes extinction even with the Horizon enabled.
+    atlas.set_atmosphere_enabled(False)
     assert atlas._atmospheric_extinction_alpha(4.0) == 1.0
 
 

@@ -406,11 +406,11 @@ float smooth_curve(float value) {
 """ + _SCINTILLATION + """
 
 float extinction_for_altitude(float altitude_deg, float sin_alt) {
-    if (u_atmosphere_enabled < 0.5) {
+    if (u_atmosphere_enabled < 0.5 || u_ground_enabled < 0.5) {
         return 1.0;
     }
     if (altitude_deg <= -4.0) {
-        return u_ground_enabled > 0.5 ? 0.0 : 0.16;
+        return 0.0;
     }
     float altitude = clamp(altitude_deg, 0.2, 89.9);
     float sin_clamped = clamp(sin_alt, 0.00349065, 0.9999985);

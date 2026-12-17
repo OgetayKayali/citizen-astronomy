@@ -17,7 +17,7 @@ from astropy.wcs.utils import proj_plane_pixel_scales
 
 from photometry_app.core.alignment import _WCS_KEY_PATTERN
 from photometry_app.core.image_io import is_raw_camera_image_path, read_header_and_shape, read_image_data
-from photometry_app.core.models import FileScanResult, PlateSolveResult, WcsStatus
+from photometry_app.core.models import FileScanResult, PlateSolveResult, WcsStatus, quality_flags
 from photometry_app.core.photometry import measure_targets, resolve_aperture_profile
 from photometry_app.core.scanner import inspect_fits_file
 from photometry_app.core.standard_magnitude import VspServiceError, query_vsp_field, get_band_magnitudes
@@ -204,8 +204,7 @@ def measure_standard_images(paths: list[Path], settings, blue_filter: str, visua
                 reasons.append("Saturated or near saturation")
             if row.flux/row.flux_error < min_snr:
                 reasons.append(f"SNR below {min_snr:g}")
-            if row.flags:
-                reasons.extend(row.flags)
+            reasons.extend(quality_flags(row.flags))
             if row.source_id in position_rejections:
                 reasons.append(position_rejections[row.source_id])
             if any(other is not row and other.source_id not in position_rejections
@@ -235,7 +234,7 @@ def _standard_position_rejections(measured, standards, wcs_path):
     that moves differently from the ensemble is not a reliable association.
     This check uses positions only, including for held-out validation stars.
     """
-    quality = [r for r in measured if r.source_id in standards and not r.flags
+    quality = [r for r in measured if r.source_id in standards and not quality_flags(r.flags)
                and not r.is_saturated and not r.is_near_saturated
                and r.flux is not None and r.flux_error is not None and r.flux_error > 0
                and r.flux/r.flux_error >= 20 and math.isfinite(r.x) and math.isfinite(r.y)]
@@ -461,16 +460,16 @@ def _builtin_field(names: list[str]) -> _StandardField | None:
 def _query_simbad_field(name: str) -> _StandardField | None:
     try:
         from astroquery.simbad import Simbad
+        from photometry_app.core.service_mirrors import query_simbad_with_fallback
     except Exception:
         return None
-    simbad = Simbad()
     try:
-        simbad.TIMEOUT = 20
-    except Exception:
-        pass
-    simbad.ROW_LIMIT = 1
-    try:
-        table = simbad.query_object(name)
+        table, _server = query_simbad_with_fallback(
+            lambda simbad: simbad.query_object(name),
+            simbad_cls=Simbad,
+            row_limit=1,
+            timeout_seconds=20.0,
+        )
     except Exception:
         return None
     if table is None or len(table) == 0:

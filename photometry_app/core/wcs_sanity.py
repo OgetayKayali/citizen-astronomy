@@ -15,6 +15,7 @@ from astropy.io import fits
 from astropy.io.fits import Header
 from astropy.wcs import WCS
 from astropy.wcs.utils import proj_plane_pixel_scales
+from scipy.spatial import cKDTree
 
 from photometry_app.core.catalogs import CatalogService, DEFAULT_GAIA_TILE_OPTIONS, capped_solved_field
 from photometry_app.core.local_wcs import _DetectedSource, _detect_image_sources, _unique_nearest_matches
@@ -26,6 +27,11 @@ _MIN_DETECTION_SAMPLE = 8
 # Stay at or below the Gaia tile threshold so a WCS spot-check is one VizieR cone.
 _WCS_SANITY_PROBE_MAX_RADIUS_DEG = float(DEFAULT_GAIA_TILE_OPTIONS.max_radius_deg)
 _MIN_BIN_GAIA_STARS = 5
+# Only neighbors within 2.5 mag (>= 10% flux) can meaningfully blend a Gaia star's centroid.
+_GAIA_ISOLATION_MAGNITUDE_DELTA = 2.5
+_WCS_SANITY_BRIGHTNESS_TIERS: tuple[float, ...] = (12.0, 14.0, 16.0)
+_CROWDED_RANDOM_HIT_THRESHOLD = 0.20
+_CROWDED_STRICT_MEDIAN_RESIDUAL_PIXELS = 1.25
 _DEFAULT_MAGNITUDE_BINS: tuple[tuple[float, float], ...] = (
     (5.0, 10.0),
     (10.0, 12.0),
@@ -354,6 +360,7 @@ def evaluate_wcs_sanity(
     service = catalog_service or CatalogService((cache_dir or Path(".")) / "catalogs")
     selected_sources: list[_DetectedSource] = []
     probe_fraction = 1.0
+    probe_radius_px = 0.0
     gaia_stars: list[CatalogStar] = []
     projected: list[tuple[float, float, float, CatalogStar]] = []
     isolated: list[tuple[float, float, float, CatalogStar]] = []
@@ -425,6 +432,7 @@ def evaluate_wcs_sanity(
         )
         selected_sources = candidate_sources
         probe_fraction = candidate_fraction
+        probe_radius_px = candidate_radius_px
         gaia_stars = candidate_gaia
         projected = candidate_projected
         isolated = candidate_isolated
@@ -515,62 +523,45 @@ def evaluate_wcs_sanity(
             )
         return WcsSanityCheckResult(passed=True, status="skipped", reasons=reasons)
 
-    catalog_points = np.asarray([(item[1], item[2]) for item in isolated], dtype=float)
-    probe_tolerance = tolerance_pixels * (1.5 if options.subtract_coherent_shift else 1.0)
-    detection_indices, catalog_indices, distances_px = _unique_nearest_matches(
-        detected_points,
-        catalog_points,
-        probe_tolerance,
+    probe_area_px = max(
+        1.0,
+        min(
+            math.pi * max(probe_radius_px, 1.0) ** 2,
+            max(1.0, (x_max - x_min) * (y_max - y_min)),
+        ),
     )
-    coherent_shift_pixels = None
-    if len(detection_indices) >= max(3, int(options.min_matches)):
-        offset_vectors = detected_points[detection_indices] - catalog_points[catalog_indices]
-        median_offset_px = np.median(offset_vectors, axis=0)
-        coherent_shift_pixels = float(np.hypot(median_offset_px[0], median_offset_px[1]))
-        if options.subtract_coherent_shift and coherent_shift_pixels > 0.05:
-            shifted_detections = detected_points - median_offset_px
-            detection_indices, catalog_indices, distances_px = _unique_nearest_matches(
-                shifted_detections,
-                catalog_points,
-                tolerance_pixels,
-            )
-
-    matched = int(len(detection_indices))
-    total = int(len(detected_points))
-    approval = (matched / total) if total else 0.0
-    median_residual_pixels = float(np.median(distances_px)) if matched else None
+    match_eval = _evaluate_best_detection_gaia_tier(
+        detected_points,
+        projected=projected,
+        isolated=isolated,
+        probe_area_px=probe_area_px,
+        tolerance_pixels=tolerance_pixels,
+        hard_residual_limit_pixels=hard_residual_limit_pixels,
+        approval_fraction=approval_fraction,
+        soft_approval_fraction=soft_approval_fraction,
+        options=options,
+    )
+    matched = match_eval.matched
+    total = match_eval.total
+    approval = match_eval.approval
+    median_residual_pixels = match_eval.median_residual_pixels
+    coherent_shift_pixels = match_eval.coherent_shift_pixels
+    hard_approved = match_eval.hard_approved
+    soft_approved = match_eval.soft_approved
+    approved = hard_approved or soft_approved
     median_residual_arcsec = (
         median_residual_pixels * mean_scale if median_residual_pixels is not None else None
     )
     coherent_shift_arcsec = (
         coherent_shift_pixels * mean_scale if coherent_shift_pixels is not None else None
     )
-
-    residual_ok = (
-        median_residual_pixels is not None
-        and median_residual_pixels <= hard_residual_limit_pixels
-    )
-    hard_approved = (
-        approval >= approval_fraction
-        and matched >= max(3, int(options.min_matches))
-        and residual_ok
-    )
-    soft_approved = bool(
-        options.soft_accept_enabled
-        and matched >= max(3, int(options.min_matches))
-        and approval >= soft_approval_fraction
-        and median_residual_pixels is not None
-        and median_residual_pixels <= float(options.soft_max_median_residual_pixels)
-        and coherent_shift_pixels is not None
-        and coherent_shift_pixels <= float(options.soft_max_coherent_shift_pixels)
-    )
-    approved = hard_approved or soft_approved
     residual_text = (
         f", median residual {median_residual_pixels:.2f} px ({median_residual_arcsec:.2f}\")"
         f", coherent shift {coherent_shift_pixels:.2f} px ({coherent_shift_arcsec:.2f}\")"
         if median_residual_pixels is not None and coherent_shift_pixels is not None
         else ""
     )
+    tier_text = f" [{match_eval.tier_label}]" if match_eval.tier_label else ""
     if hard_approved:
         verdict = " - approved."
     elif soft_approved:
@@ -578,7 +569,7 @@ def evaluate_wcs_sanity(
     else:
         verdict = " - below approval threshold."
     message = (
-        f"WCS sanity quality sample: matched {matched}/{total} detections "
+        f"WCS sanity quality sample{tier_text}: matched {matched}/{total} detections "
         f"({approval * 100.0:.1f}%){residual_text}{verdict}"
     )
     reasons.append(message)
@@ -1152,23 +1143,252 @@ def _project_gaia_in_usable_frame(
     return projected
 
 
+@dataclass(frozen=True, slots=True)
+class _DetectionGaiaMatchEvaluation:
+    matched: int
+    total: int
+    approval: float
+    median_residual_pixels: float | None
+    coherent_shift_pixels: float | None
+    hard_approved: bool
+    soft_approved: bool
+    tier_label: str = ""
+
+    @property
+    def approved(self) -> bool:
+        return self.hard_approved or self.soft_approved
+
+
+def _gaia_tier_ceilings(max_magnitude: float) -> list[float]:
+    cap = float(max_magnitude)
+    ceilings = [tier for tier in _WCS_SANITY_BRIGHTNESS_TIERS if tier < cap - 1.0e-6]
+    ceilings.append(cap)
+    return ceilings
+
+
+def _evaluate_detection_gaia_subset(
+    detected_points: np.ndarray,
+    catalog_subset: Sequence[tuple[float, float, float, CatalogStar]],
+    *,
+    probe_area_px: float,
+    tolerance_pixels: float,
+    hard_residual_limit_pixels: float,
+    approval_fraction: float,
+    soft_approval_fraction: float,
+    options: WcsSanityOptions,
+    tier_label: str = "",
+    require_strict: bool = False,
+) -> _DetectionGaiaMatchEvaluation:
+    catalog_points = np.asarray([(item[1], item[2]) for item in catalog_subset], dtype=float)
+    probe_tolerance = tolerance_pixels * (1.5 if options.subtract_coherent_shift else 1.0)
+    detection_indices, catalog_indices, distances_px = _unique_nearest_matches(
+        detected_points,
+        catalog_points,
+        probe_tolerance,
+    )
+    min_match_count = max(3, int(options.min_matches))
+    coherent_shift_pixels: float | None = None
+    if len(detection_indices) >= min_match_count:
+        offset_vectors = detected_points[detection_indices] - catalog_points[catalog_indices]
+        median_offset_px = np.median(offset_vectors, axis=0)
+        coherent_shift_pixels = float(np.hypot(median_offset_px[0], median_offset_px[1]))
+        if options.subtract_coherent_shift:
+            if coherent_shift_pixels > 0.05:
+                shifted_detections = detected_points - median_offset_px
+                detection_indices, catalog_indices, distances_px = _unique_nearest_matches(
+                    shifted_detections,
+                    catalog_points,
+                    tolerance_pixels,
+                )
+            else:
+                within = distances_px <= tolerance_pixels
+                detection_indices = detection_indices[within]
+                catalog_indices = catalog_indices[within]
+                distances_px = distances_px[within]
+
+    matched = int(len(detection_indices))
+    total = int(len(detected_points))
+    approval = (matched / total) if total else 0.0
+    median_residual_pixels = float(np.median(distances_px)) if matched else None
+
+    expected_random_hits = (
+        len(catalog_points) * math.pi * (tolerance_pixels * tolerance_pixels) / max(probe_area_px, 1.0)
+    )
+    expected_random_fraction = 1.0 - math.exp(-max(0.0, expected_random_hits))
+    crowded_guard = require_strict or expected_random_fraction > _CROWDED_RANDOM_HIT_THRESHOLD
+
+    effective_hard_residual = (
+        min(hard_residual_limit_pixels, _CROWDED_STRICT_MEDIAN_RESIDUAL_PIXELS)
+        if crowded_guard
+        else hard_residual_limit_pixels
+    )
+    effective_soft_residual = (
+        min(float(options.soft_max_median_residual_pixels), _CROWDED_STRICT_MEDIAN_RESIDUAL_PIXELS)
+        if crowded_guard
+        else float(options.soft_max_median_residual_pixels)
+    )
+    excess_floor = min(0.95, expected_random_fraction + (0.45 if require_strict else 0.40)) if crowded_guard else 0.0
+    effective_hard_approval = max(approval_fraction, excess_floor)
+    effective_soft_approval = max(soft_approval_fraction, excess_floor)
+
+    residual_ok = (
+        median_residual_pixels is not None
+        and median_residual_pixels <= effective_hard_residual
+    )
+    shift_ok_for_strict = (
+        not require_strict
+        or (
+            coherent_shift_pixels is not None
+            and coherent_shift_pixels <= float(options.soft_max_coherent_shift_pixels)
+        )
+    )
+    hard_approved = bool(
+        approval >= effective_hard_approval
+        and matched >= min_match_count
+        and residual_ok
+        and shift_ok_for_strict
+    )
+    soft_approved = bool(
+        options.soft_accept_enabled
+        and matched >= min_match_count
+        and approval >= effective_soft_approval
+        and median_residual_pixels is not None
+        and median_residual_pixels <= effective_soft_residual
+        and coherent_shift_pixels is not None
+        and coherent_shift_pixels <= float(options.soft_max_coherent_shift_pixels)
+    )
+    return _DetectionGaiaMatchEvaluation(
+        matched=matched,
+        total=total,
+        approval=approval,
+        median_residual_pixels=median_residual_pixels,
+        coherent_shift_pixels=coherent_shift_pixels,
+        hard_approved=hard_approved,
+        soft_approved=soft_approved,
+        tier_label=tier_label,
+    )
+
+
+def _evaluate_best_detection_gaia_tier(
+    detected_points: np.ndarray,
+    *,
+    projected: Sequence[tuple[float, float, float, CatalogStar]],
+    isolated: Sequence[tuple[float, float, float, CatalogStar]],
+    probe_area_px: float,
+    tolerance_pixels: float,
+    hard_residual_limit_pixels: float,
+    approval_fraction: float,
+    soft_approval_fraction: float,
+    options: WcsSanityOptions,
+) -> _DetectionGaiaMatchEvaluation:
+    """Evaluate bright-first Gaia tiers so faint background stars never drown bright detections."""
+    min_stars = max(_MIN_BIN_GAIA_STARS, int(options.min_matches))
+    ceilings = _gaia_tier_ceilings(options.gaia_max_magnitude)
+    best: _DetectionGaiaMatchEvaluation | None = None
+    seen_counts: set[int] = set()
+    crowded_bright_fallbacks: list[tuple[str, list[tuple[float, float, float, CatalogStar]]]] = []
+
+    for ceiling in ceilings:
+        tier_isolated = [item for item in isolated if item[0] <= ceiling]
+        tier_projected = [item for item in projected if item[0] <= ceiling]
+        if (
+            ceiling <= 16.0 + 1.0e-6
+            and len(tier_projected) >= min_stars
+            and len(tier_isolated) < 0.90 * len(tier_projected)
+        ):
+            crowded_bright_fallbacks.append((f"G <= {ceiling:.1f}, crowded core", tier_projected))
+        if len(tier_isolated) < min_stars or len(tier_isolated) in seen_counts:
+            continue
+        seen_counts.add(len(tier_isolated))
+        label = f"G <= {ceiling:.1f}" if len(tier_isolated) < len(isolated) else ""
+        candidate = _evaluate_detection_gaia_subset(
+            detected_points,
+            tier_isolated,
+            probe_area_px=probe_area_px,
+            tolerance_pixels=tolerance_pixels,
+            hard_residual_limit_pixels=hard_residual_limit_pixels,
+            approval_fraction=approval_fraction,
+            soft_approval_fraction=soft_approval_fraction,
+            options=options,
+            tier_label=label,
+        )
+        if candidate.approved:
+            return candidate
+        if best is None or _match_eval_rank(candidate) > _match_eval_rank(best):
+            best = candidate
+
+    if len(isolated) not in seen_counts:
+        candidate = _evaluate_detection_gaia_subset(
+            detected_points,
+            isolated,
+            probe_area_px=probe_area_px,
+            tolerance_pixels=tolerance_pixels,
+            hard_residual_limit_pixels=hard_residual_limit_pixels,
+            approval_fraction=approval_fraction,
+            soft_approval_fraction=soft_approval_fraction,
+            options=options,
+        )
+        if candidate.approved:
+            return candidate
+        if best is None or _match_eval_rank(candidate) > _match_eval_rank(best):
+            best = candidate
+
+    for label, tier_projected in crowded_bright_fallbacks:
+        candidate = _evaluate_detection_gaia_subset(
+            detected_points,
+            tier_projected,
+            probe_area_px=probe_area_px,
+            tolerance_pixels=tolerance_pixels,
+            hard_residual_limit_pixels=hard_residual_limit_pixels,
+            approval_fraction=approval_fraction,
+            soft_approval_fraction=soft_approval_fraction,
+            options=options,
+            tier_label=label,
+            require_strict=True,
+        )
+        if candidate.approved:
+            return candidate
+
+    assert best is not None
+    return best
+
+
+def _match_eval_rank(evaluation: _DetectionGaiaMatchEvaluation) -> tuple[int, float]:
+    residual = evaluation.median_residual_pixels
+    return (
+        evaluation.matched,
+        -(residual if residual is not None and np.isfinite(residual) else math.inf),
+    )
+
+
 def _isolated_projected_gaia(
     projected: Sequence[tuple[float, float, float, CatalogStar]],
     isolation_pixels: float,
+    *,
+    neighbor_magnitude_delta: float | None = _GAIA_ISOLATION_MAGNITUDE_DELTA,
 ) -> list[tuple[float, float, float, CatalogStar]]:
-    """Keep Gaia stars with no projected neighbor inside the isolation radius."""
+    """Keep Gaia stars with no comparable-or-brighter projected neighbor inside the isolation radius."""
     if not projected:
         return []
     if isolation_pixels <= 0:
         return list(projected)
     points = np.asarray([(item[1], item[2]) for item in projected], dtype=float)
+    magnitudes = np.asarray([float(item[0]) for item in projected], dtype=float)
+    tree = cKDTree(points)
+    neighbor_lists = tree.query_ball_point(points, r=float(isolation_pixels))
     isolated: list[tuple[float, float, float, CatalogStar]] = []
-    radius_sq = float(isolation_pixels) * float(isolation_pixels)
-    for index, item in enumerate(projected):
-        deltas = points - points[index]
-        # Ignore the star itself; any other neighbor within the radius disqualifies it.
-        deltas[index, :] = np.inf
-        if np.any(np.sum(np.square(deltas), axis=1) <= radius_sq):
+    for index, (item, neighbors) in enumerate(zip(projected, neighbor_lists)):
+        if len(neighbors) <= 1:
+            isolated.append(item)
+            continue
+        if neighbor_magnitude_delta is None:
+            continue
+        star_mag = float(magnitudes[index])
+        max_blending_mag = star_mag + float(neighbor_magnitude_delta)
+        if any(
+            neighbor_index != index and float(magnitudes[neighbor_index]) <= max_blending_mag
+            for neighbor_index in neighbors
+        ):
             continue
         isolated.append(item)
     return isolated

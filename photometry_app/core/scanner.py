@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import UTC, datetime
+from math import isfinite
 from pathlib import Path
 import re
+from astropy.time import Time, TimeDelta
 
 from photometry_app.core.image_io import (
     is_supported_image_path,
@@ -150,12 +152,21 @@ def inspect_fits_file(path: Path, object_folder: str, observation_timezone: str 
         from photometry_app.core.osc import has_cfa
         from photometry_app.core.image_io import is_raw_camera_image_path
         native_osc = has_cfa(header) or is_raw_camera_image_path(path)
-        header_date_obs_value = header.get("DATE-OBS")
-        header_date_obs = _parse_date_obs(header_date_obs_value, observation_timezone=observation_timezone)
+        seconds = next((v for key in ("EXPTIME", "EXPOSURE", "EXPOSURE_TIME")
+                        if (v := _as_float(header.get(key))) is not None and isfinite(v) and v >= 0),
+                       filename_metadata.exposure_seconds)
+        start = midpoint = None
+        try:
+            start_time, mid_time, _ = exposure_times(header, seconds)
+            start = start_time.to_datetime(timezone=UTC) if start_time is not None else None
+            midpoint = mid_time.to_datetime(timezone=UTC) if mid_time is not None else None
+        except ValueError as exc:
+            reasons.append(f"Image timing: {exc}")
         metadata = ObservationMetadata(
-            date_obs=header_date_obs,
+            date_obs=start,
+            exposure_midpoint_utc=midpoint,
             filter_name=_as_clean_string(header.get("FILTER")) or filename_metadata.filter_name,
-            exposure_seconds=_as_float(header.get("EXPTIME")) if _as_float(header.get("EXPTIME")) is not None else filename_metadata.exposure_seconds,
+            exposure_seconds=seconds,
             width=width,
             height=height,
             object_name=_as_clean_string(header.get("OBJECT")) or filename_metadata.object_name or object_folder,
@@ -216,6 +227,55 @@ def _parse_date_obs(value: object, observation_timezone: str = "UTC") -> datetim
 
 def parse_observation_timestamp(value: object, observation_timezone: str = "UTC") -> datetime | None:
     return _parse_date_obs(value, observation_timezone=observation_timezone)
+
+
+def exposure_times(header, seconds: float | None) -> tuple[Time | None, Time | None, str]:
+    """Topocentric exposure start and midpoint in UTC, and the midpoint's source keyword."""
+    scale = str(header.get("TIMESYS", "UTC")).strip().lower()
+    if scale not in {"utc", "tai", "tt"}:
+        raise ValueError(f"Unsupported image clock {scale}")
+    if str(header.get("TREFPOS", "TOPOCENTER")).strip().upper() not in {"TOPOCENTER", "TOPOCENTRIC"}:
+        raise ValueError("Image time is already corrected to another location")
+
+    def read(keys):
+        for key in keys:
+            if key not in header:
+                continue
+            value = str(header[key]).strip()
+            if key == "UT-OBS" and not re.match(r"^\d{4}-\d{2}-\d{2}[T ]", value):
+                continue
+            if key.startswith("MJD"):
+                return Time(value, format="mjd", scale=scale).utc, key
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+                clock = header.get("TIME-OBS") if key == "DATE-OBS" else None
+                if not clock and key == "DATE-OBS":
+                    clock = header.get("UT-OBS")
+                if not clock:
+                    continue
+                value += "T" + str(clock).strip()
+            if scale == "utc" and _date_obs_has_explicit_timezone(value) and not value.endswith("Z"):
+                instant = _parse_date_obs(value)
+                if instant is None:
+                    raise ValueError(f"Unreadable {key} timestamp")
+                return Time(instant), key
+            return Time(value, scale=scale).utc, key
+        return None, ""
+
+    start_keys = ["DATE-BEG", "MJD-BEG"]
+    if scale == "utc":
+        start_keys.append("UT-OBS")  # full UT date/time supplied alongside a camera-local DATE-OBS
+    start, start_key = read([*start_keys, "DATE-OBS", "MJD-OBS"])
+    mid, key = read(["DATE-AVG", "MJD-AVG"])
+    half = TimeDelta(seconds / 2, format="sec") if seconds is not None and isfinite(seconds) and seconds >= 0 else None
+    if mid is None and start is not None and half is not None:
+        mid, key = start + half, start_key
+    if mid is None and half is not None:
+        end, key = read(["DATE-END", "MJD-END"])
+        if end is not None:
+            mid = end - half
+    if start is None and mid is not None and half is not None:
+        start = mid - half
+    return start, mid, key
 
 
 def _as_clean_string(value: object) -> str | None:

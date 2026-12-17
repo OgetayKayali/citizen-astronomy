@@ -25,6 +25,14 @@ from photometry_app.core.image_io import read_header, read_header_and_shape
 from photometry_app.core.local_wcs import recover_wcs_racing_available_solvers, solve_wcs_from_metadata_and_gaia
 from photometry_app.core.models import CatalogStar, SolvedField
 from photometry_app.core.scanner import inspect_fits_file
+from photometry_app.core.service_mirrors import (
+    SIMBAD_MIRRORS,
+    configure_simbad_client,
+    is_simbad_failover_error,
+    query_vizier_region_with_fallback,
+    simbad_server_candidates,
+    vizier_web_host,
+)
 from photometry_app.core.settings import AppSettings, resolve_astrometry_timeout_seconds
 from photometry_app.core.solar_system import SolarSystemSearchResult, search_nearby_known_solar_system_objects
 from photometry_app.core.survey_images import SKY_EXPLORER_SURVEY_FIELD_MOSAIC_RADIUS
@@ -1840,6 +1848,7 @@ def explore_sky_image(
             include_dense_galaxy_catalog=include_dense_galaxy_catalog,
             maximum_stellar_magnitude=settings.sky_explorer_gaia_max_magnitude,
             cancel_callback=cancel_callback,
+            warning_messages=warning_messages,
         )
         objects.extend(simbad_objects)
         layer_summaries.extend(simbad_summaries)
@@ -2539,7 +2548,7 @@ def sky_explorer_vizier_catalog_cone_url(
     if source is None:
         return None
     return (
-        "https://vizier.cds.unistra.fr/viz-bin/VizieR-4?"
+        f"https://{vizier_web_host()}/viz-bin/VizieR-4?"
         f"-source={quote_plus(source)}"
         f"&-c={float(ra_deg):.6f}+{float(dec_deg):.6f}"
         "&-c.eq=J2000"
@@ -2557,6 +2566,7 @@ def _query_simbad_objects(
     include_dense_galaxy_catalog: bool = False,
     maximum_stellar_magnitude: float | None = None,
     cancel_callback: Callable[[], bool] | None = None,
+    warning_messages: list[str] | None = None,
 ) -> tuple[list[SkyExplorerObject], list[SkyExplorerLayerSummary]]:
     layer_buckets: dict[str, list[SkyExplorerObject]] = {"deep_sky": [], "general_objects": []}
     total_counts: dict[str, int] = {"deep_sky": 0, "general_objects": 0}
@@ -2565,6 +2575,7 @@ def _query_simbad_objects(
     simbad_deep_sky_seen_designation_keys: set[tuple[str, str]] = set()
     selected_type_keys = sky_explorer_normalized_object_type_keys(selected_object_type_keys)
     enabled_supplements = sky_explorer_supplement_catalogs_for_object_types(selected_type_keys)
+    simbad_failed_layers: list[str] = []
 
     center = SkyCoord(solved_field.center_ra_deg * u.deg, solved_field.center_dec_deg * u.deg)
     radius = max(float(solved_field.radius_deg) * _SIMBAD_SEARCH_RADIUS_EXPANSION, 0.01) * u.deg
@@ -2572,13 +2583,17 @@ def _query_simbad_objects(
         if layer_key not in selected_layers:
             continue
         _raise_if_sky_explorer_cancelled(cancel_callback)
+        layer_status: dict[str, object] = {}
         result_rows = _query_simbad_region_rows(
             center,
             radius=radius,
             layer_key=layer_key,
             selected_object_type_keys=selected_type_keys,
             cancel_callback=cancel_callback,
+            status_out=layer_status,
         )
+        if layer_status.get("all_mirrors_failed"):
+            simbad_failed_layers.append(layer_key)
         if len(result_rows) == 0:
             continue
         for row in result_rows:
@@ -2708,6 +2723,26 @@ def _query_simbad_objects(
                 seen_position_keys=seen_position_keys,
                 seen_designation_keys=seen_designation_keys,
             )
+        if "deep_sky" in simbad_failed_layers:
+            offline_objects, offline_count = _query_offline_deep_sky_objects(
+                solved_field,
+                wcs=wcs,
+                field_center=field_center,
+            )
+            total_counts["deep_sky"] += offline_count
+            _append_unique_deep_sky_objects(
+                layer_buckets["deep_sky"],
+                offline_objects,
+                seen_keys=seen_keys,
+                seen_position_keys=seen_position_keys,
+                seen_designation_keys=seen_designation_keys,
+            )
+
+    if simbad_failed_layers and warning_messages is not None:
+        warning_messages.append(
+            "SIMBAD and its mirrors (Strasbourg, Harvard, IDIA) could not be reached; "
+            "showing available supplement and packaged offline deep-sky catalogs."
+        )
 
     objects: list[SkyExplorerObject] = []
     summaries: list[SkyExplorerLayerSummary] = []
@@ -2734,21 +2769,38 @@ def _query_simbad_region_rows(
     layer_key: str,
     selected_object_type_keys: Sequence[str] | None = None,
     cancel_callback: Callable[[], bool] | None = None,
+    status_out: dict[str, object] | None = None,
 ):
-    simbad = Simbad()
-    simbad.TIMEOUT = _SIMBAD_TIMEOUT_SECONDS
-    simbad.ROW_LIMIT = _MAX_SIMBAD_DEEP_SKY_OBJECTS if layer_key == "deep_sky" else _MAX_SIMBAD_GENERAL_OBJECTS
+    row_limit = _MAX_SIMBAD_DEEP_SKY_OBJECTS if layer_key == "deep_sky" else _MAX_SIMBAD_GENERAL_OBJECTS
     # Modern astroquery SIMBAD (TAP) already returns ICRS degrees as ra/dec.
     # Do not request legacy ra(d)/dec(d) formatting fields — they raise ValueError.
-    if layer_key == "deep_sky":
-        simbad.add_votable_fields("ids", "otype", "dim", "ra", "dec")
-    else:
-        simbad.add_votable_fields("ids", "otype", "V", "B", "ra", "dec")
+    votable_fields = (
+        ("ids", "otype", "dim", "ra", "dec")
+        if layer_key == "deep_sky"
+        else ("ids", "otype", "V", "B", "ra", "dec")
+    )
     rows: list[Row] = []
     seen_signatures: set[tuple[str, str, int, int]] = set()
     criteria = _simbad_layer_criteria(layer_key, selected_object_type_keys=selected_object_type_keys)
     if selected_object_type_keys and criteria is None:
         return rows
+
+    active_simbad: object | None = None
+    active_server: str | None = None
+    succeeded_any = False
+    failed_any = False
+
+    def _build_simbad_for_server(server: str):
+        client = Simbad()
+        configure_simbad_client(
+            client,
+            server=server,
+            timeout_seconds=_SIMBAD_TIMEOUT_SECONDS,
+            row_limit=row_limit,
+        )
+        client.add_votable_fields(*votable_fields)
+        return client
+
     deadline = time.monotonic() + _SIMBAD_LAYER_QUERY_BUDGET_SECONDS
     for query_center, query_radius in _simbad_query_regions(center, radius=radius, layer_key=layer_key):
         _raise_if_sky_explorer_cancelled(cancel_callback)
@@ -2757,10 +2809,45 @@ def _query_simbad_region_rows(
         query_kwargs = {"radius": query_radius}
         if criteria:
             query_kwargs["criteria"] = criteria
-        try:
-            result_table = simbad.query_region(query_center, **query_kwargs)
-        except Exception:
-            continue
+
+        result_table = None
+        region_succeeded = False
+        if active_simbad is not None and active_server is not None:
+            try:
+                result_table = active_simbad.query_region(query_center, **query_kwargs)
+                region_succeeded = True
+                SIMBAD_MIRRORS.record_success(active_server)
+            except Exception as exc:
+                failed_any = True
+                if is_simbad_failover_error(exc):
+                    SIMBAD_MIRRORS.record_failure(active_server)
+                    active_simbad = None
+                    active_server = None
+                else:
+                    continue
+
+        if not region_succeeded:
+            for server in simbad_server_candidates():
+                _raise_if_sky_explorer_cancelled(cancel_callback)
+                if time.monotonic() >= deadline:
+                    break
+                try:
+                    candidate_simbad = _build_simbad_for_server(server)
+                    result_table = candidate_simbad.query_region(query_center, **query_kwargs)
+                except Exception as exc:
+                    failed_any = True
+                    if is_simbad_failover_error(exc):
+                        SIMBAD_MIRRORS.record_failure(server)
+                        continue
+                    break
+                active_simbad = candidate_simbad
+                active_server = server
+                region_succeeded = True
+                SIMBAD_MIRRORS.record_success(server)
+                break
+
+        if region_succeeded:
+            succeeded_any = True
         if result_table is None or len(result_table) == 0:
             continue
         for row in result_table:
@@ -2769,7 +2856,72 @@ def _query_simbad_region_rows(
                 continue
             seen_signatures.add(row_signature)
             rows.append(row)
+
+    if status_out is not None:
+        status_out["server"] = active_server
+        status_out["all_mirrors_failed"] = bool(failed_any and not succeeded_any)
     return rows
+
+
+def _query_offline_deep_sky_objects(
+    solved_field: SolvedField,
+    *,
+    wcs: WCS,
+    field_center: SkyCoord,
+) -> tuple[list[SkyExplorerObject], int]:
+    """Offline fallback from CAst's bundled Messier/NGC/Bright-Object catalogs."""
+    try:
+        from photometry_app.core.sky_atlas import _load_packaged_ngc_objects, load_local_sky_atlas_objects
+    except Exception:
+        return [], 0
+
+    radius_deg = max(float(solved_field.radius_deg) * _SIMBAD_SEARCH_RADIUS_EXPANSION, 0.01)
+    objects: list[SkyExplorerObject] = []
+    seen_names: set[str] = set()
+    candidates = (*load_local_sky_atlas_objects(), *_load_packaged_ngc_objects())
+    for item in candidates:
+        object_type = str(item.object_type or "").strip()
+        if object_type.casefold() in {"star", "double star", "multiple star", "variable star"}:
+            continue
+        coord = SkyCoord(float(item.ra_deg) * u.deg, float(item.dec_deg) * u.deg)
+        sep_deg = float(field_center.separation(coord).deg)
+        if sep_deg > radius_deg:
+            continue
+        pixel_position = _pixel_position_for_coordinates(
+            float(item.ra_deg),
+            float(item.dec_deg),
+            solved_field=solved_field,
+            wcs=wcs,
+        )
+        if pixel_position is None:
+            continue
+        name = str(item.name or "").strip()
+        if not name or name.casefold() in seen_names:
+            continue
+        seen_names.add(name.casefold())
+        pixel_x, pixel_y = pixel_position
+        objects.append(
+            SkyExplorerObject(
+                layer_key="deep_sky",
+                catalog="offline-catalog",
+                source_id=f"offline:{name}",
+                name=name,
+                object_type=object_type or "Deep-Sky Object",
+                ra_deg=float(item.ra_deg),
+                dec_deg=float(item.dec_deg),
+                pixel_x=pixel_x,
+                pixel_y=pixel_y,
+                magnitude=item.magnitude,
+                angular_distance_arcmin=sep_deg * 60.0,
+                short_label=_short_label_for_name(name, fallback=name),
+                metadata={
+                    "catalog_type": object_type,
+                    "catalog_description": str(item.description or ""),
+                    "aliases": list(item.aliases),
+                },
+            )
+        )
+    return objects, len(objects)
 
 
 def _simbad_layer_criteria(
@@ -2903,11 +3055,18 @@ def _query_ngc2000_objects(
 ) -> tuple[list[SkyExplorerObject], int]:
     center = SkyCoord(solved_field.center_ra_deg * u.deg, solved_field.center_dec_deg * u.deg)
     radius = max(float(solved_field.radius_deg) * _SIMBAD_SEARCH_RADIUS_EXPANSION, 0.01) * u.deg
-    vizier = Vizier(columns=["**"], row_limit=_MAX_NGC2000_OBJECTS)
     try:
-        tables = vizier.query_region(center, radius=radius, catalog=_NGC2000_CATALOG)
+        tables, _server = query_vizier_region_with_fallback(
+            center,
+            radius,
+            _NGC2000_CATALOG,
+            columns=["**"],
+            row_limit=_MAX_NGC2000_OBJECTS,
+            vizier_cls=Vizier,
+            pass_column_filters_kwarg=False,
+        )
     except Exception:
-        return [], 0
+        return _query_offline_deep_sky_objects(solved_field, wcs=wcs, field_center=field_center)
     if not tables:
         return [], 0
 
@@ -2935,9 +3094,16 @@ def _query_sharpless_objects(
 ) -> tuple[list[SkyExplorerObject], int]:
     center = SkyCoord(solved_field.center_ra_deg * u.deg, solved_field.center_dec_deg * u.deg)
     radius = max(float(solved_field.radius_deg) * _SIMBAD_SEARCH_RADIUS_EXPANSION, 0.01) * u.deg
-    vizier = Vizier(columns=["**"], row_limit=_MAX_SHARPLESS_OBJECTS)
     try:
-        tables = vizier.query_region(center, radius=radius, catalog=_SHARPLESS_CATALOG)
+        tables, _server = query_vizier_region_with_fallback(
+            center,
+            radius,
+            _SHARPLESS_CATALOG,
+            columns=["**"],
+            row_limit=_MAX_SHARPLESS_OBJECTS,
+            vizier_cls=Vizier,
+            pass_column_filters_kwarg=False,
+        )
     except Exception:
         return [], 0
     if not tables:
@@ -2967,9 +3133,16 @@ def _query_barnard_objects(
 ) -> tuple[list[SkyExplorerObject], int]:
     center = SkyCoord(solved_field.center_ra_deg * u.deg, solved_field.center_dec_deg * u.deg)
     radius = max(float(solved_field.radius_deg) * _SIMBAD_SEARCH_RADIUS_EXPANSION, 0.01) * u.deg
-    vizier = Vizier(columns=["**"], row_limit=_MAX_BARNARD_OBJECTS)
     try:
-        tables = vizier.query_region(center, radius=radius, catalog=_BARNARD_CATALOG)
+        tables, _server = query_vizier_region_with_fallback(
+            center,
+            radius,
+            _BARNARD_CATALOG,
+            columns=["**"],
+            row_limit=_MAX_BARNARD_OBJECTS,
+            vizier_cls=Vizier,
+            pass_column_filters_kwarg=False,
+        )
     except Exception:
         return [], 0
     if not tables:
@@ -2999,9 +3172,16 @@ def _query_vdb_objects(
 ) -> tuple[list[SkyExplorerObject], int]:
     center = SkyCoord(solved_field.center_ra_deg * u.deg, solved_field.center_dec_deg * u.deg)
     radius = max(float(solved_field.radius_deg) * _SIMBAD_SEARCH_RADIUS_EXPANSION, 0.01) * u.deg
-    vizier = Vizier(columns=["**"], row_limit=_MAX_VDB_OBJECTS)
     try:
-        tables = vizier.query_region(center, radius=radius, catalog=_VDB_CATALOG)
+        tables, _server = query_vizier_region_with_fallback(
+            center,
+            radius,
+            _VDB_CATALOG,
+            columns=["**"],
+            row_limit=_MAX_VDB_OBJECTS,
+            vizier_cls=Vizier,
+            pass_column_filters_kwarg=False,
+        )
     except Exception:
         return [], 0
     if not tables:
@@ -3031,9 +3211,17 @@ def _query_hash_pn_objects(
 ) -> tuple[list[SkyExplorerObject], int]:
     center = SkyCoord(solved_field.center_ra_deg * u.deg, solved_field.center_dec_deg * u.deg)
     radius = max(float(solved_field.radius_deg) * _SIMBAD_SEARCH_RADIUS_EXPANSION, 0.01) * u.deg
-    vizier = Vizier(columns=["**"], row_limit=_MAX_HASH_PN_OBJECTS)
     try:
-        tables = vizier.query_region(center, radius=radius, catalog=_HASH_PN_CATALOG)
+        tables, _server = query_vizier_region_with_fallback(
+            center,
+            radius,
+            _HASH_PN_CATALOG,
+            columns=["**"],
+            row_limit=_MAX_HASH_PN_OBJECTS,
+            vizier_cls=Vizier,
+            preferred_server="vizier.cfa.harvard.edu",
+            pass_column_filters_kwarg=False,
+        )
     except Exception:
         return [], 0
     if not tables:
@@ -3065,12 +3253,16 @@ def _query_hyperleda_galaxy_objects(
 ) -> tuple[list[SkyExplorerObject], int]:
     center = SkyCoord(solved_field.center_ra_deg * u.deg, solved_field.center_dec_deg * u.deg)
     radius = max(float(solved_field.radius_deg) * _SIMBAD_SEARCH_RADIUS_EXPANSION, 0.01) * u.deg
-    vizier = Vizier(
-        columns=["**"],
-        row_limit=_MAX_HYPERLEDA_GALAXIES,
-    )
     try:
-        tables = vizier.query_region(center, radius=radius, catalog=_HYPERLEDA_PGC_CATALOG)
+        tables, _server = query_vizier_region_with_fallback(
+            center,
+            radius,
+            _HYPERLEDA_PGC_CATALOG,
+            columns=["**"],
+            row_limit=_MAX_HYPERLEDA_GALAXIES,
+            vizier_cls=Vizier,
+            pass_column_filters_kwarg=False,
+        )
     except Exception:
         return [], 0
     if not tables:

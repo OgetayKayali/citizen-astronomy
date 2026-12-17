@@ -12838,9 +12838,13 @@ class SettingsDialog(QDialog):
         self._asteroid_discovery_edge_margin_px_input.setValue(max(0, int(settings.asteroid_discovery_edge_margin_px)))
         self._asteroid_discovery_detector_mode_input = QComboBox()
         self._asteroid_discovery_detector_mode_input.addItem("Hybrid (point + streak)", "hybrid")
+        self._asteroid_discovery_detector_mode_input.addItem("Asteroid/comet discovery v2", "v2")
         self._asteroid_discovery_detector_mode_input.addItem("Point-like only", "point")
         self._asteroid_discovery_detector_mode_input.addItem("Streak-aware only", "streak")
         self._set_combo_data(self._asteroid_discovery_detector_mode_input, str(settings.asteroid_discovery_detector_mode or "hybrid").strip().lower())
+        self._asteroid_discovery_faint_button = QPushButton("Use v2 at 2.8 sigma and 4.5 px")
+        self._asteroid_discovery_faint_button.setAutoDefault(False)
+        self._asteroid_discovery_faint_button.clicked.connect(self._apply_faint_discovery_settings)
         self._asteroid_discovery_streak_min_area_px_input = QSpinBox()
         self._asteroid_discovery_streak_min_area_px_input.setRange(2, 4096)
         self._asteroid_discovery_streak_min_area_px_input.setSuffix(" px")
@@ -13451,10 +13455,8 @@ class SettingsDialog(QDialog):
         self._observation_timezone_input.setCurrentText(settings.observation_timezone)
         self._observation_timezone_input.setToolTip("Used for filename timestamps and DATE-OBS values that do not include an explicit timezone offset.")
         self._time_standard_input = QComboBox()
-        self._time_standard_input.setEditable(True)
-        for item in ("UTC", "JD_UTC", "HJD_UTC", "BJD_TDB"):
-            self._time_standard_input.addItem(item)
-        self._time_standard_input.setCurrentText(settings.time_standard or "UTC")
+        self._time_standard_input.addItem("UTC")
+        self._time_standard_input.setToolTip("Science and AAVSO dates use exposure midpoints in JD UTC. Transit reports separately compute BJD TDB.")
         self._transformed_input = QCheckBox("Determined automatically from applied transformation profiles")
         self._transformed_input.setChecked(False)
         self._transformed_input.setEnabled(False)
@@ -13473,6 +13475,13 @@ class SettingsDialog(QDialog):
         self._configure_float_spin_box(self._aperture_radius_pixels_input, settings.aperture_radius_pixels, 1.0, 100.0, " px")
         self._annulus_inner_radius_pixels_input = QDoubleSpinBox()
         self._configure_float_spin_box(self._annulus_inner_radius_pixels_input, settings.annulus_inner_radius_pixels, 1.0, 150.0, " px")
+        self._target_outlier_filter = QCheckBox("Reject isolated light-curve excursions")
+        self._target_outlier_filter.setChecked(settings.target_outlier_filter)
+        self._target_outlier_filter.setToolTip("Can reject real occultations, flares, and rapid eclipses. Disable to keep these events while retaining detector and reference checks.")
+        self._minimum_sky_pixels_input = QSpinBox()
+        self._minimum_sky_pixels_input.setRange(5, 2147483647)
+        self._minimum_sky_pixels_input.setValue(settings.minimum_sky_pixels)
+        self._minimum_sky_pixels_input.setToolTip("Reject the measurement if fewer local sky pixels survive masking and clipping.")
         self._annulus_outer_radius_pixels_input = QDoubleSpinBox()
         self._configure_float_spin_box(self._annulus_outer_radius_pixels_input, settings.annulus_outer_radius_pixels, 1.0, 200.0, " px")
         self._aperture_radius_fwhm_scale_input = QDoubleSpinBox()
@@ -13587,6 +13596,8 @@ class SettingsDialog(QDialog):
         differential_photometry_form_layout.addRow("Aperture sizing", self._photometry_aperture_mode_input)
         differential_photometry_form_layout.addRow("Fixed aperture radius", self._aperture_radius_pixels_input)
         differential_photometry_form_layout.addRow("Fixed inner sky radius", self._annulus_inner_radius_pixels_input)
+        differential_photometry_form_layout.addRow(self._target_outlier_filter)
+        differential_photometry_form_layout.addRow("Minimum retained sky pixels", self._minimum_sky_pixels_input)
         differential_photometry_form_layout.addRow("Fixed outer sky radius", self._annulus_outer_radius_pixels_input)
         differential_photometry_form_layout.addRow("Adaptive Aperture Scale", self._aperture_radius_fwhm_scale_input)
         differential_photometry_form_layout.addRow("Adaptive Annulus Inner Scale", self._annulus_inner_radius_fwhm_scale_input)
@@ -13631,7 +13642,7 @@ class SettingsDialog(QDialog):
         science_metadata_layout.addRow("AAVSO Sequence/Chart ID", self._aavso_chart_id_input)
         science_metadata_layout.addRow("AAVSO API Token", self._aavso_api_token_input)
         science_metadata_layout.addRow("Image Timestamp Timezone", self._observation_timezone_input)
-        science_metadata_layout.addRow("Time Standard", self._time_standard_input)
+        science_metadata_layout.addRow("Science export time scale", self._time_standard_input)
         science_metadata_layout.addRow("Transformed Data", self._transformed_input)
         science_metadata_layout.addRow("Reduction Notes", self._reduction_notes_input)
         science_metadata_group.setLayout(science_metadata_layout)
@@ -13812,7 +13823,14 @@ class SettingsDialog(QDialog):
             (
                 "Residual Detector",
                 self._asteroid_discovery_detector_mode_input,
-                "Chooses which residual shapes are searched before linking. Point-like favors compact sources, Streak-aware favors trailed movers, and Hybrid searches both for the broadest coverage.",
+                "V2 links compact sources over at least 3 pixels of motion and 55% of frames. For 12 or more frames a precise long track can qualify with 45% support. Hybrid searches both point sources and streaks.",
+            ),
+            (
+                "Faint Source Preset",
+                self._asteroid_discovery_faint_button,
+                "Selects v2 and sets the threshold and filter width for small images with stars about 3 pixels wide. "
+                "For other images, try 1.5 times the measured stellar FWHM. Lower thresholds admit more noise. "
+                "Existing SNR limits and peak budgets still apply.",
             ),
             (
                 "Streak Min Area",
@@ -14558,6 +14576,11 @@ class SettingsDialog(QDialog):
         self.setMaximumSize(max_width, max_height)
         self.resize(min(preferred_width, max_width), min(preferred_height, max_height))
 
+    def _apply_faint_discovery_settings(self) -> None:
+        self._set_combo_data(self._asteroid_discovery_detector_mode_input, "v2")
+        self._asteroid_discovery_detection_sigma_input.setValue(2.8)
+        self._asteroid_discovery_detection_fwhm_input.setValue(4.5)
+
     def _add_tooltip_form_row(self, layout: QFormLayout, label_text: str, field: QWidget, tooltip: str) -> None:
         label = QLabel(label_text)
         label.setToolTip(tooltip)
@@ -14729,6 +14752,8 @@ class SettingsDialog(QDialog):
             aperture_radius_pixels=self._aperture_radius_pixels_input.value(),
             annulus_inner_radius_pixels=self._annulus_inner_radius_pixels_input.value(),
             annulus_outer_radius_pixels=self._annulus_outer_radius_pixels_input.value(),
+            target_outlier_filter=self._target_outlier_filter.isChecked(),
+            minimum_sky_pixels=self._minimum_sky_pixels_input.value(),
             aperture_radius_fwhm_scale=self._aperture_radius_fwhm_scale_input.value(),
             annulus_inner_radius_fwhm_scale=self._annulus_inner_radius_fwhm_scale_input.value(),
             annulus_outer_radius_fwhm_scale=self._annulus_outer_radius_fwhm_scale_input.value(),
@@ -15221,6 +15246,8 @@ class SettingsDialog(QDialog):
         self._aperture_radius_pixels_input.setValue(defaults.aperture_radius_pixels)
         self._annulus_inner_radius_pixels_input.setValue(defaults.annulus_inner_radius_pixels)
         self._annulus_outer_radius_pixels_input.setValue(defaults.annulus_outer_radius_pixels)
+        self._target_outlier_filter.setChecked(defaults.target_outlier_filter)
+        self._minimum_sky_pixels_input.setValue(defaults.minimum_sky_pixels)
         self._aperture_radius_fwhm_scale_input.setValue(defaults.aperture_radius_fwhm_scale)
         self._annulus_inner_radius_fwhm_scale_input.setValue(defaults.annulus_inner_radius_fwhm_scale)
         self._annulus_outer_radius_fwhm_scale_input.setValue(defaults.annulus_outer_radius_fwhm_scale)

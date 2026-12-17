@@ -96,6 +96,14 @@ def _star(
     )
 
 
+# Fixed UTC arrivals for HJD(UTC) = 2461041.5 + cycle, RA=10 deg, Dec=20 deg,
+# at Earth's center. Calculated from the heliocentric light-time equation.
+epoch_zero = datetime(2025, 12, 31, 23, 59, 2, 492000, tzinfo=UTC)
+secondary = datetime(2026, 1, 1, 11, 59, 6, 689000, tzinfo=UTC)
+event_one = datetime(2026, 1, 1, 23, 59, 10, 890000, tzinfo=UTC)
+event_two = datetime(2026, 1, 2, 23, 59, 19, 303000, tzinfo=UTC)
+
+
 class VariableEphemerisTests(unittest.TestCase):
     def test_parse_vsx_object_xml_reads_epoch_period_and_percent_duration(self) -> None:
         star = parse_vsx_object_xml(_RR_LYR_XML)
@@ -148,12 +156,12 @@ class VariableEphemerisTests(unittest.TestCase):
         star = _star(period_days=1.0)
         now = datetime(2026, 1, 1, 6, 0, tzinfo=UTC)
         forecast = compute_variable_ephemeris(star, timezone_name="America/New_York", now=now)
-        self.assertAlmostEqual(forecast.current_phase or -1.0, 0.25, places=5)
+        self.assertAlmostEqual(forecast.current_phase or -1.0, 0.25064126, places=6)
         next_max = next(event for event in forecast.events if event.utc > now)
         self.assertEqual(next_max.kind, "Max")
-        self.assertEqual(next_max.utc, datetime(2026, 1, 2, 0, 0, tzinfo=UTC))
+        self.assertEqual(next_max.utc, event_one)
         self.assertEqual(next_max.local.tzinfo.key, "America/New_York")
-        self.assertEqual(next_max.local.hour, 19)
+        self.assertEqual(next_max.local.hour, 18)
         self.assertEqual(next_max.local.day, 1)
 
     def test_utc_offset_timezone_is_applied_instead_of_falling_back_to_utc(self) -> None:
@@ -162,8 +170,8 @@ class VariableEphemerisTests(unittest.TestCase):
         forecast = compute_variable_ephemeris(star, timezone_name="UTC-05:00", now=now)
         next_max = next(event for event in forecast.events if event.utc > now)
         self.assertEqual(forecast.timezone_name, "UTC-05:00")
-        self.assertEqual(next_max.utc, datetime(2026, 1, 2, 0, 0, tzinfo=UTC))
-        self.assertEqual(next_max.local.hour, 19)
+        self.assertEqual(next_max.utc, event_one)
+        self.assertEqual(next_max.local.hour, 18)
         self.assertEqual(next_max.local.day, 1)
 
     def test_next_secondary_minimum_is_half_a_period_after_epoch(self) -> None:
@@ -172,8 +180,8 @@ class VariableEphemerisTests(unittest.TestCase):
         forecast = compute_variable_ephemeris(star, timezone_name="UTC", now=now)
         min_ii = next(event for event in forecast.events if event.kind == "Min II" and event.utc > now)
         next_min_i = next(event for event in forecast.events if event.kind == "Min I" and event.utc > now)
-        self.assertEqual(min_ii.utc, datetime(2026, 1, 1, 12, 0, tzinfo=UTC))
-        self.assertEqual(next_min_i.utc, datetime(2026, 1, 2, 0, 0, tzinfo=UTC))
+        self.assertEqual(min_ii.utc, secondary)
+        self.assertEqual(next_min_i.utc, event_one)
 
     def test_tonight_uses_the_local_evening_window_without_a_site(self) -> None:
         star = _star(period_days=1.0)
@@ -181,7 +189,7 @@ class VariableEphemerisTests(unittest.TestCase):
         forecast = compute_variable_ephemeris(star, timezone_name="UTC", now=now)
         self.assertTrue(forecast.tonight_events)
         self.assertEqual(forecast.tonight_events[0].kind, "Max")
-        self.assertEqual(forecast.tonight_events[0].local.hour, 0)
+        self.assertEqual(forecast.tonight_events[0].local.hour, 23)
         self.assertIn("Tonight", forecast.summary)
         self.assertFalse(forecast.site_configured)
 
@@ -190,7 +198,7 @@ class VariableEphemerisTests(unittest.TestCase):
         now = datetime(2026, 1, 1, 15, 0, tzinfo=UTC)
         forecast = compute_variable_ephemeris(star, timezone_name="UTC", now=now)
         next_event = next(event for event in forecast.events if event.utc > now)
-        self.assertEqual(next_event.utc, datetime(2026, 1, 3, 0, 0, tzinfo=UTC))
+        self.assertEqual(next_event.utc, event_two)
         self.assertTrue(next_event.is_night)
         self.assertTrue(next_event.observable)
         self.assertEqual(forecast.tonight_events, [])
@@ -201,7 +209,7 @@ class VariableEphemerisTests(unittest.TestCase):
         now = datetime(2026, 1, 1, 15, 0, tzinfo=UTC)
         forecast = compute_variable_ephemeris(star, timezone_name="UTC", now=now)
         first = next(event for event in forecast.events if event.utc >= now)
-        self.assertEqual(first.utc.hour, 12)
+        self.assertEqual(first.utc.hour, 11)
         self.assertFalse(first.is_night)
         self.assertFalse(first.observable)
 
@@ -222,11 +230,11 @@ class VariableEphemerisTests(unittest.TestCase):
     def test_current_phase_wraps_through_the_cycle(self) -> None:
         star = _star(period_days=2.0)
         now = datetime(2026, 1, 4, 0, 0, tzinfo=UTC)
-        self.assertAlmostEqual(current_ephemeris_epoch(star, now) or -1.0, 1.5, places=5)
-        self.assertAlmostEqual(current_ephemeris_phase(star, now) or -1.0, 0.5, places=5)
+        self.assertAlmostEqual(current_ephemeris_epoch(star, now) or -1.0, 1.500186735, places=6)
+        self.assertAlmostEqual(current_ephemeris_phase(star, now) or -1.0, 0.500186735, places=6)
         forecast = compute_variable_ephemeris(star, timezone_name="UTC", now=now)
-        self.assertAlmostEqual(forecast.current_epoch or -1.0, 1.5, places=5)
-        self.assertAlmostEqual(forecast.current_phase or -1.0, 0.5, places=5)
+        self.assertAlmostEqual(forecast.current_epoch or -1.0, 1.500186735, places=6)
+        self.assertAlmostEqual(forecast.current_phase or -1.0, 0.500186735, places=6)
 
     def test_lookup_uses_vsx_api_before_vizier(self) -> None:
         star = parse_vsx_object_xml(_W_UMA_XML)
@@ -261,9 +269,6 @@ class VariableEphemerisTests(unittest.TestCase):
         night_start = datetime(2026, 1, 1, 18, 0, tzinfo=UTC)
         night_end = datetime(2026, 1, 2, 6, 0, tzinfo=UTC)
         with patch(
-            "photometry_app.core.variable_ephemeris._observer_location",
-            return_value=object(),
-        ), patch(
             "photometry_app.core.variable_ephemeris._local_night_window",
             return_value=(night_start, night_end),
         ), patch(
@@ -290,9 +295,6 @@ class VariableEphemerisTests(unittest.TestCase):
         night_start = datetime(2026, 1, 1, 18, 0, tzinfo=UTC)
         night_end = datetime(2026, 1, 2, 6, 0, tzinfo=UTC)
         with patch(
-            "photometry_app.core.variable_ephemeris._observer_location",
-            return_value=object(),
-        ), patch(
             "photometry_app.core.variable_ephemeris._local_night_window",
             return_value=(night_start, night_end),
         ), patch(
@@ -319,9 +321,6 @@ class VariableEphemerisTests(unittest.TestCase):
         night_start = datetime(2026, 1, 1, 18, 0, tzinfo=UTC)
         night_end = datetime(2026, 1, 2, 6, 0, tzinfo=UTC)
         with patch(
-            "photometry_app.core.variable_ephemeris._observer_location",
-            return_value=object(),
-        ), patch(
             "photometry_app.core.variable_ephemeris._local_night_window",
             return_value=(night_start, night_end),
         ), patch(
@@ -356,30 +355,30 @@ class VariableEphemerisTests(unittest.TestCase):
         now = datetime(2026, 1, 2, 0, 30, tzinfo=UTC)
         forecast = compute_variable_ephemeris(star, timezone_name="UTC", now=now)
         times = [event.utc for event in forecast.events]
-        self.assertIn(datetime(2026, 1, 1, 0, 0, tzinfo=UTC), times)
-        self.assertIn(datetime(2026, 1, 2, 0, 0, tzinfo=UTC), times)
-        self.assertIn(datetime(2026, 1, 3, 0, 0, tzinfo=UTC), times)
+        self.assertIn(epoch_zero, times)
+        self.assertIn(event_one, times)
+        self.assertIn(event_two, times)
         self.assertNotIn(datetime(2025, 12, 31, 0, 0, tzinfo=UTC), times)
         self.assertTrue(forecast.tonight_events)
-        self.assertEqual(forecast.tonight_events[0].utc, datetime(2026, 1, 2, 0, 0, tzinfo=UTC))
+        self.assertEqual(forecast.tonight_events[0].utc, event_one)
 
     def test_eclipsing_duration_adds_a_window_around_minima(self) -> None:
         star = _star(variability_type="EA", period_days=1.0, eclipse_duration_hours=4.0)
         now = datetime(2026, 1, 1, 22, 0, tzinfo=UTC)
         forecast = compute_variable_ephemeris(star, timezone_name="UTC", now=now)
-        min_i = next(event for event in forecast.events if event.kind == "Min I" and event.utc == datetime(2026, 1, 2, 0, 0, tzinfo=UTC))
-        self.assertEqual(min_i.window_start_local, datetime(2026, 1, 1, 22, 0, tzinfo=UTC))
-        self.assertEqual(min_i.window_end_local, datetime(2026, 1, 2, 2, 0, tzinfo=UTC))
+        min_i = next(event for event in forecast.events if event.kind == "Min I" and event.utc == event_one)
+        self.assertEqual(min_i.window_start_local, event_one - timedelta(hours=2))
+        self.assertEqual(min_i.window_end_local, event_one + timedelta(hours=2))
         self.assertTrue(min_i.window_observable)
         self.assertIn(min_i, forecast.tonight_events)
-        self.assertIn("eclipse 22:00–02:00", forecast.summary)
-        self.assertIn("mid 00:00", forecast.summary)
+        self.assertIn("eclipse 21:59–01:59", forecast.summary)
+        self.assertIn("mid 23:59", forecast.summary)
 
     def test_pulsators_do_not_get_an_eclipse_window_even_with_duration(self) -> None:
         star = _star(variability_type="RRAB", period_days=1.0, eclipse_duration_hours=4.0)
         now = datetime(2026, 1, 1, 22, 0, tzinfo=UTC)
         forecast = compute_variable_ephemeris(star, timezone_name="UTC", now=now)
-        maximum = next(event for event in forecast.events if event.kind == "Max" and event.utc == datetime(2026, 1, 2, 0, 0, tzinfo=UTC))
+        maximum = next(event for event in forecast.events if event.kind == "Max" and event.utc == event_one)
         self.assertIsNone(maximum.window_start_local)
         self.assertIsNone(maximum.window_end_local)
         self.assertNotIn("eclipse", forecast.summary)
@@ -388,9 +387,9 @@ class VariableEphemerisTests(unittest.TestCase):
         star = _star(variability_type="EA", period_days=1.0, eclipse_duration_hours=None)
         now = datetime(2026, 1, 1, 22, 0, tzinfo=UTC)
         forecast = compute_variable_ephemeris(star, timezone_name="UTC", now=now)
-        min_i = next(event for event in forecast.events if event.kind == "Min I" and event.utc == datetime(2026, 1, 2, 0, 0, tzinfo=UTC))
+        min_i = next(event for event in forecast.events if event.kind == "Min I" and event.utc == event_one)
         self.assertIsNone(min_i.window_start_local)
-        self.assertIn("Min I at 00:00", forecast.summary)
+        self.assertIn("Min I at 23:59", forecast.summary)
 
     def test_daylight_sky_factor_is_brighter_for_high_sun_than_night(self) -> None:
         self.assertGreater(daylight_sky_factor(sun_altitude_deg=55.0), 0.95)

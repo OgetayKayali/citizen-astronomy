@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from dataclasses import dataclass, fields, is_dataclass, replace
 from enum import Enum
@@ -133,6 +133,8 @@ _PHOTOMETRY_GAIA_ROW_LIMIT = 5000
 
 # Group unresolved frames from the same night/pointing so one solve can be reused.
 _POINTING_REUSE_QUANTUM_DEG = 0.05
+# Bound backup retries per aligned group so a systematically unsolvable group fails fast.
+_MAX_ALIGNED_GROUP_FALLBACK_ATTEMPTS = 3
 
 
 
@@ -212,7 +214,7 @@ def science_export_metadata_from_settings(settings: AppSettings) -> ScienceExpor
 
         aavso_chart_id=settings.aavso_chart_id,
 
-        time_standard=settings.time_standard,
+        time_standard="UTC",
 
         transformed=settings.transformed,
 
@@ -1661,6 +1663,8 @@ class PhotometryPipeline:
 
         _emit_progress(progress_callback, "Scoring measurement quality and marking low-quality points for the cleaned view.")
 
+        for row in measurements:
+            row.target_outlier_filter = settings.target_outlier_filter
         measurements = apply_measurement_quality_analysis(measurements)
         from photometry_app.core.transformation import apply_transformations, transformation_applied
         measurements = apply_transformations(measurements, settings, field_radii={
@@ -1881,7 +1885,7 @@ class PhotometryPipeline:
 
 
 
-        fallback_requests: list[_PendingAstrometrySolve] = []
+        failed_groups: list[tuple[list[_PendingAstrometrySolve], list[_PendingAstrometrySolve], set[int], PlateSolveResult]] = []
 
         for grouped_requests in pending_grouped.values():
 
@@ -1893,7 +1897,19 @@ class PhotometryPipeline:
 
             if representative_result.solved_field is None:
 
-                fallback_requests.extend(grouped_requests[1:])
+                if len(grouped_requests) > 1:
+                    backup_candidates = _select_aligned_backup_requests(
+                        grouped_requests[1:],
+                        limit=_MAX_ALIGNED_GROUP_FALLBACK_ATTEMPTS,
+                    )
+                    failed_groups.append(
+                        (
+                            grouped_requests,
+                            backup_candidates,
+                            {representative_request.index},
+                            representative_result,
+                        )
+                    )
 
                 continue
 
@@ -1911,39 +1927,107 @@ class PhotometryPipeline:
 
                 )
 
+        if failed_groups:
+            still_failed = list(failed_groups)
+            for attempt_round in range(_MAX_ALIGNED_GROUP_FALLBACK_ATTEMPTS):
+                round_pairs: list[
+                    tuple[
+                        tuple[list[_PendingAstrometrySolve], list[_PendingAstrometrySolve], set[int], PlateSolveResult],
+                        _PendingAstrometrySolve,
+                    ]
+                ] = []
+                exhausted_groups: list[
+                    tuple[list[_PendingAstrometrySolve], list[_PendingAstrometrySolve], set[int], PlateSolveResult]
+                ] = []
+                for group_entry in still_failed:
+                    _grouped, backups, _attempted, _last_result = group_entry
+                    if attempt_round < len(backups):
+                        round_pairs.append((group_entry, backups[attempt_round]))
+                    else:
+                        exhausted_groups.append(group_entry)
+                if not round_pairs:
+                    still_failed = exhausted_groups
+                    break
 
+                round_requests = [backup_request for _entry, backup_request in round_pairs]
+                _emit_progress(
+                    progress_callback,
+                    (
+                        f"Representative solve failed for {len(round_requests)} aligned group(s); "
+                        f"trying backup frame round {attempt_round + 1}/{_MAX_ALIGNED_GROUP_FALLBACK_ATTEMPTS}."
+                    ),
+                )
+                round_results = self._solve_pending_requests(
+                    round_requests,
+                    solve_cache_dir,
+                    settings.astrometry_api_key or "",
+                    progress_callback,
+                    len(files),
+                    timeout_seconds=resolve_astrometry_timeout_seconds(settings),
+                )
+                next_failed = list(exhausted_groups)
+                for (grouped_requests, backups, attempted_indices, _last_result), backup_request in round_pairs:
+                    backup_result = round_results[backup_request.index]
+                    solved_results[backup_request.index] = (backup_request.file_result, backup_result)
+                    attempted_indices.add(backup_request.index)
+                    if backup_result.solved_field is not None:
+                        reused_count = 0
+                        for request in grouped_requests:
+                            if request.index in attempted_indices:
+                                continue
+                            reused_result = self._reuse_aligned_frame_solution(
+                                request,
+                                backup_request,
+                                backup_result,
+                            )
+                            solved_results[request.index] = (request.file_result, reused_result)
+                            reused_count += 1
+                        if reused_count:
+                            _emit_progress(
+                                progress_callback,
+                                (
+                                    f"Reused backup solved WCS from {backup_request.file_result.path.name} "
+                                    f"for {reused_count} remaining aligned frame(s)."
+                                ),
+                            )
+                    else:
+                        next_failed.append((grouped_requests, backups, attempted_indices, backup_result))
+                still_failed = next_failed
+                if not still_failed:
+                    break
 
-        if fallback_requests:
-
-            _emit_progress(
-
-                progress_callback,
-
-                f"Retrying {len(fallback_requests)} aligned frame(s) individually because the representative solve failed.",
-
-            )
-
-            fallback_results = self._solve_pending_requests(
-
-                fallback_requests,
-
-                solve_cache_dir,
-
-                settings.astrometry_api_key or "",
-
-                progress_callback,
-
-                len(files),
-
-                timeout_seconds=resolve_astrometry_timeout_seconds(settings),
-
-            )
-
-            for request in fallback_requests:
-
-                solved_results[request.index] = (request.file_result, fallback_results[request.index])
-
-
+            for grouped_requests, _backups, attempted_indices, last_result in still_failed:
+                skipped_remaining = [
+                    request for request in grouped_requests if request.index not in attempted_indices
+                ]
+                if not skipped_remaining:
+                    continue
+                last_reason = (
+                    last_result.reasons[-1]
+                    if last_result.reasons
+                    else "No usable celestial WCS was found."
+                )
+                group_skip_reason = (
+                    f"Skipped remaining aligned frame after {len(attempted_indices)} solve attempt(s) "
+                    f"in this group failed: {last_reason}"
+                )
+                for request in skipped_remaining:
+                    solved_results[request.index] = (
+                        request.file_result,
+                        PlateSolveResult(
+                            source_path=request.file_result.path,
+                            status=WcsStatus.UNSOLVED,
+                            solved_field=None,
+                            reasons=_deduplicate([*request.initial_reasons, group_skip_reason]),
+                        ),
+                    )
+                _emit_progress(
+                    progress_callback,
+                    (
+                        f"Skipped {len(skipped_remaining)} remaining aligned frame(s) in group after "
+                        f"{len(attempted_indices)} solve attempt(s) failed ({last_reason})."
+                    ),
+                )
 
         return [item for item in solved_results if item is not None]
 
@@ -2434,6 +2518,7 @@ class PhotometryPipeline:
                 wcs_path=solve_result.solved_field.wcs_path,
 
                 manual_config=manual_config,
+                minimum_sky_pixels=settings.minimum_sky_pixels,
 
                 frame_edge_margin_percent=settings.frame_edge_margin_percent,
 
@@ -2509,6 +2594,7 @@ class PhotometryPipeline:
                     wcs_path=solve_result.solved_field.wcs_path,
 
                     manual_config=auto_manual_config,
+                    minimum_sky_pixels=settings.minimum_sky_pixels,
 
                     frame_edge_margin_percent=settings.frame_edge_margin_percent,
 
@@ -3033,6 +3119,39 @@ def _observation_night_token(file_result: FileScanResult) -> str | None:
     if date_obs is None:
         return None
     return date_obs.strftime("%Y-%m-%d")
+
+
+def _select_aligned_backup_requests(
+    remaining_requests: Sequence[_PendingAstrometrySolve],
+    *,
+    limit: int = _MAX_ALIGNED_GROUP_FALLBACK_ATTEMPTS,
+) -> list[_PendingAstrometrySolve]:
+    """Pick up to ``limit`` well-spaced backup frames from an aligned group."""
+    count = len(remaining_requests)
+    max_picks = max(0, int(limit))
+    if count == 0 or max_picks == 0:
+        return []
+    if count <= max_picks:
+        return list(remaining_requests)
+    candidate_positions = [count // 2, count // 4, (3 * count) // 4]
+    selected: list[_PendingAstrometrySolve] = []
+    seen: set[int] = set()
+    for pos in candidate_positions:
+        idx = min(count - 1, max(0, int(pos)))
+        if idx in seen:
+            continue
+        seen.add(idx)
+        selected.append(remaining_requests[idx])
+        if len(selected) >= max_picks:
+            break
+    for idx in range(count):
+        if len(selected) >= max_picks:
+            break
+        if idx in seen:
+            continue
+        seen.add(idx)
+        selected.append(remaining_requests[idx])
+    return selected
 
 
 def _quantize_sky_angle_deg(value: float) -> float:
@@ -3637,7 +3756,7 @@ def _catalog_source_key(entry: CatalogStar) -> str:
 
 
 
-_PHOTOMETRY_APERTURE_ALGORITHM_VERSION = "aperture-v9-gain-fwhm-midpoint-sequence"
+_PHOTOMETRY_APERTURE_ALGORITHM_VERSION = "aperture-v13-detector-mask"
 
 
 def _measurement_cache_key(
@@ -3819,6 +3938,7 @@ def _photometry_settings_signature(settings: AppSettings, manual_config: ManualP
         f"{settings.annulus_inner_radius_pixels:.3f}",
 
         f"{settings.annulus_outer_radius_pixels:.3f}",
+        str(settings.minimum_sky_pixels),
 
         f"{settings.aperture_radius_fwhm_scale:.3f}",
 
@@ -4037,6 +4157,9 @@ def _measurement_to_payload(measurement: PhotometryMeasurement) -> dict[str, obj
 
         "gaia_bp_rp": measurement.gaia_bp_rp,
         "exposure_seconds": measurement.exposure_seconds,
+        "ensemble_diagnostics": measurement.ensemble_diagnostics,
+        "target_outlier_filter": measurement.target_outlier_filter,
+        "recorded_midpoint_utc": measurement.recorded_midpoint_utc.isoformat() if measurement.recorded_midpoint_utc else None,
         "requested_comparison_source_ids": measurement.requested_comparison_source_ids,
         "observation_time": measurement.observation_time.isoformat() if measurement.observation_time else None,
 
@@ -4103,6 +4226,7 @@ def _measurement_to_payload(measurement: PhotometryMeasurement) -> dict[str, obj
         "comparison_source_names": measurement.comparison_source_names,
 
         "comparison_reference_flux": measurement.comparison_reference_flux,
+        "comparison_reference_flux_error": measurement.comparison_reference_flux_error,
 
         "aperture_radius": measurement.aperture_radius,
 
@@ -4161,6 +4285,9 @@ def _measurement_from_payload(payload: dict[str, object]) -> PhotometryMeasureme
         observation_time=datetime.fromisoformat(str(observation_time)) if observation_time else None,
         gaia_bp_rp=payload.get("gaia_bp_rp"),
         exposure_seconds=payload.get("exposure_seconds"),
+        ensemble_diagnostics=payload.get("ensemble_diagnostics", {}),
+        target_outlier_filter=payload.get("target_outlier_filter", True),
+        recorded_midpoint_utc=datetime.fromisoformat(payload["recorded_midpoint_utc"]) if payload.get("recorded_midpoint_utc") else None,
         requested_comparison_source_ids=payload.get("requested_comparison_source_ids"),
 
         filter_name=str(payload["filter_name"]) if payload.get("filter_name") is not None else None,
@@ -4230,6 +4357,7 @@ def _measurement_from_payload(payload: dict[str, object]) -> PhotometryMeasureme
         comparison_source_names=[str(item) for item in payload.get("comparison_source_names", [])],
 
         comparison_reference_flux=float(payload["comparison_reference_flux"]) if payload.get("comparison_reference_flux") is not None else None,
+        comparison_reference_flux_error=payload.get("comparison_reference_flux_error"),
 
         aperture_radius=float(payload["aperture_radius"]) if payload.get("aperture_radius") is not None else None,
 

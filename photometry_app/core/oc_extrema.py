@@ -23,15 +23,14 @@ ORIGIN_AAVSO = "aavso"
 
 _JD_HEADER_ALIASES = {
     "jd",
-    "hjd",
-    "bjd",
+    "jd_utc",
+    "exposure_midpoint_jd_utc",
     "date",
     "julian",
     "julian_date",
     "julian_date_utc",
     "jd_max",
     "jd(max)",
-    "hjd_max",
 }
 _JD_MIN_ALIASES = {"jd_min", "jd(min)", "hjd_min"}
 _JD_MAX_ALIASES = {"jd_max", "jd(max)", "hjd_max", "jd(maximum)"}
@@ -60,6 +59,7 @@ class ExtremumRecord:
     filter_name: str = ""
     origin: str = ORIGIN_MEASURED
     notes: str = ""
+    time_basis: str = "JD UTC"
 
 
 @dataclass(slots=True)
@@ -71,6 +71,7 @@ class OcStarLog:
     period_days: float | None = None
     oc_kind: str = EXTREMUM_MAXIMUM
     records: list[ExtremumRecord] = field(default_factory=list)
+    epoch_basis: str = "HJD"
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,6 +236,7 @@ def compute_oc_residuals(
     t0_hjd: float,
     period_days: float,
     kind: str = EXTREMUM_MAXIMUM,
+    epoch_basis: str = "HJD",
 ) -> list[OcResidual]:
     if not math.isfinite(float(t0_hjd)) or not math.isfinite(float(period_days)) or float(period_days) <= 0:
         return []
@@ -242,7 +244,7 @@ def compute_oc_residuals(
     t0 = float(t0_hjd)
     residuals: list[OcResidual] = []
     for record in records:
-        if record.kind != kind:
+        if record.kind != kind or record.time_basis != epoch_basis:
             continue
         elapsed = (float(record.jd) - t0) / period
         epoch = int(round(elapsed))
@@ -284,6 +286,7 @@ def replace_log_records(log: OcStarLog, records: list[ExtremumRecord]) -> OcStar
         period_days=log.period_days,
         oc_kind=log.oc_kind,
         records=list(records),
+        epoch_basis=log.epoch_basis,
     )
 
 
@@ -293,6 +296,7 @@ def oc_log_to_payload(log: OcStarLog) -> dict[str, object]:
         "star_name": log.star_name,
         "source_id": log.source_id,
         "t0_hjd": log.t0_hjd,
+        "epoch_basis": log.epoch_basis,
         "period_days": log.period_days,
         "oc_kind": log.oc_kind,
         "records": [extremum_to_payload(record) for record in log.records],
@@ -321,6 +325,7 @@ def oc_log_from_payload(payload: object) -> OcStarLog | None:
         period_days=_optional_float(payload.get("period_days")),
         oc_kind=_normalize_kind(payload.get("oc_kind")),
         records=records,
+        epoch_basis=str(payload.get("epoch_basis") or "HJD"),
     )
 
 
@@ -332,6 +337,7 @@ def extremum_to_payload(record: ExtremumRecord) -> dict[str, object]:
         "session_name": record.session_name,
         "kind": record.kind,
         "jd": record.jd,
+        "time_basis": record.time_basis,
         "jd_error": record.jd_error,
         "magnitude": record.magnitude,
         "magnitude_error": record.magnitude_error,
@@ -364,6 +370,7 @@ def extremum_from_payload(payload: object) -> ExtremumRecord | None:
         amplitude_error=_optional_float(payload.get("amplitude_error")),
         filter_name=str(payload.get("filter_name") or ""),
         origin=str(payload.get("origin") or ORIGIN_IMPORTED),
+        time_basis=str(payload.get("time_basis") or ("JD UTC" if payload.get("origin") in {ORIGIN_MEASURED, ORIGIN_AAVSO} else "unspecified")),
         notes=str(payload.get("notes") or ""),
     )
 
@@ -388,6 +395,8 @@ def export_oc_log_csv(log: OcStarLog, output_path: Path) -> None:
                 "origin",
                 "epoch",
                 "oc_days",
+                "time_basis",
+                "epoch_basis",
             ]
         )
         residuals = {
@@ -397,6 +406,7 @@ def export_oc_log_csv(log: OcStarLog, output_path: Path) -> None:
                 t0_hjd=float(log.t0_hjd or 0.0),
                 period_days=float(log.period_days or 0.0),
                 kind=log.oc_kind,
+                epoch_basis=log.epoch_basis,
             )
         } if log.t0_hjd and log.period_days else {}
         for record in log.records:
@@ -417,6 +427,7 @@ def export_oc_log_csv(log: OcStarLog, output_path: Path) -> None:
                     record.origin,
                     "" if residual is None else residual.epoch,
                     "" if residual is None else f"{residual.oc_days:.8f}",
+                    record.time_basis, log.epoch_basis,
                 ]
             )
 
@@ -635,7 +646,7 @@ def _median_finite(values: list[float | None]) -> float | None:
 
 def _matching_record_id(records: list[ExtremumRecord], incoming: ExtremumRecord) -> str | None:
     for record in records:
-        if record.kind != incoming.kind:
+        if record.kind != incoming.kind or record.time_basis != incoming.time_basis:
             continue
         if record.session_name != incoming.session_name:
             continue
@@ -689,7 +700,7 @@ def _read_csv_rows(text: str) -> tuple[list[dict[str, str]], list[str]]:
 
 def _is_extrema_table(header_map: dict[str, str]) -> bool:
     keys = set(header_map)
-    has_max = bool(keys & {_normalize_header(name) for name in _JD_MAX_ALIASES} or "jd" in keys and "kind" in keys)
+    has_max = bool(keys & {_normalize_header(name) for name in _JD_MAX_ALIASES} or bool(keys & {"jd", "hjd", "jd_utc", "bjd", "bjd_tdb"}) and "kind" in keys)
     has_min = bool(keys & {_normalize_header(name) for name in _JD_MIN_ALIASES})
     return has_max and (has_min or "kind" in keys)
 
@@ -702,11 +713,22 @@ def _import_extrema_rows(
     star_name: str,
     source_id: str,
 ) -> list[ExtremumRecord]:
+    def basis(row, key):
+        stated = row.get(header_map.get("time_basis", ""))
+        if stated:
+            return stated
+        name = _normalize_header(key)
+        if name.startswith("hjd"):
+            return "HJD"
+        if name == "bjd_tdb":
+            return "BJD TDB"
+        return "unspecified" if name == "bjd" else "JD UTC"
+
     records: list[ExtremumRecord] = []
     name_key = _first_header(header_map, _NAME_HEADER_ALIASES) or _first_header(header_map, _OBJECT_HEADER_ALIASES)
     filter_key = _first_header(header_map, _FILTER_HEADER_ALIASES)
     kind_key = _first_header(header_map, _KIND_HEADER_ALIASES)
-    max_key = _first_header(header_map, _JD_MAX_ALIASES) or (header_map.get("jd") if kind_key else None)
+    max_key = _first_header(header_map, _JD_MAX_ALIASES) or (_first_header(header_map, {"jd","jd_utc","hjd","bjd","bjd_tdb"}) if kind_key else None)
     min_key = _first_header(header_map, _JD_MIN_ALIASES)
     mag_key = _first_header(header_map, _MAG_HEADER_ALIASES)
     err_key = _first_header(header_map, _ERR_HEADER_ALIASES)
@@ -724,6 +746,7 @@ def _import_extrema_rows(
                     source_id=source_id,
                     session_name=path.stem,
                     kind=_normalize_kind(row.get(kind_key)),
+                    time_basis=basis(row,max_key),
                     jd=jd,
                     magnitude=_optional_float(row.get(mag_key) if mag_key else None),
                     magnitude_error=_optional_float(row.get(err_key) if err_key else None),
@@ -743,6 +766,7 @@ def _import_extrema_rows(
                         source_id=source_id,
                         session_name=path.stem,
                         kind=EXTREMUM_MAXIMUM,
+                        time_basis=basis(row,max_key),
                         jd=jd,
                         filter_name=str(resolved_filter).strip(),
                         origin=ORIGIN_IMPORTED,
@@ -759,6 +783,7 @@ def _import_extrema_rows(
                         source_id=source_id,
                         session_name=path.stem,
                         kind=EXTREMUM_MINIMUM,
+                        time_basis=basis(row,min_key),
                         jd=jd,
                         filter_name=str(resolved_filter).strip(),
                         origin=ORIGIN_IMPORTED,
@@ -779,7 +804,10 @@ def _import_photometry_rows(
     source_id: str,
 ) -> list[OcSession]:
     jd_key = _first_header(header_map, _JD_HEADER_ALIASES - {_normalize_header(name) for name in _JD_MIN_ALIASES})
-    time_key = _first_header(header_map, _TIME_HEADER_ALIASES)
+    time_key = header_map.get("exposure_midpoint_utc") or header_map.get("midpoint_utc") or _first_header(header_map, _TIME_HEADER_ALIASES)
+    jd_key = header_map.get("exposure_midpoint_jd_utc") or header_map.get("midpoint_jd_utc") or jd_key
+    if not jd_key and not time_key and any(k.startswith(("bjd","hjd")) for k in header_map):
+        raise ValueError("Photometry import requires observer midpoint UTC or JD UTC. Supply the observer time alongside BJD or HJD.")
     mag_key = _first_header(header_map, _MAG_HEADER_ALIASES)
     err_key = _first_header(header_map, _ERR_HEADER_ALIASES)
     name_key = _first_header(header_map, _NAME_HEADER_ALIASES) or _first_header(header_map, _OBJECT_HEADER_ALIASES)
@@ -795,7 +823,7 @@ def _import_photometry_rows(
         jd = _optional_float(row.get(jd_key)) if jd_key else None
         observation_time = None
         if jd is not None:
-            observation_time = Time(jd, format="jd").to_datetime()
+            observation_time = Time(jd, format="jd", scale="utc").to_datetime()
         elif time_key:
             observation_time = _parse_datetime(row.get(time_key))
             if observation_time is None:
@@ -877,6 +905,6 @@ def _parse_datetime(value: object) -> datetime | None:
     if not text:
         return None
     try:
-        return Time(text).to_datetime()
+        return Time(datetime.fromisoformat(text.replace("Z", "+00:00"))).utc.to_datetime()
     except Exception:
         return None

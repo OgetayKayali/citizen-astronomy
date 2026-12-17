@@ -22,7 +22,15 @@ import requests
 from astroquery.exceptions import TableParseError
 from astroquery.vizier import Vizier, conf as vizier_conf
 
+from photometry_app.core.service_mirrors import (
+    get_vizier_catalogs_with_fallback,
+    query_vizier_constraints_with_fallback,
+    query_vizier_votable_http,
+    simbad_web_host,
+    vizier_web_host,
+)
 from photometry_app.core.sky_atlas_catalog_storage import sky_atlas_catalog_root
+from photometry_app.core.sky_atlas_object_filters import resolve_sky_atlas_object_type
 
 _HIPPARCOS_VIZIER_CATALOG = "I/239/hip_main"
 _TYCHO2_VIZIER_CATALOG = "I/259/tyc2"
@@ -998,18 +1006,21 @@ def _store_cached_scientific_star_objects(
 
 def _query_all_sky_star_table(catalog: str, columns: list[str], **constraints: str):
     # Even the brightest supported all-sky magnitude cut contains stars.
-    servers = dict.fromkeys((vizier_conf.server, "vizier.cfa.harvard.edu", "vizier.cds.unistra.fr"))
-    failures = []
-    for server in servers:
-        vizier = Vizier(columns=columns, row_limit=-1, vizier_server=server, timeout=_VIZIER_QUERY_TIMEOUT_SEC)
-        try:
-            result = cast(Any, vizier).query_constraints(catalog=catalog, **constraints)
-            if result and len(result[0]):
-                return result[0]
-            failures.append(f"{server}: empty response")
-        except (requests.RequestException, TableParseError) as exc:
-            failures.append(f"{server}: {exc}")
-    raise SkyAtlasStarCatalogError("; ".join(failures))
+    try:
+        result, _server, _failures = query_vizier_constraints_with_fallback(
+            catalog,
+            columns=columns,
+            row_limit=-1,
+            timeout_seconds=_VIZIER_QUERY_TIMEOUT_SEC,
+            require_non_empty=True,
+            vizier_cls=Vizier,
+            primary_server=vizier_conf.server,
+            pass_timeout_kwarg=True,
+            **constraints,
+        )
+    except Exception as exc:
+        raise SkyAtlasStarCatalogError(str(exc)) from exc
+    return result[0]
 
 
 def _download_tycho2_star_objects(maximum_magnitude: float) -> tuple[SkyAtlasObject, ...]:
@@ -1602,16 +1613,21 @@ def _load_cached_deep_sky_objects(cache_path: Path, catalog_name: str) -> tuple[
 
 def _deep_sky_objects_from_entries(entries: list[dict], catalog_name: str) -> tuple[SkyAtlasObject, ...]:
     objects: list[SkyAtlasObject] = []
+    resolve_ngc_ic = catalog_name in {"NGC", "IC"}
     for entry in entries:
+        name = str(entry.get("name", "")).strip() or catalog_name
+        aliases = tuple(str(alias).strip() for alias in entry.get("aliases", []) if str(alias).strip())
+        raw_type = str(entry.get("type", "Deep Sky Object")).strip() or "Deep Sky Object"
+        object_type = resolve_sky_atlas_object_type(name, raw_type, aliases) if resolve_ngc_ic else raw_type
         objects.append(
             SkyAtlasObject(
-                name=str(entry.get("name", "")).strip() or catalog_name,
-                object_type=str(entry.get("type", "Deep Sky Object")).strip() or "Deep Sky Object",
+                name=name,
+                object_type=object_type,
                 ra_deg=_normalized_ra_deg(float(entry["ra_deg"])),
                 dec_deg=max(-90.0, min(90.0, float(entry["dec_deg"]))),
                 magnitude=_optional_float(entry.get("magnitude")),
                 catalog=str(entry.get("catalog", catalog_name)).strip() or catalog_name,
-                aliases=tuple(str(alias).strip() for alias in entry.get("aliases", []) if str(alias).strip()),
+                aliases=aliases,
                 color=str(entry.get("color", _DEEP_SKY_CATALOG_COLORS.get(catalog_name, "#f8fbff"))).strip()
                 or "#f8fbff",
                 constellation=str(entry.get("constellation", "")).strip(),
@@ -1681,11 +1697,21 @@ def _download_messier_objects() -> tuple[SkyAtlasObject, ...]:
 
 
 def _download_ngc2000_objects(catalog_name: str) -> tuple[SkyAtlasObject, ...]:
-    vizier = Vizier(columns=["Name", "Type", "RAB2000", "DEB2000", "mag", "size", "Desc"], row_limit=-1)
-    vizier.ROW_LIMIT = -1
     try:
-        result = cast(Any, vizier).get_catalogs(_NGC2000_VIZIER_CATALOG)
+        result, _server = get_vizier_catalogs_with_fallback(
+            _NGC2000_VIZIER_CATALOG,
+            columns=["Name", "Type", "RAB2000", "DEB2000", "mag", "size", "Desc"],
+            row_limit=-1,
+            timeout_seconds=_VIZIER_QUERY_TIMEOUT_SEC,
+            vizier_cls=Vizier,
+            primary_server=vizier_conf.server,
+            pass_timeout_kwarg=True,
+        )
     except Exception as exc:  # pragma: no cover - network/library failure path
+        if catalog_name == "NGC":
+            packaged = _load_packaged_ngc_objects()
+            if packaged:
+                return packaged
         raise RuntimeError(f"{catalog_name} catalog download failed: {exc}") from exc
     if not result:
         return ()
@@ -1705,7 +1731,11 @@ def _download_ngc2000_objects(catalog_name: str) -> tuple[SkyAtlasObject, ...]:
             objects.append(
                 SkyAtlasObject(
                     name=object_name,
-                    object_type=_ngc2000_type_label(type_code),
+                    object_type=resolve_sky_atlas_object_type(
+                        object_name,
+                        _ngc2000_type_label(type_code),
+                        (object_name,),
+                    ),
                     ra_deg=_normalized_ra_deg(ra_deg),
                     dec_deg=max(-90.0, min(90.0, dec_deg)),
                     magnitude=_optional_float(row["mag"]) if "mag" in row.colnames else None,
@@ -1719,10 +1749,16 @@ def _download_ngc2000_objects(catalog_name: str) -> tuple[SkyAtlasObject, ...]:
 
 
 def _download_vdb_objects() -> tuple[SkyAtlasObject, ...]:
-    vizier = Vizier(columns=["**"], row_limit=-1)
-    vizier.ROW_LIMIT = -1
     try:
-        result = cast(Any, vizier).get_catalogs(_VDB_VIZIER_CATALOG)
+        result, _server = get_vizier_catalogs_with_fallback(
+            _VDB_VIZIER_CATALOG,
+            columns=["**"],
+            row_limit=-1,
+            timeout_seconds=_VIZIER_QUERY_TIMEOUT_SEC,
+            vizier_cls=Vizier,
+            primary_server=vizier_conf.server,
+            pass_timeout_kwarg=True,
+        )
     except Exception as exc:  # pragma: no cover
         raise RuntimeError(f"VdB catalog download failed: {exc}") from exc
     if not result:
@@ -1752,10 +1788,16 @@ def _download_vdb_objects() -> tuple[SkyAtlasObject, ...]:
 
 
 def _download_ldn_objects() -> tuple[SkyAtlasObject, ...]:
-    vizier = Vizier(columns=["**"], row_limit=-1)
-    vizier.ROW_LIMIT = -1
     try:
-        result = cast(Any, vizier).get_catalogs(_LDN_VIZIER_CATALOG)
+        result, _server = get_vizier_catalogs_with_fallback(
+            _LDN_VIZIER_CATALOG,
+            columns=["**"],
+            row_limit=-1,
+            timeout_seconds=_VIZIER_QUERY_TIMEOUT_SEC,
+            vizier_cls=Vizier,
+            primary_server=vizier_conf.server,
+            pass_timeout_kwarg=True,
+        )
     except Exception as exc:  # pragma: no cover
         raise RuntimeError(f"LDN catalog download failed: {exc}") from exc
     if not result:
@@ -1789,10 +1831,16 @@ def _download_ldn_objects() -> tuple[SkyAtlasObject, ...]:
 
 
 def _download_lbn_objects() -> tuple[SkyAtlasObject, ...]:
-    vizier = Vizier(columns=["**"], row_limit=-1)
-    vizier.ROW_LIMIT = -1
     try:
-        result = cast(Any, vizier).get_catalogs(_LBN_VIZIER_CATALOG)
+        result, _server = get_vizier_catalogs_with_fallback(
+            _LBN_VIZIER_CATALOG,
+            columns=["**"],
+            row_limit=-1,
+            timeout_seconds=_VIZIER_QUERY_TIMEOUT_SEC,
+            vizier_cls=Vizier,
+            primary_server=vizier_conf.server,
+            pass_timeout_kwarg=True,
+        )
     except Exception as exc:  # pragma: no cover
         raise RuntimeError(f"LBN catalog download failed: {exc}") from exc
     if not result:
@@ -1826,10 +1874,16 @@ def _download_lbn_objects() -> tuple[SkyAtlasObject, ...]:
 
 
 def _download_barnard_objects() -> tuple[SkyAtlasObject, ...]:
-    vizier = Vizier(columns=["**"], row_limit=-1)
-    vizier.ROW_LIMIT = -1
     try:
-        result = cast(Any, vizier).get_catalogs(_BARNARD_VIZIER_CATALOG)
+        result, _server = get_vizier_catalogs_with_fallback(
+            _BARNARD_VIZIER_CATALOG,
+            columns=["**"],
+            row_limit=-1,
+            timeout_seconds=_VIZIER_QUERY_TIMEOUT_SEC,
+            vizier_cls=Vizier,
+            primary_server=vizier_conf.server,
+            pass_timeout_kwarg=True,
+        )
     except Exception as exc:  # pragma: no cover
         raise RuntimeError(f"Barnard catalog download failed: {exc}") from exc
     if not result:
@@ -1868,10 +1922,16 @@ def _barnard_object_from_row(row: Any) -> SkyAtlasObject | None:
 
 
 def _download_sharpless_objects() -> tuple[SkyAtlasObject, ...]:
-    vizier = Vizier(columns=["**"], row_limit=-1)
-    vizier.ROW_LIMIT = -1
     try:
-        result = cast(Any, vizier).get_catalogs(_SHARPLESS_VIZIER_CATALOG)
+        result, _server = get_vizier_catalogs_with_fallback(
+            _SHARPLESS_VIZIER_CATALOG,
+            columns=["**"],
+            row_limit=-1,
+            timeout_seconds=_VIZIER_QUERY_TIMEOUT_SEC,
+            vizier_cls=Vizier,
+            primary_server=vizier_conf.server,
+            pass_timeout_kwarg=True,
+        )
     except Exception as exc:  # pragma: no cover
         raise RuntimeError(f"Sharpless catalog download failed: {exc}") from exc
     if not result:
@@ -1913,10 +1973,16 @@ def _sharpless_object_from_row(row: Any) -> SkyAtlasObject | None:
 
 
 def _download_rcw_objects() -> tuple[SkyAtlasObject, ...]:
-    vizier = Vizier(columns=["**"], row_limit=-1)
-    vizier.ROW_LIMIT = -1
     try:
-        result = cast(Any, vizier).get_catalogs(_RCW_VIZIER_CATALOG)
+        result, _server = get_vizier_catalogs_with_fallback(
+            _RCW_VIZIER_CATALOG,
+            columns=["**"],
+            row_limit=-1,
+            timeout_seconds=_VIZIER_QUERY_TIMEOUT_SEC,
+            vizier_cls=Vizier,
+            primary_server=vizier_conf.server,
+            pass_timeout_kwarg=True,
+        )
     except Exception as exc:  # pragma: no cover
         raise RuntimeError(f"RCW catalog download failed: {exc}") from exc
     if not result:
@@ -1993,15 +2059,17 @@ def _query_hash_pn_vizier(filters: dict[str, str], limit: str) -> tuple[SkyAtlas
 
     params = {"-source": _HASH_PN_VIZIER_CATALOG, "-out": "HASH,PNG,RAJ2000,DEJ2000,Name,PNstat",
               "-out.max": limit, **filters}
-    for host in ("vizier.cfa.harvard.edu", "vizier.cds.unistra.fr"):
-        try:
-            response = requests.get(f"https://{host}/viz-bin/votable", params=params, timeout=(5, 20))
-            response.raise_for_status()
-            table = parse_single_table(BytesIO(response.content)).to_table(use_names_over_ids=True)
-            return tuple(obj for row in table if (obj := _hash_pn_object_from_row(row)) is not None)
-        except (requests.RequestException, ValueError) as exc:
-            last_error = exc
-    raise RuntimeError("HASH PN lookup failed. Check the connection and try again.") from last_error
+    try:
+        content, _host = query_vizier_votable_http(
+            params,
+            timeout=(5, 20),
+            http_get=requests.get,
+            preferred_server="vizier.cfa.harvard.edu",
+        )
+        table = parse_single_table(BytesIO(content)).to_table(use_names_over_ids=True)
+        return tuple(obj for row in table if (obj := _hash_pn_object_from_row(row)) is not None)
+    except (requests.RequestException, ValueError) as exc:
+        raise RuntimeError("HASH PN lookup failed. Check the connection and try again.") from exc
 
 
 def _hash_pn_object_from_row(row: Any) -> SkyAtlasObject | None:
@@ -2109,10 +2177,12 @@ def sky_atlas_literature_links(sky_object: SkyAtlasObject) -> tuple[SkyAtlasLite
         return ()
     encoded = quote_plus(identifier)
     ads_query = f'object:"{identifier}"' if sky_atlas_object_has_given_name(sky_object) else identifier
+    simbad_host = simbad_web_host()
+    vizier_host = vizier_web_host()
     links = [
         SkyAtlasLiteratureLink(
             "SIMBAD",
-            f"https://simbad.cds.unistra.fr/simbad/sim-id?Ident={encoded}",
+            f"https://{simbad_host}/simbad/sim-id?Ident={encoded}",
         ),
         SkyAtlasLiteratureLink(
             "ADS",
@@ -2120,7 +2190,7 @@ def sky_atlas_literature_links(sky_object: SkyAtlasObject) -> tuple[SkyAtlasLite
         ),
         SkyAtlasLiteratureLink(
             "VizieR",
-            f"https://vizier.cds.unistra.fr/viz-bin/VizieR-S?{encoded}",
+            f"https://{vizier_host}/viz-bin/VizieR-S?{encoded}",
         ),
     ]
     hash_id = _hash_id_from_sky_object(sky_object)
@@ -2128,7 +2198,7 @@ def sky_atlas_literature_links(sky_object: SkyAtlasObject) -> tuple[SkyAtlasLite
         links.append(
             SkyAtlasLiteratureLink(
                 "HASH",
-                f"https://vizier.cds.unistra.fr/viz-bin/VizieR-4?-source={_HASH_PN_VIZIER_CATALOG}&HASH={quote_plus(hash_id)}",
+                f"https://{vizier_host}/viz-bin/VizieR-4?-source={_HASH_PN_VIZIER_CATALOG}&HASH={quote_plus(hash_id)}",
             )
         )
     return tuple(links)
@@ -2300,11 +2370,18 @@ def _ngc2000_type_label(type_code: str) -> str:
     return {
         "OC": "Open Cluster",
         "GC": "Globular Cluster",
+        "GB": "Globular Cluster",
         "PL": "Planetary Nebula",
         "GX": "Galaxy",
         "NB": "Nebula",
+        "C+N": "Cluster with Nebulosity",
         "CL+N": "Cluster with Nebulosity",
         "AST": "Asterism",
+        "*": "Single Star",
+        "*?": "Single Star",
+        "D*": "Double Star",
+        "D*?": "Double Star",
+        "***": "Multiple Star",
     }.get(normalized, normalized or "Deep Sky Object")
 
 

@@ -18,6 +18,8 @@ import numpy as np
 import requests
 from scipy.spatial import cKDTree
 
+from photometry_app.core.service_mirrors import query_simbad_tap_json
+
 
 _ENDPOINT = "https://simbad.cds.unistra.fr/simbad/sim-tap/sync"
 _CACHE_SECONDS = 30 * 86400
@@ -63,14 +65,13 @@ def _query_field(ra: float, dec: float, radius: float) -> list[dict]:
         WHERE 1=CONTAINS(POINT('ICRS',b.ra,b.dec),
         CIRCLE('ICRS',{ra:.10f},{dec:.10f},{radius:.10f}))
         AND b.sp_type IS NOT NULL AND b.sp_type != ''"""
-    response = requests.get(
-        _ENDPOINT,
-        params={"request": "doQuery", "lang": "adql", "format": "json", "query": query, "MAXREC": _MAX_ROWS + 1},
-        headers={"User-Agent": "CitizenAstronomy/HR-literature-types"},
+    payload, _server = query_simbad_tap_json(
+        query,
+        maxrec=_MAX_ROWS + 1,
         timeout=(5, 20),
+        headers={"User-Agent": "CitizenAstronomy/HR-literature-types"},
+        http_get=requests.get,
     )
-    response.raise_for_status()
-    payload = response.json()
     names = [column["name"] for column in payload["metadata"]]
     if not {"main_id", "ra", "dec", "sp_type", "sp_bibcode", "sp_qual", "ids"}.issubset(names):
         raise ValueError("Unexpected SIMBAD spectral-type response")

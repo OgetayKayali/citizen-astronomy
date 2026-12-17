@@ -91,12 +91,17 @@ docs/photometry-references/aavso/
 docs/photometry-references/benchmark/
 docs/photometry-references/four-field-comparison/
 docs/photometry-references/paper/
+docs/photometry-references/pasp-comprehensive-revision/
+docs/photometry-references/pasp-referee-revision/
 docs/photometry-references/referee-revision/
 docs/photometry-references/scientific-revision/
 docs/photometry-references/software/
 docs/photometry-references/software-introduction/
 docs/photometry-references/*.pdf
 docs/photometry-references/*.zip
+
+# Local discovery campaign outputs (do not publish)
+discovery_results/
 
 # Local GitHub download / usage reports (do not publish)
 usage_stats/

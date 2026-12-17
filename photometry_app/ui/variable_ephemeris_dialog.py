@@ -38,6 +38,9 @@ from PySide6.QtWidgets import (
 )
 
 from photometry_app.core.aavso_aid import DEFAULT_RECENT_AID_DAYS, recent_aid_jd_range
+from dataclasses import replace
+from astropy.time import Time
+from photometry_app.core.heliocentric_time import HeliocentricEpoch
 from photometry_app.core.ephemeris_light_curve import (
     EpochLightCurve,
     EphemerisLightCurveError,
@@ -269,7 +272,7 @@ class VariableEphemerisDialog(QDialog):
         details_layout.addRow("RA / Dec (J2000)", self._coordinates_label)
         details_layout.addRow("Type", self._star_type_label)
         details_layout.addRow("Period", self._period_label)
-        details_layout.addRow("Epoch (HJD)", self._epoch_label)
+        details_layout.addRow("Epoch (HJD, UTC assumed)", self._epoch_label)
         details_layout.addRow("Mag range", self._magnitude_label)
         details_layout.addRow("Phase now", self._phase_label)
         details_layout.addRow("Epoch now", self._epoch_now_label)
@@ -847,8 +850,11 @@ class VariableEphemerisDialog(QDialog):
             self._status_label.setText("Search for a star with a VSX period and epoch before pulling a light curve.")
             return
         try:
+            samples = samples_from_photometry_import(imported)
+            clock = HeliocentricEpoch(star.epoch_hjd, star.ra_deg, star.dec_deg)
+            hjds = clock.observation_dates(Time([s.jd for s in samples], format="jd", scale="utc")) if samples else []
             curve = build_epoch_light_curve(
-                samples_from_photometry_import(imported),
+                [replace(s, jd=float(hjd)) for s, hjd in zip(samples, hjds, strict=True)],
                 epoch_hjd=float(star.epoch_hjd),
                 period_days=float(star.period_days),
                 current_epoch=float(forecast.current_epoch),

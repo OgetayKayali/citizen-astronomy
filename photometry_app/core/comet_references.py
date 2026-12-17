@@ -7,11 +7,13 @@ import astropy.units as u
 from astropy.coordinates import SkyCoord
 from astropy.io import fits
 from astropy.wcs import WCS
+from astroquery.exceptions import TableParseError
 from astroquery.vizier import Vizier
 import numpy as np
 
 from .comet_photometry import ComparisonStar, apass_comparison_stars
 from .models import CatalogStar, SolvedField
+from .service_mirrors import VIZIER_MIRRORS, query_mast_panstarrs_cone, vizier_server_candidates
 
 
 def _refcat_field(field, band, server):
@@ -24,6 +26,8 @@ def _refcat_field(field, band, server):
                    vizier_server=server, timeout=25)
     tables = query.query_region(SkyCoord(field.center_ra_deg, field.center_dec_deg, unit="deg"),
                                 radius=field.radius_deg*u.deg, catalog="J/ApJ/867/105/refcat2")
+    if tables is None:
+        raise TableParseError(f"{server} returned no VizieR table response for ATLAS Refcat2.")
     stars = []
     for table in tables:
         for row in table:
@@ -39,6 +43,44 @@ def _refcat_field(field, band, server):
     return stars
 
 
+def _mast_ps1_reference_stars(field: SolvedField, band: str) -> list[CatalogStar]:
+    band_letter = band[-1].lower()
+    mag_key = f"{band_letter}mag"
+    err_key = f"e_{band_letter}mag"
+    rows = query_mast_panstarrs_cone(
+        SkyCoord(field.center_ra_deg, field.center_dec_deg, unit="deg"),
+        field.radius_deg * u.deg,
+        max_magnitude=17.0,
+        band=band_letter,
+    )
+    stars: list[CatalogStar] = []
+    for row in rows:
+        value = row.get(mag_key)
+        error = row.get(err_key)
+        if value is None or error is None or value >= 17.0 or error <= 0.0:
+            continue
+        rmag = row.get("rmag")
+        rkmag = row.get("rKmag")
+        if rmag is not None and rkmag is not None and (rmag - rkmag) >= 0.05:
+            continue
+        ra = float(row["RAJ2000"])
+        dec = float(row["DEJ2000"])
+        source_id = f"PS1 {row['objID']}"
+        stars.append(
+            CatalogStar(
+                "Pan-STARRS DR2 (MAST)",
+                source_id,
+                source_id,
+                ra,
+                dec,
+                float(value),
+                False,
+                metadata={"band_magnitudes": {band: {"mag": float(value), "error": float(error)}}},
+            )
+        )
+    return stars
+
+
 def query_comet_references(pair, band):
     from requests import RequestException
     from .standard_magnitude import query_apass_field
@@ -50,14 +92,23 @@ def query_comet_references(pair, band):
     field = SolvedField(ra, dec, radius, w, h, pair.reference_path)
     atlas = band.startswith("PS1")
     name = "ATLAS Refcat2" if atlas else "APASS"
-    for server in ("vizier.cfa.harvard.edu", "vizier.cds.unistra.fr"):
+    for server in vizier_server_candidates(preferred="vizier.cfa.harvard.edu"):
         try:
             catalog = (_refcat_field(field, band, server) if atlas else
                        query_apass_field(field, mag_limit=17, vizier_server=server))
-        except (RequestException, OSError):
+        except (RequestException, TableParseError, OSError):
+            VIZIER_MIRRORS.record_failure(server)
             continue
         if catalog:
+            VIZIER_MIRRORS.record_success(server)
             return name, apass_comparison_stars(catalog, pair, band)
+    if atlas:
+        try:
+            mast_catalog = _mast_ps1_reference_stars(field, band)
+        except (RequestException, ValueError, OSError):
+            mast_catalog = []
+        if mast_catalog:
+            return "Pan-STARRS DR2 (MAST)", apass_comparison_stars(mast_catalog, pair, band)
     return name, []
 
 

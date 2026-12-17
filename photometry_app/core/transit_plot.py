@@ -204,7 +204,7 @@ def transit_figure(record, theme, custom, x_axis="utc", *, figure=None):
             clock_format = "%d %b " + clock_format
         residual.xaxis.set_major_locator(locator)
         residual.xaxis.set_major_formatter(mdates.DateFormatter(clock_format, tz=timezone.utc))
-        residual.set_xlabel("Time (UTC)")
+        residual.set_xlabel("Exposure midpoint (UTC)")
     else:
         residual.set_xlabel("Orbital phase (zero at predicted midpoint)")
     fig.align_ylabels([main, residual])

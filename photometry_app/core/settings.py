@@ -47,6 +47,9 @@ from photometry_app.core.models import (
 )
 
 
+DEFAULT_MINIMUM_SKY_PIXELS = 25
+
+
 def resolve_shared_parallel_workers(settings: AppSettings | None) -> int:
     if settings is None:
         return 0
@@ -274,6 +277,9 @@ class AppSettings:
     variable_star_limit_value: int
 
     variable_star_designation_filters: list[VariableStarDesignationFamily]
+
+    target_outlier_filter: bool = field(default=True, kw_only=True)
+    minimum_sky_pixels: int = field(default=DEFAULT_MINIMUM_SKY_PIXELS, kw_only=True)
 
     comparison_pair_method: str = "catalog"
 
@@ -1588,7 +1594,7 @@ def _settings_from_payload(payload: dict[str, object], config_path: Path, use_la
 
     asteroid_discovery_detector_mode = str(payload.get("asteroid_discovery_detector_mode", "hybrid") or "hybrid").strip().lower()
 
-    if asteroid_discovery_detector_mode not in {"point", "hybrid", "streak"}:
+    if asteroid_discovery_detector_mode not in {"point", "hybrid", "streak", "v2"}:
 
         asteroid_discovery_detector_mode = "hybrid"
 
@@ -1739,6 +1745,8 @@ def _settings_from_payload(payload: dict[str, object], config_path: Path, use_la
         annulus_inner_radius_pixels=annulus_inner_radius_pixels,
 
         annulus_outer_radius_pixels=annulus_outer_radius_pixels,
+        target_outlier_filter=bool(payload.get("target_outlier_filter", True)),
+        minimum_sky_pixels=max(5, int(payload.get("minimum_sky_pixels", DEFAULT_MINIMUM_SKY_PIXELS))),
 
         aperture_radius_fwhm_scale=aperture_radius_fwhm_scale,
 
@@ -2515,6 +2523,8 @@ def _settings_payload(settings: AppSettings, config_base_path: Path) -> dict[str
         "annulus_inner_radius_pixels": settings.annulus_inner_radius_pixels,
 
         "annulus_outer_radius_pixels": settings.annulus_outer_radius_pixels,
+        "target_outlier_filter": settings.target_outlier_filter,
+        "minimum_sky_pixels": settings.minimum_sky_pixels,
 
         "aperture_radius_fwhm_scale": settings.aperture_radius_fwhm_scale,
 
@@ -2608,7 +2618,7 @@ def _settings_payload(settings: AppSettings, config_base_path: Path) -> dict[str
 
         "asteroid_discovery_edge_margin_px": max(0, min(512, int(settings.asteroid_discovery_edge_margin_px))),
 
-        "asteroid_discovery_detector_mode": str(settings.asteroid_discovery_detector_mode or "hybrid").strip().lower() if str(settings.asteroid_discovery_detector_mode or "hybrid").strip().lower() in {"point", "hybrid", "streak"} else "hybrid",
+        "asteroid_discovery_detector_mode": str(settings.asteroid_discovery_detector_mode or "hybrid").strip().lower() if str(settings.asteroid_discovery_detector_mode or "hybrid").strip().lower() in {"point", "hybrid", "streak", "v2"} else "hybrid",
 
         "asteroid_discovery_streak_min_area_px": max(2, min(4096, int(settings.asteroid_discovery_streak_min_area_px))),
 

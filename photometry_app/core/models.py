@@ -9,6 +9,13 @@ from typing import Any
 
 
 NEAR_SATURATION_FRACTION = 0.95
+ASSUMED_GAIN_FLAG = "Uncertainty uses assumed detector gain of 1 electron/ADU (missing or invalid EGAIN)."
+INSUFFICIENT_SKY_FLAG = "Insufficient background sampling"
+UNAVAILABLE_APERTURE_ERROR = "Aperture uncertainty unavailable: invalid source pixels or insufficient sky variation."
+
+
+def quality_flags(flags: list[str]) -> list[str]:
+    return [flag for flag in flags if flag != ASSUMED_GAIN_FLAG]
 
 
 class WcsStatus(StrEnum):
@@ -80,6 +87,7 @@ class ObservationMetadata:
     object_name: str | None
     frame_type: str | None = None
     binning: str | None = None
+    exposure_midpoint_utc: datetime | None = None
 
 
 @dataclass(slots=True)
@@ -222,6 +230,10 @@ class PhotometryMeasurement:
     exposure_seconds: float | None = None
     requested_comparison_source_ids: list[str] | None = None
     gaia_bp_rp: float | None = None
+    comparison_reference_flux_error: float | None = None
+    recorded_midpoint_utc: datetime | None = None
+    target_outlier_filter: bool = True
+    ensemble_diagnostics: dict = field(default_factory=dict)
 
     @property
     def duration_seconds(self) -> float | None:
@@ -232,13 +244,31 @@ class PhotometryMeasurement:
         return header_exposure_seconds(self.file_path)
 
     @property
+    def exposure_start_utc(self) -> datetime | None:
+        """Legacy observation_time stores the exposure start."""
+        if self.observation_time is None:
+            return None
+        instant = self.observation_time
+        return instant.astimezone(timezone.utc) if instant.tzinfo else instant.replace(tzinfo=timezone.utc)
+
+    @property
     def midpoint_utc(self) -> datetime | None:
+        if self.recorded_midpoint_utc is not None:
+            return self.recorded_midpoint_utc
         if self.observation_time is None:
             return None
         start = self.observation_time
         if start.tzinfo is None:
             start = start.replace(tzinfo=timezone.utc)
-        return start.astimezone(timezone.utc) + timedelta(seconds=(self.duration_seconds or 0.0) / 2)
+        seconds = self.duration_seconds
+        if seconds is None:
+            return None
+        from astropy.time import Time, TimeDelta
+        try:
+            return (Time(start) + TimeDelta(seconds / 2, format="sec")).to_datetime(timezone=timezone.utc)
+        except ValueError:
+            # Python datetime has no representation for 23:59:60.
+            return None
 
     @property
     def saturation_fraction(self) -> float | None:
@@ -334,6 +364,17 @@ class ScienceObservation:
     transformed_magnitude: float | None = None
     transformed_magnitude_error: float | None = None
 
+    exposure_start_utc: str = ""
+    ensemble_diagnostics: str = ""
+
+    @property
+    def exposure_midpoint_utc(self) -> str:
+        return self.observation_time_utc
+
+    @property
+    def exposure_midpoint_jd_utc(self) -> float | None:
+        return self.julian_date_utc
+
     @property
     def accepted_for_science_export(self) -> bool:
         return not self.excluded_from_analysis and not self.is_saturated and self.reported_value is not None
@@ -349,6 +390,9 @@ class ScienceObservation:
             "filter_name",
             "observation_time_utc",
             "julian_date_utc",
+            "exposure_start_utc",
+            "exposure_midpoint_utc",
+            "exposure_midpoint_jd_utc",
             "file_path",
             "measurement_kind",
             "reported_value",
@@ -392,6 +436,7 @@ class ScienceObservation:
             "comparison_source_count",
             "comparison_method",
             "comparison_reference_flux",
+            "ensemble_diagnostics",
             "comparison_scatter",
             "ra_deg",
             "dec_deg",
@@ -489,6 +534,7 @@ class LightCurvePoint:
     excluded_from_analysis: bool = False
     exclusion_reasons: list[str] = field(default_factory=list)
     is_saturated: bool = False
+    flags: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)

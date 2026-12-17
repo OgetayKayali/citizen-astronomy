@@ -15,9 +15,11 @@ m42_nebula.jpg
 m8_lagoon.jpg
 milky_way_diffuse.png
 sky_atlas_bright_objects.json
+sky_atlas_desi_ngc.zip
 sky_atlas_markers.png
 sky_atlas_messier.json
 sky_atlas_ngc.json.gz
+sky_atlas_object_subtypes.json.gz
 sky_atlas_star_designations.json.gz
 sky_atlas_star_names.json
 transit_limb_darkening.csv

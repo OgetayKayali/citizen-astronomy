@@ -28,9 +28,14 @@ from photometry_app.core.catalogs import (
     summarize_catalog_service_error,
 )
 from photometry_app.core.models import CatalogStar, SolvedField
+from photometry_app.core.service_mirrors import reset_service_mirrors
 
 
 class CatalogServiceTest(unittest.TestCase):
+    def setUp(self) -> None:
+        reset_service_mirrors()
+        self.addCleanup(reset_service_mirrors)
+
     def _solved_field(self) -> SolvedField:
         return SolvedField(
             center_ra_deg=83.822,
@@ -171,6 +176,7 @@ class CatalogServiceTest(unittest.TestCase):
 
             self.assertEqual(stars, [])
             self.assertEqual(captured["columns"], list(_GAIA_DR3_VIZIER_COLUMNS))
+            self.assertIn("+Gmag", captured["columns"])
             self.assertNotIn("*", captured["columns"])
 
     def test_vizier_uses_working_mirror_for_subsequent_gaia_tiles_and_vsx(self) -> None:
@@ -1056,6 +1062,7 @@ class GaiaQueryTilesTest(unittest.TestCase):
 
         self.assertNotIn("gaia-tiles", small_key)
         self.assertIn("gaia-tiles", wide_key)
+        self.assertIn("_gasc", limited_key)
         self.assertTrue(limited_key.endswith("_tiles.json"))
 
     def test_capped_solved_field_keeps_narrow_fields_and_caps_wide_fields(self) -> None:

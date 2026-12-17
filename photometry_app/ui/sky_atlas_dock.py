@@ -30,6 +30,8 @@ _GLYPHS = {
     "fullscreen": '<path d="M14.3 3.8h5.9v5.9m0-5.9-6.4 6.4M9.7 20.2H3.8v-5.9m0 5.9 6.4-6.4"/>',
     "fullscreen-exit": '<path d="M20.2 3.8 14 10m0-5.8V10h5.8M3.8 20.2 10 14m0 5.8V14H4.2"/>',
     "track": '<circle cx="12" cy="12" r="6.8"/><path class="accent" d="M12 2.4v3.4M12 18.2v3.4M2.4 12h3.4M18.2 12h3.4"/><circle class="solid" cx="12" cy="12" r="2.1"/>',
+    "objects": '<path class="accent" d="M9.4 12.6c-.9-2.4 1-4.8 3.8-5 1.4-.1 2.7.4 3.5 1.2M9.4 12.6c.9 2.4-1 4.8-3.8 5-1.4.1-2.7-.4-3.5-1.2"/><circle class="solid" cx="9.4" cy="12.6" r="1.45"/><path d="M18.2 3.3l.75 2.05 2.05.75-2.05.75-.75 2.05-.75-2.05-2.05-.75 2.05-.75Z"/><circle cx="18.2" cy="16.8" r="2.7"/><circle class="solid" cx="18.2" cy="16.8" r="0.85"/>',
+    "tonight": '<path d="M14.8 15.6A6.3 6.3 0 0 1 8.4 6.2a6.6 6.6 0 1 0 9.0 8.9 6.2 6.2 0 0 1-2.6.5Z"/><path class="accent" d="M16.8 3.6l.85 2.35 2.35.85-2.35.85-.85 2.35-.85-2.35-2.35-.85 2.35-.85Z"/><path class="accent" d="M19.2 12.6l.5 1.35 1.35.5-1.35.5-.5 1.35-.5-1.35-1.35-.5 1.35-.5Z"/>',
     "fov": '<path d="M4.2 8.8V5.8h3.4M19.8 8.8V5.8h-3.4M4.2 15.2v3h3.4M19.8 15.2v3h-3.4"/><rect class="accent" x="5.4" y="7" width="13.2" height="10" rx="1.2"/><path class="accent" d="M12 10.2v3.6M10.2 12h3.6"/>',
     "screenshot": '<path d="M3.6 8.2a2 2 0 0 1 2-2h2.2l1.4-2h5.6l1.4 2h2.2a2 2 0 0 1 2 2v9.6a2 2 0 0 1-2 2H5.6a2 2 0 0 1-2-2Z"/><circle class="accent" cx="12" cy="12.8" r="3.4"/><circle class="solid" cx="17.5" cy="9.2" r="0.9"/>',
 }

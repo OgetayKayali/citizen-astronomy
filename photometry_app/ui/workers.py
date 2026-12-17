@@ -83,6 +83,27 @@ from photometry_app.core.snr_binning import SnrBinningSettings, SnrBinningSource
 from photometry_app.core.synthetic_tracking import SyntheticTrackingFrameTarget, SyntheticTrackingResult, build_synthetic_tracked_full_frame_stack, build_synthetic_tracked_stack
 
 from photometry_app.core.transient import search_transients_in_folder
+from photometry_app.core.variable_discovery import (
+    DISCOVER_DEFAULT_TIERS,
+    DISCOVER_MAX_COMP_WEIGHT,
+    DISCOVER_MAX_EXTREME_GAIA_MAGNITUDE,
+    DISCOVER_SELECTABLE_TIERS,
+    DISCOVER_SELF_NEIGHBOR_EXCLUSION_ARCSEC,
+    DISCOVER_TIER_EXTREME,
+    DISCOVER_TIER_LABELS,
+    DISCOVER_TIER_UNCLASSIFIED,
+    DiscoverFieldCalibration,
+    angular_separation_deg,
+    calibrate_field_adu_tiers,
+    detect_blended_stars,
+    detect_meridian_flip_sides,
+    exclude_known_variable_positions,
+    extract_frame_position_angles,
+    format_adu_calibration_summary,
+    mask_hot_pixel_measurements,
+    score_discover_candidates_v2,
+    screen_quiet_reference_ids,
+)
 
 
 
@@ -575,21 +596,25 @@ def _discover_raw_light_curve_target_stars(
 
 ) -> list[CatalogStar]:
 
-    known_source_ids = {entry.source_id for entry in getattr(field_catalog, "variable_stars", [])}
+    known_stars = [
+        *getattr(field_catalog, "variable_stars", []),
+        *getattr(field_catalog, "exoplanets", []),
+    ]
 
-    known_source_ids.update(entry.source_id for entry in getattr(field_catalog, "exoplanets", []))
+    non_variable_gaia = exclude_known_variable_positions(
+        getattr(field_catalog, "gaia_stars", []),
+        known_stars,
+    )
 
-    if reference_stars:
-
-        known_source_ids.update(entry.source_id for entry in reference_stars)
+    reference_ids = {str(entry.source_id) for entry in reference_stars} if reference_stars else set()
 
     candidates = [
 
         entry
 
-        for entry in getattr(field_catalog, "gaia_stars", [])
+        for entry in non_variable_gaia
 
-        if entry.source_id not in known_source_ids
+        if str(entry.source_id) not in reference_ids
 
         and (allowed_source_ids is None or str(entry.source_id) in allowed_source_ids)
 
@@ -1119,6 +1144,12 @@ def _discover_ranked_reference_candidate_ids(
 
     reference_source_magnitudes: dict[str, float],
 
+    *,
+
+    excluded_source_ids: set[str] | None = None,
+
+    spatial_weight: float = 1.8,
+
 ) -> list[str]:
 
     resolved_target_magnitude = _resolved_fallback_target_magnitude(target_measurements, target_magnitude)
@@ -1126,6 +1157,11 @@ def _discover_ranked_reference_candidate_ids(
     if resolved_target_magnitude is None or not math.isfinite(resolved_target_magnitude):
 
         return _ordered_reference_candidate_ids(target_measurements, reference_measurements)
+
+    target_source_id = str(target_measurements[0].source_id) if target_measurements else ""
+    target_ra = float(target_measurements[0].ra_deg) if target_measurements else 0.0
+    target_dec = float(target_measurements[0].dec_deg) if target_measurements else 0.0
+    excluded_set = excluded_source_ids or set()
 
     representative_rows: dict[str, PhotometryMeasurement] = {}
 
@@ -1135,35 +1171,49 @@ def _discover_ranked_reference_candidate_ids(
 
             continue
 
+        sid = str(measurement.source_id)
+
+        if sid == target_source_id or sid in excluded_set:
+
+            continue
+
         if measurement.flux is None or measurement.flux <= 0:
 
             continue
 
-        if measurement.is_saturated or measurement.is_near_saturated:
+        if measurement.is_saturated or measurement.is_near_saturated or measurement.excluded_from_analysis:
 
             continue
 
-        representative_rows.setdefault(measurement.source_id, measurement)
+        representative_rows.setdefault(sid, measurement)
 
-    ordered_rows = sorted(
+    min_sep_deg = DISCOVER_SELF_NEIGHBOR_EXCLUSION_ARCSEC / 3600.0
+    if len(representative_rows) > 2:
+        non_adjacent = {
+            sid: row
+            for sid, row in representative_rows.items()
+            if angular_separation_deg(row.ra_deg, row.dec_deg, target_ra, target_dec) > min_sep_deg
+        }
+        if non_adjacent:
+            representative_rows = non_adjacent
 
-        representative_rows.values(),
-
-        key=lambda item: (
-
-            0 if item.source_id in reference_source_magnitudes and math.isfinite(reference_source_magnitudes[item.source_id]) else 1,
-
-            abs(reference_source_magnitudes.get(item.source_id, resolved_target_magnitude) - resolved_target_magnitude),
-
-            ((item.ra_deg - target_measurements[0].ra_deg) ** 2) + ((item.dec_deg - target_measurements[0].dec_deg) ** 2),
-
+    def _rank_key(item: PhotometryMeasurement) -> tuple[int, float, float, str, str]:
+        has_mag = item.source_id in reference_source_magnitudes and math.isfinite(reference_source_magnitudes[item.source_id])
+        ref_mag = reference_source_magnitudes.get(item.source_id, resolved_target_magnitude)
+        d_mag = abs(ref_mag - resolved_target_magnitude)
+        sep_deg = angular_separation_deg(item.ra_deg, item.dec_deg, target_ra, target_dec)
+        # Prefer similar-or-brighter spatially local comparison stars; avoid overly faint comps
+        faint_penalty = 0.5 * max(0.0, ref_mag - resolved_target_magnitude - 0.5) if has_mag else 0.0
+        combined_cost = d_mag + (spatial_weight * sep_deg) + faint_penalty
+        return (
+            0 if has_mag else 1,
+            combined_cost,
+            sep_deg,
             item.source_name.lower(),
-
             item.source_id,
+        )
 
-        ),
-
-    )
+    ordered_rows = sorted(representative_rows.values(), key=_rank_key)
 
     return [item.source_id for item in ordered_rows]
 
@@ -1386,6 +1436,12 @@ def _evaluate_comparison_source_group_core(
 
     calculate_period: bool = True,
 
+    max_reference_weight: float | None = None,
+
+    use_huber_weighting: bool = False,
+
+    exclusion_snr: float = 3.0,
+
 ) -> tuple[list[PhotometryMeasurement], LightCurveSeries | None, FitPeriodInferenceResult | None, _ComparisonGroupSeriesDiagnostics]:
 
     name_lookup = _comparison_source_names_by_id(reference_measurements)
@@ -1417,9 +1473,16 @@ def _evaluate_comparison_source_group_core(
 
         nearby_reference_count=max(1, len(comparison_source_ids)),
 
+        max_reference_weight=max_reference_weight,
+
+        use_huber_weighting=use_huber_weighting,
+
     )
 
-    updated_measurements = apply_measurement_quality_analysis(updated_measurements)
+    updated_measurements = apply_measurement_quality_analysis(
+        updated_measurements,
+        exclusion_snr=exclusion_snr,
+    )
 
     updated_target_rows = [
 
@@ -1563,6 +1626,10 @@ def _evaluate_discover_target_plan(
 
     period_convention: str,
 
+    excluded_reference_ids: set[str] | None = None,
+
+    max_reference_weight: float | None = DISCOVER_MAX_COMP_WEIGHT,
+
 ) -> _DiscoverTargetEvaluationResult:
 
     catalog_entry = target_plan.entry
@@ -1613,6 +1680,8 @@ def _evaluate_discover_target_plan(
 
         reference_source_magnitudes,
 
+        excluded_source_ids=excluded_reference_ids,
+
     )
 
     if len(candidate_ids) < 1:
@@ -1635,7 +1704,10 @@ def _evaluate_discover_target_plan(
 
         )
 
-    subset_size = min(max(1, int(nearby_reference_count)), len(candidate_ids))
+    if not search_multiple_comparison_groups and len(candidate_ids) >= 8:
+        subset_size = min(len(candidate_ids), max(int(nearby_reference_count), 8))
+    else:
+        subset_size = min(max(1, int(nearby_reference_count)), len(candidate_ids))
 
     if search_multiple_comparison_groups:
 
@@ -1714,6 +1786,12 @@ def _evaluate_discover_target_plan(
             period_convention,
 
             calculate_period=False,
+
+            max_reference_weight=max_reference_weight,
+
+            use_huber_weighting=True,
+
+            exclusion_snr=1.5,
 
         )
 
@@ -5015,6 +5093,8 @@ class AsteroidRecoveryWorker(QThread):
 
         max_parallel_workers: int = 0,
 
+        detector_mode: str = "point",
+
         parent: object | None = None,
 
     ) -> None:
@@ -5032,6 +5112,8 @@ class AsteroidRecoveryWorker(QThread):
         self._assume_aligned = bool(assume_aligned)
 
         self._max_parallel_workers = max(0, int(max_parallel_workers))
+
+        self._detector_mode = detector_mode
 
         self._cancel_requested = Event()
 
@@ -5066,6 +5148,8 @@ class AsteroidRecoveryWorker(QThread):
                 assume_aligned=self._assume_aligned,
 
                 max_parallel_workers=self._max_parallel_workers,
+
+                detector_mode=self._detector_mode,
 
                 progress_callback=self.progress_updated.emit,
 
@@ -7165,6 +7249,12 @@ class DiscoverSourcesWorker(QThread):
 
         search_multiple_comparison_groups: bool = False,
 
+        adu_tiers: Sequence[str] | None = None,
+
+        demote_flagged_artifacts: bool = True,
+
+        extend_gaia_for_extreme: bool = True,
+
         parent: object | None = None,
 
     ) -> None:
@@ -7192,6 +7282,16 @@ class DiscoverSourcesWorker(QThread):
         self._allowed_source_ids = None if allowed_source_ids is None else {str(source_id) for source_id in allowed_source_ids}
 
         self._search_multiple_comparison_groups = bool(search_multiple_comparison_groups)
+
+        if adu_tiers is None:
+            normalized_tiers = DISCOVER_DEFAULT_TIERS
+        else:
+            normalized_tiers = tuple(
+                tier for tier in DISCOVER_SELECTABLE_TIERS if tier in {str(item).strip().lower() for item in adu_tiers}
+            ) or DISCOVER_DEFAULT_TIERS
+        self._adu_tiers: tuple[str, ...] = normalized_tiers
+        self._demote_flagged_artifacts = bool(demote_flagged_artifacts)
+        self._extend_gaia_for_extreme = bool(extend_gaia_for_extreme)
 
         self._cancel_requested = Event()
 
@@ -7536,6 +7636,35 @@ class DiscoverSourcesWorker(QThread):
 
 
 
+    @staticmethod
+    def _select_stratified_reference_targets(provisional_targets: list[CatalogStar], max_seeds: int = 25) -> list[CatalogStar]:
+        if len(provisional_targets) <= max_seeds:
+            return provisional_targets
+        indices = np.linspace(0, len(provisional_targets) - 1, max_seeds, dtype=int)
+        seen: set[int] = set()
+        selected: list[CatalogStar] = []
+        for idx in indices:
+            i = int(idx)
+            if i not in seen:
+                seen.add(i)
+                selected.append(provisional_targets[i])
+        return selected
+
+    @staticmethod
+    def _estimate_pixel_scale_from_solved_fields(measurable_files: Sequence[tuple[FileScanResult, object]]) -> float | None:
+        for _file_result, solve_result in measurable_files:
+            solved_field = getattr(solve_result, "solved_field", None)
+            if solved_field is None:
+                continue
+            width = getattr(solved_field, "width", None)
+            height = getattr(solved_field, "height", None)
+            radius_deg = getattr(solved_field, "radius_deg", None)
+            if width and height and radius_deg and float(radius_deg) > 0:
+                diag_px = math.hypot(float(width), float(height))
+                if diag_px > 0:
+                    return (2.0 * float(radius_deg) * 3600.0) / diag_px
+        return None
+
     def run(self) -> None:
 
         try:
@@ -7620,13 +7749,14 @@ class DiscoverSourcesWorker(QThread):
                 self.discovery_failed.emit("Discover could not find any non-variable Gaia targets to test.")
                 return
 
+            seed_ref_targets = self._select_stratified_reference_targets(provisional_targets)
             reference_stars = select_reference_stars(
                 field_catalog.gaia_stars,
                 exclusion_stars,
                 minimum_magnitude=self._settings.reference_star_min_magnitude,
                 maximum_magnitude=self._settings.reference_star_max_magnitude,
                 per_target_count=self._settings.nearby_reference_count,
-                target_stars=provisional_targets,
+                target_stars=seed_ref_targets,
             )
 
             if not reference_stars:
@@ -7645,10 +7775,11 @@ class DiscoverSourcesWorker(QThread):
                 )
                 return
 
+            tier_label_text = ", ".join(DISCOVER_TIER_LABELS.get(t, t) for t in self._adu_tiers)
             self._emit_progress(
-                f"Discover selected {len(reference_stars)} magnitude-matched comparison star(s) "
-                f"across {len(provisional_targets)} provisional target(s); "
-                f"testing {len(discover_targets)} target(s)."
+                f"Discover selected {len(reference_stars)} seed comparison star(s) "
+                f"across {len(provisional_targets)} non-variable Gaia target(s); "
+                f"ADU tiers: {tier_label_text}."
             )
 
             configured_workers, worker_label = _resolve_photometry_parallel_workers(self._settings)
@@ -7741,6 +7872,190 @@ class DiscoverSourcesWorker(QThread):
 
                     )
 
+            # Check whether real ADU/sky measurements are populated (always true on real FITS/XISF;
+            # skipped gracefully on minimal synthetic mocks without peak_pixel_value).
+            has_real_adu_data = any(
+                m.peak_pixel_value is not None and m.background_level is not None
+                for rows in per_file_reference_measurements.values()
+                for m in rows
+            )
+            pixel_scale_arcsec = self._estimate_pixel_scale_from_solved_fields(measurable_files)
+            aperture_radii = [vals[0] for vals in per_file_apertures.values() if vals and vals[0] > 0]
+            median_aperture_radius = float(np.median(aperture_radii)) if aperture_radii else float(self._settings.aperture_radius_pixels)
+            fwhm_values = [vals[3] for vals in per_file_apertures.values() if vals and vals[3] is not None and math.isfinite(float(vals[3]))]
+            median_fwhm_px = float(np.median(fwhm_values)) if fwhm_values else None
+
+            # Adaptive 3-frame ADU screening pass on multi-frame real sequences:
+            # calibrates Ideal/Possible/Extreme ADU ranges, extends Gaia depth for Extreme End if needed,
+            # and reuses the screened frames so zero photometry work is wasted.
+            screened_file_keys: set[str] = set()
+            candidate_measurements_by_id: dict[str, list[PhotometryMeasurement]] = {}
+            selected_tier_set = set(self._adu_tiers)
+
+            if has_real_adu_data and len(measurable_files) > 3:
+                rep_positions = sorted(set(np.linspace(0, len(measurable_files) - 1, min(3, len(measurable_files)), dtype=int).tolist()))
+                rep_files = [measurable_files[pos] for pos in rep_positions]
+                self._emit_progress(
+                    f"Calibrating adaptive ADU tiers (Ideal / Possible / Extreme End) on {len(rep_files)} representative frame(s) across {len(discover_targets)} candidate star(s)..."
+                )
+                screen_entries = [
+                    _prepare_discovery_target(entry, discover_name=entry.name, discover_type="raw light curve")
+                    for entry in discover_targets
+                ]
+                with ThreadPoolExecutor(max_workers=max(1, min(photometry_worker_count, len(rep_files)))) as screen_executor:
+                    screen_futures = {
+                        screen_executor.submit(
+                            self._measure_candidate_batch_file,
+                            file_result,
+                            solve_result.solved_field,
+                            screen_entries,
+                            per_file_apertures[str(file_result.path)],
+                        ): file_result
+                        for file_result, solve_result in rep_files
+                        if solve_result.solved_field is not None
+                    }
+                    for fut in as_completed(screen_futures):
+                        if self._cancel_requested.is_set():
+                            screen_executor.shutdown(wait=False, cancel_futures=True)
+                            self.discovery_completed.emit(
+                                DiscoverBatchResult(
+                                    report_token=self._report_token,
+                                    source_results=[],
+                                    tested_candidate_count=0,
+                                    retained_candidate_count=0,
+                                    reference_star_count=len(reference_stars),
+                                    total_candidate_count=0,
+                                    cancelled=True,
+                                )
+                            )
+                            return
+                        f_res = screen_futures[fut]
+                        screened_file_keys.add(str(f_res.path))
+                        for m in fut.result():
+                            candidate_measurements_by_id.setdefault(m.source_id, []).append(m)
+
+                screen_by_star: dict[str, list[PhotometryMeasurement]] = {
+                    sid: list(rows) for sid, rows in candidate_measurements_by_id.items()
+                }
+                for fkey in screened_file_keys:
+                    for rm in per_file_reference_measurements.get(fkey, []):
+                        screen_by_star.setdefault(rm.source_id, []).append(rm)
+                screen_calibration = calibrate_field_adu_tiers(
+                    screen_by_star,
+                    [*reference_stars, *discover_targets],
+                    pixel_scale_arcsec=pixel_scale_arcsec,
+                    fwhm_pixels=median_fwhm_px,
+                )
+                self._emit_progress(f"Discover ADU calibration: {format_adu_calibration_summary(screen_calibration)}")
+
+                # Dynamically extend Gaia catalog depth when Extreme End is enabled and frames reach fainter than initial query
+                current_gaia_limit = max(
+                    16.0,
+                    float(self._settings.reference_star_max_magnitude)
+                    if self._settings.reference_star_max_magnitude is not None
+                    else 16.0,
+                )
+                extreme_limit = screen_calibration.estimated_extreme_magnitude_limit()
+                if (
+                    self._extend_gaia_for_extreme
+                    and DISCOVER_TIER_EXTREME in selected_tier_set
+                    and extreme_limit is not None
+                    and extreme_limit > current_gaia_limit + 0.15
+                ):
+                    target_gaia_limit = min(DISCOVER_MAX_EXTREME_GAIA_MAGNITUDE, round(extreme_limit + 0.3, 1))
+                    if target_gaia_limit > current_gaia_limit:
+                        self._emit_progress(
+                            f"Extending Gaia catalog depth from G <= {current_gaia_limit:.1f} to G <= {target_gaia_limit:.1f} for Extreme End coverage..."
+                        )
+                        try:
+                            deeper_catalog = self._pipeline._best_field_catalog_for_solved_results(
+                                catalog_service,
+                                solved_results,
+                                self._emit_progress,
+                                aavso_chart_id=self._settings.aavso_chart_id,
+                                gaia_max_magnitude=target_gaia_limit,
+                            )
+                        except Exception as exc:
+                            self._emit_progress(f"Skipped deeper Extreme End Gaia query: {summarize_catalog_service_error(exc)}")
+                        else:
+                            field_catalog = deeper_catalog
+                            existing_ids = {entry.source_id for entry in [*reference_stars, *discover_targets]}
+                            deeper_candidates = _discover_raw_light_curve_target_stars(
+                                field_catalog,
+                                reference_stars=reference_stars,
+                                allowed_source_ids=self._allowed_source_ids,
+                            )
+                            new_faint_entries = [e for e in deeper_candidates if e.source_id not in existing_ids]
+                            if new_faint_entries:
+                                new_prepared = [
+                                    _prepare_discovery_target(e, discover_name=e.name, discover_type="raw light curve")
+                                    for e in new_faint_entries
+                                ]
+                                with ThreadPoolExecutor(max_workers=max(1, min(photometry_worker_count, len(rep_files)))) as ext_exec:
+                                    ext_futs = [
+                                        ext_exec.submit(
+                                            self._measure_candidate_batch_file,
+                                            file_result,
+                                            solve_result.solved_field,
+                                            new_prepared,
+                                            per_file_apertures[str(file_result.path)],
+                                        )
+                                        for file_result, solve_result in rep_files
+                                        if solve_result.solved_field is not None
+                                    ]
+                                    for fut in as_completed(ext_futs):
+                                        for m in fut.result():
+                                            candidate_measurements_by_id.setdefault(m.source_id, []).append(m)
+                                            screen_by_star.setdefault(m.source_id, []).append(m)
+                                discover_targets = [*discover_targets, *new_faint_entries]
+                                screen_calibration = calibrate_field_adu_tiers(
+                                    screen_by_star,
+                                    [*reference_stars, *discover_targets],
+                                    pixel_scale_arcsec=pixel_scale_arcsec,
+                                    fwhm_pixels=median_fwhm_px,
+                                )
+                                self._emit_progress(f"Added {len(new_faint_entries)} deeper Gaia star(s) for Extreme End screening.")
+
+                # Filter all non-variable targets (including already-measured seed reference stars via
+                # leave-one-out so no Ideal-tier variable is ever silently skipped) to selected ADU tiers.
+                all_pool_by_id: dict[str, CatalogStar] = {
+                    str(entry.source_id): entry for entry in provisional_targets
+                }
+                for entry in discover_targets:
+                    all_pool_by_id.setdefault(str(entry.source_id), entry)
+                kept_targets: list[CatalogStar] = []
+                for entry in all_pool_by_id.values():
+                    st = screen_calibration.star_stats.get(str(entry.source_id))
+                    if st is None:
+                        continue
+                    if st.tier in selected_tier_set or st.tier == DISCOVER_TIER_UNCLASSIFIED:
+                        kept_targets.append(entry)
+                if kept_targets:
+                    discover_targets = kept_targets
+                    kept_id_set = {entry.source_id for entry in discover_targets}
+                    candidate_measurements_by_id = {
+                        sid: rows for sid, rows in candidate_measurements_by_id.items() if sid in kept_id_set
+                    }
+                    # Reuse full-sequence reference measurements for any kept target already measured as a seed ref
+                    for frows in per_file_reference_measurements.values():
+                        for rm in frows:
+                            if rm.source_id in kept_id_set and rm.source_id in reference_source_ids:
+                                candidate_measurements_by_id.setdefault(rm.source_id, []).append(
+                                    replace(rm, is_variable=True, is_reference=False)
+                                )
+                    self._emit_progress(
+                        f"ADU tier screening kept {len(discover_targets)} candidate star(s) in [{tier_label_text}] "
+                        f"(field counts: Ideal={screen_calibration.tier_counts.get('ideal', 0)}, "
+                        f"Possible={screen_calibration.tier_counts.get('possible', 0)}, "
+                        f"Extreme={screen_calibration.tier_counts.get('extreme', 0)}, "
+                        f"Saturated={screen_calibration.tier_counts.get('excluded_saturated', 0)}, "
+                        f"Below={screen_calibration.tier_counts.get('excluded_faint', 0)})."
+                    )
+                else:
+                    self._emit_progress(
+                        f"No targets fell inside selected ADU tier(s) [{tier_label_text}]; proceeding with measured targets."
+                    )
+
             target_plans = [
 
                 DiscoverTargetPlan(entry=entry, search_type="raw light curve")
@@ -7777,7 +8092,7 @@ class DiscoverSourcesWorker(QThread):
 
             self._emit_progress(
 
-                f"Discover will build raw light curves for {len(target_plans)} non-variable star(s) with {len(reference_stars)} magnitude-matched comparison star(s)."
+                f"Discover will evaluate {len(target_plans)} candidate star(s) using blend-free weight-capped comparison ensembles."
 
             )
 
@@ -7787,65 +8102,14 @@ class DiscoverSourcesWorker(QThread):
 
             target_entries_by_id = {target_plan.entry.source_id: target_plan.entry for target_plan in target_plans}
 
-            candidate_measurements_by_id: dict[str, list[PhotometryMeasurement]] = {
+            for source_id in target_entries_by_id:
+                candidate_measurements_by_id.setdefault(source_id, [])
 
-                source_id: []
-
-                for source_id in target_entries_by_id
-
-            }
-
-            reference_measurements = [
-
-                measurement
-
-                for per_file_measurements in per_file_reference_measurements.values()
-
-                for measurement in per_file_measurements
-
+            remaining_files = [
+                (index, file_result, solve_result)
+                for index, (file_result, solve_result) in enumerate(measurable_files, start=1)
+                if solve_result.solved_field is not None and str(file_result.path) not in screened_file_keys
             ]
-
-            reference_measurement_index = _index_reference_measurements_by_source_and_frame(reference_measurements)
-
-            reference_candidate_measurements = []
-
-            for source_rows in reference_measurement_index.values():
-
-                representative_row = next(
-
-                    (
-
-                        measurement
-
-                        for measurement in source_rows.values()
-
-                        if measurement.flux is not None
-
-                        and measurement.flux > 0
-
-                        and not measurement.is_saturated
-
-                        and not measurement.is_near_saturated
-
-                    ),
-
-                    None,
-
-                )
-
-                if representative_row is not None:
-
-                    reference_candidate_measurements.append(representative_row)
-
-            reference_source_magnitudes = {
-
-                entry.source_id: float(entry.magnitude)
-
-                for entry in reference_stars
-
-                if entry.magnitude is not None and math.isfinite(float(entry.magnitude))
-
-            }
 
             evaluation_worker_count = min(max(1, configured_workers), len(target_plans))
 
@@ -7853,43 +8117,31 @@ class DiscoverSourcesWorker(QThread):
 
             with ThreadPoolExecutor(max_workers=worker_pool_count) as executor:
 
+                # Only measure non-seed targets on remaining frames; seed refs already have full-sequence rows
                 candidate_entries = [
-
                     _prepare_discovery_target(
-
                         target_plan.entry,
-
                         discover_name=target_plan.entry.name,
-
                         discover_type=target_plan.search_type,
-
                     )
-
                     for target_plan in target_plans
-
+                    if not (has_real_adu_data and len(measurable_files) > 3 and target_plan.entry.source_id in reference_source_ids)
                 ]
 
-                candidate_future_map = {
-
-                    executor.submit(
-
-                        self._measure_candidate_batch_file,
-
-                        file_result,
-
-                        solve_result.solved_field,
-
-                        candidate_entries,
-
-                        per_file_apertures[str(file_result.path)],
-
-                    ): (index, file_result)
-
-                    for index, (file_result, solve_result) in enumerate(measurable_files, start=1)
-
-                    if solve_result.solved_field is not None
-
-                }
+                candidate_future_map = (
+                    {
+                        executor.submit(
+                            self._measure_candidate_batch_file,
+                            file_result,
+                            solve_result.solved_field,
+                            candidate_entries,
+                            per_file_apertures[str(file_result.path)],
+                        ): (index, file_result)
+                        for index, file_result, solve_result in remaining_files
+                    }
+                    if candidate_entries
+                    else {}
+                )
 
                 for future in as_completed(candidate_future_map):
 
@@ -7935,9 +8187,130 @@ class DiscoverSourcesWorker(QThread):
 
                     )
 
+                # Full-sequence ADU calibration, blind crowding/blend vetting, A_eff hot-pixel masking,
+                # and quiet blend-free comparison-pool screening (leave-one-out on real fields!).
+                raw_reference_measurements_by_id: dict[str, list[PhotometryMeasurement]] = {}
+                for per_file_measurements in per_file_reference_measurements.values():
+                    for measurement in per_file_measurements:
+                        raw_reference_measurements_by_id.setdefault(measurement.source_id, []).append(measurement)
+
+                all_measured_by_id: dict[str, list[PhotometryMeasurement]] = {
+                    **raw_reference_measurements_by_id,
+                    **candidate_measurements_by_id,
+                }
+                all_catalog_entries_by_id: dict[str, CatalogStar] = {}
+                for entry in (*reference_stars, *discover_targets):
+                    all_catalog_entries_by_id.setdefault(str(entry.source_id), entry)
+                all_catalog_entries = list(all_catalog_entries_by_id.values())
+                full_calibration = calibrate_field_adu_tiers(
+                    all_measured_by_id,
+                    all_catalog_entries,
+                    pixel_scale_arcsec=pixel_scale_arcsec,
+                    fwhm_pixels=median_fwhm_px,
+                )
+                blended_reasons_by_id: dict[str, list[str]] = {}
+                a_eff_field: float | None = None
+                if has_real_adu_data:
+                    comp_blended_reasons_by_id = detect_blended_stars(
+                        all_catalog_entries,
+                        list(getattr(field_catalog, "gaia_stars", [])),
+                        full_calibration,
+                        aperture_radius_px=median_aperture_radius,
+                        pixel_scale_arcsec=pixel_scale_arcsec,
+                        fwhm_pixels=median_fwhm_px,
+                        for_comparison_pool=True,
+                    )
+                    blended_reasons_by_id = detect_blended_stars(
+                        all_catalog_entries,
+                        list(getattr(field_catalog, "gaia_stars", [])),
+                        full_calibration,
+                        aperture_radius_px=median_aperture_radius,
+                        pixel_scale_arcsec=pixel_scale_arcsec,
+                        fwhm_pixels=median_fwhm_px,
+                        for_comparison_pool=False,
+                    )
+                    blended_id_set = set(comp_blended_reasons_by_id)
+                    cleaned_all_by_id, a_eff_field, hotpix_count = mask_hot_pixel_measurements(
+                        all_measured_by_id,
+                        full_calibration,
+                        blended_id_set,
+                    )
+                    for sid in list(raw_reference_measurements_by_id):
+                        raw_reference_measurements_by_id[sid] = cleaned_all_by_id.get(sid, raw_reference_measurements_by_id[sid])
+                    for sid in list(candidate_measurements_by_id):
+                        candidate_measurements_by_id[sid] = cleaned_all_by_id.get(sid, candidate_measurements_by_id[sid])
+                    if blended_reasons_by_id or hotpix_count:
+                        self._emit_progress(
+                            f"Discover vetting flagged {len(blended_reasons_by_id)} aperture-blended candidate(s) "
+                            f"({len(blended_id_set)} excluded from comparison pool) and masked {hotpix_count} hot-pixel frame sample(s)."
+                        )
+                else:
+                    blended_id_set = set()
+
+                # Expand leave-one-out comparison pool with clean measured Ideal/Possible targets on real fields
+                pool_reference_measurements_by_id: dict[str, list[PhotometryMeasurement]] = {
+                    sid: list(rows) for sid, rows in raw_reference_measurements_by_id.items()
+                }
+                reference_source_magnitudes = {
+                    entry.source_id: float(entry.magnitude)
+                    for entry in reference_stars
+                    if entry.magnitude is not None and math.isfinite(float(entry.magnitude))
+                }
+                if has_real_adu_data and len(discover_targets) >= 10:
+                    for entry in discover_targets:
+                        sid = str(entry.source_id)
+                        if sid in blended_id_set or sid in pool_reference_measurements_by_id:
+                            continue
+                        st = full_calibration.star_stats.get(sid)
+                        if st is not None and st.tier in ("ideal", "possible") and st.saturated_frame_fraction == 0.0:
+                            rows = candidate_measurements_by_id.get(sid, [])
+                            if rows:
+                                pool_reference_measurements_by_id[sid] = [
+                                    replace(row, is_reference=True, is_variable=False) for row in rows
+                                ]
+                                if entry.magnitude is not None and math.isfinite(float(entry.magnitude)):
+                                    reference_source_magnitudes[sid] = float(entry.magnitude)
+
+                quiet_ref_ids = (
+                    screen_quiet_reference_ids(
+                        pool_reference_measurements_by_id,
+                        reference_source_magnitudes,
+                        blended_id_set,
+                    )
+                    if has_real_adu_data
+                    else set(pool_reference_measurements_by_id)
+                )
+                excluded_reference_ids = {
+                    sid for sid in pool_reference_measurements_by_id if sid not in quiet_ref_ids
+                }
+
+                reference_measurements = [
+                    measurement
+                    for sid, rows in pool_reference_measurements_by_id.items()
+                    if sid in quiet_ref_ids
+                    for measurement in rows
+                ]
+                reference_measurement_index = _index_reference_measurements_by_source_and_frame(reference_measurements)
+                reference_candidate_measurements = []
+                for source_rows in reference_measurement_index.values():
+                    representative_row = next(
+                        (
+                            measurement
+                            for measurement in source_rows.values()
+                            if measurement.flux is not None
+                            and measurement.flux > 0
+                            and not measurement.is_saturated
+                            and not measurement.is_near_saturated
+                            and not measurement.excluded_from_analysis
+                        ),
+                        None,
+                    )
+                    if representative_row is not None:
+                        reference_candidate_measurements.append(representative_row)
+
                 self._emit_progress(
 
-                    f"Discover post-measurement evaluation will use {evaluation_worker_count} worker(s) across {len(target_plans)} target star(s)."
+                    f"Discover post-measurement evaluation will use {evaluation_worker_count} worker(s) across {len(target_plans)} target star(s) ({len(reference_candidate_measurements)} clean quiet comparison star(s))."
 
                 )
 
@@ -7970,6 +8343,10 @@ class DiscoverSourcesWorker(QThread):
                         period_method=self._period_method,
 
                         period_convention=self._period_convention,
+
+                        excluded_reference_ids=excluded_reference_ids,
+
+                        max_reference_weight=DISCOVER_MAX_COMP_WEIGHT,
 
                     ): candidate_index
 
@@ -8099,7 +8476,7 @@ class DiscoverSourcesWorker(QThread):
 
                             retained_candidate_count=len(retained_results),
 
-                            reference_star_count=len(reference_stars),
+                            reference_star_count=len(reference_candidate_measurements) or len(reference_stars),
 
                             total_candidate_count=len(target_plans),
 
@@ -8116,6 +8493,74 @@ class DiscoverSourcesWorker(QThread):
                         )
 
                         next_result_index += 1
+
+            # Field-wide Discover V2 scoring: empirical noise floor, meridian-flip handling,
+            # multi-scale time-binned chi2, Lomb-Scargle partial-F, ADU-binned z-normalization,
+            # and blend / pixel-defect flagging & demotion.
+            if retained_results:
+                solved_by_path = {
+                    str(file_result.path): solve_result.solved_field
+                    for file_result, solve_result in measurable_files
+                    if solve_result.solved_field is not None
+                }
+                chrono_keys = [str(file_result.path) for file_result, _ in measurable_files]
+                pa_by_path = extract_frame_position_angles(solved_by_path)
+                flip_sides = detect_meridian_flip_sides(chrono_keys, pa_by_path)
+                v2_metrics_map = score_discover_candidates_v2(
+                    [
+                        (item.entry, item.best_measurements, item.best_series)
+                        for item in retained_results
+                    ],
+                    full_calibration,
+                    blended_reasons_by_id,
+                    frame_flip_sides=flip_sides,
+                    a_eff_field=a_eff_field,
+                    demote_flagged_artifacts=self._demote_flagged_artifacts,
+                )
+                updated_results: list[DiscoverSourceResult] = []
+                for item in retained_results:
+                    m_key = (str(item.entry.source_id), item.best_series.filter_name)
+                    v2 = v2_metrics_map.get(m_key)
+                    if v2 is None:
+                        updated_results.append(item)
+                        continue
+                    metadata = dict(item.entry.metadata)
+                    if v2.adu_tier != DISCOVER_TIER_UNCLASSIFIED:
+                        metadata["discover_adu_tier"] = v2.adu_tier
+                        metadata["discover_adu_tier_label"] = DISCOVER_TIER_LABELS.get(v2.adu_tier, v2.adu_tier)
+                    metadata["discover_is_blended"] = v2.is_blended
+                    metadata["discover_is_cosmetic_defect"] = v2.is_cosmetic_defect
+                    metadata["discover_artifact_flags"] = list(v2.artifact_flags)
+                    metadata["discover_raw_v2_score"] = v2.raw_v2_score
+                    if v2.ls_period_days is not None:
+                        metadata["discover_ls_period_days"] = v2.ls_period_days
+                    if v2.composite_z is not None:
+                        metadata["discover_v2_z"] = v2.composite_z
+                    updated_entry = replace(item.entry, metadata=metadata)
+                    merged_metrics = dict(item.best_series.variability_metrics)
+                    merged_metrics["discover_v2_score"] = v2.v2_score
+                    merged_metrics["discover_raw_v2_score"] = v2.raw_v2_score
+                    if v2.binned_chi2 is not None:
+                        merged_metrics["discover_binned_chi2"] = v2.binned_chi2
+                    if v2.binned_rms is not None:
+                        merged_metrics["discover_binned_rms"] = v2.binned_rms
+                    if v2.ls_partial_f is not None:
+                        merged_metrics["discover_ls_partial_f"] = v2.ls_partial_f
+                    if v2.ls_period_days is not None:
+                        merged_metrics["discover_ls_period_days"] = v2.ls_period_days
+                    if v2.effective_point_noise is not None:
+                        merged_metrics["discover_effective_point_noise"] = v2.effective_point_noise
+                    if v2.composite_z is not None:
+                        merged_metrics["discover_v2_z"] = v2.composite_z
+                    updated_series = replace(
+                        item.best_series,
+                        candidate_score=v2.v2_score,
+                        variability_metrics=merged_metrics,
+                    )
+                    updated_results.append(
+                        replace(item, entry=updated_entry, best_series=updated_series)
+                    )
+                retained_results = updated_results
 
             retained_results.sort(key=lambda item: (-item.best_series.candidate_score, item.entry.name.lower(), item.entry.source_id))
 
@@ -8137,7 +8582,7 @@ class DiscoverSourcesWorker(QThread):
 
                 retained_candidate_count=len(retained_results),
 
-                reference_star_count=len(reference_stars) if 'reference_stars' in locals() else 0,
+                reference_star_count=len(reference_candidate_measurements) if 'reference_candidate_measurements' in locals() and reference_candidate_measurements else (len(reference_stars) if 'reference_stars' in locals() else 0),
 
                 total_candidate_count=len(target_plans) if 'target_plans' in locals() else 0,
 

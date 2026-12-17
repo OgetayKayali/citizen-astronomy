@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 from astropy.io import fits
+from astropy.time import Time, TimeDelta
 
 from photometry_app.core.image_io import is_raw_camera_image_path, read_header, read_image_data
 
@@ -101,6 +102,8 @@ def _exposure(header, profile):
 
 
 def normalized_start(header, profile, exposure):
+    if str(header.get("TREFPOS", "TOPOCENTER")).strip().upper() not in {"TOPOCENTER", "TOPOCENTRIC"}:
+        raise ValueError("OSC preparation requires observer-frame timestamps.")
     if str(header.get("TIMESYS", "UTC")).strip().upper() not in {"UTC", "LOCAL", ""}:
         raise ValueError("OSC timestamps must use UTC or local civil time; convert other TIMESYS scales before preparation.")
     text = str(header.get("DATE-OBS", "")).strip()
@@ -109,7 +112,7 @@ def normalized_start(header, profile, exposure):
     except ValueError:
         raise ValueError("A valid DATE-OBS is required for OSC science frames.") from None
     if stamp.tzinfo is None:
-        name = profile.timestamp_timezone
+        name = "UTC" if str(header.get("TIMESYS", "")).strip().upper() == "UTC" else profile.timestamp_timezone
         offset = re.fullmatch(r"UTC([+-])(\d{2}):(\d{2})", name)
         if offset:
             hours, minutes = int(offset[2]), int(offset[3])
@@ -128,7 +131,7 @@ def normalized_start(header, profile, exposure):
     fractions = {"start": 0., "mid": .5, "end": 1.}
     if profile.timestamp_reference not in fractions:
         raise ValueError("Timestamp reference must be start, mid, or end.")
-    return stamp - timedelta(seconds=fractions[profile.timestamp_reference] * exposure)
+    return (Time(stamp) - TimeDelta(fractions[profile.timestamp_reference] * exposure, format="sec")).to_datetime(timezone=timezone.utc)
 
 
 def read_mosaic(path: Path, profile: OscCameraProfile):
@@ -454,13 +457,14 @@ def prepare_osc_sequence(request: OscPreparationRequest, *, progress=lambda text
                 header["EGAIN"], header["RDNOISE"], header["OSCSAT"] = gain, rn, limit
             header["DATE-RAW"] = str(header.get("DATE-OBS", ""))
             header["DATE-OBS"] = start.isoformat().replace("+00:00", "Z")
-            header["DATE-AVG"] = (start + timedelta(seconds=exposure / 2)).isoformat().replace("+00:00", "Z")
-            header["DATE-END"] = (start + timedelta(seconds=exposure)).isoformat().replace("+00:00", "Z")
+            instant = Time(start, precision=6)
+            header["DATE-AVG"] = (instant + TimeDelta(exposure / 2, format="sec")).isot + "Z"
+            header["DATE-END"] = (instant + TimeDelta(exposure, format="sec")).isot + "Z"
             if "DATE-BEG" in header:
                 header["DATE-BEG"] = header["DATE-OBS"]
             # Remove contradictory legacy time fields instead of leaving a
             # local/end JD alongside a UTC/start DATE-OBS.
-            for time_key in ("JD", "MJD", "JD-OBS", "MJD-OBS", "MJD-AVG", "MJD-END", "TIME-OBS", "UTSTART", "UTEND"):
+            for time_key in ("JD", "MJD", "JD-OBS", "MJD-OBS", "MJD-BEG", "MJD-AVG", "MJD-END", "TIME-OBS", "UT-OBS", "UTSTART", "UTEND"):
                 header.remove(time_key, ignore_missing=True, remove_all=True)
             header["TIMESYS"] = "UTC"
             header["EXPTIME"] = exposure

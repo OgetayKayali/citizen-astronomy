@@ -3051,6 +3051,9 @@ def _skybot_query_payload(
 
         "-ep": str(epoch.jd),
 
+        # Current SkyBoT ignores the legacy -loc parameter and otherwise
+        # silently falls back to geocentric positions (MPC code 500).
+        "-observer": location,
         "-loc": location,
 
         "-filter": float(max(0.0, position_error_arcsec)),

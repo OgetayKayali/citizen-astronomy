@@ -35,10 +35,15 @@ from photometry_app.core.sky_atlas import (
     normalize_sky_atlas_deep_sky_catalogs,
     search_sky_atlas_objects,
 )
+from photometry_app.core.service_mirrors import reset_service_mirrors
 from photometry_app.ui.sky_atlas_settings_dialog import SkyAtlasDisplaySettings, SkyAtlasSettingsDialog
 
 
 class SkyAtlasCatalogCacheTest(unittest.TestCase):
+    def setUp(self) -> None:
+        reset_service_mirrors()
+        self.addCleanup(reset_service_mirrors)
+
     def test_first_run_retries_hipparcos_mirror_and_reopens_offline(self) -> None:
         table = Table({"HIP": [12345], "RAICRS": [20.0], "DEICRS": [4.0], "Vmag": [5.0]})
         with tempfile.TemporaryDirectory() as directory, patch("photometry_app.core.sky_atlas.Vizier") as clients:
@@ -55,7 +60,7 @@ class SkyAtlasCatalogCacheTest(unittest.TestCase):
     def test_failed_first_run_reports_mirror_errors_without_caching_an_empty_catalog(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch("photometry_app.core.sky_atlas.Vizier") as clients:
             root = Path(directory)
-            clients.return_value.query_constraints.side_effect = [requests.HTTPError("404"), []]
+            clients.return_value.query_constraints.side_effect = [requests.HTTPError("404"), [], []]
             with self.assertRaisesRegex(SkyAtlasStarCatalogError, "Hipparcos.*404.*empty response"):
                 load_sky_atlas_objects(root, download_if_missing=True, enabled_deep_sky_catalogs=set())
             self.assertFalse(list((root / "sky-atlas").glob("hipparcos*.json")))

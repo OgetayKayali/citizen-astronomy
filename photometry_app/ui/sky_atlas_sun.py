@@ -260,12 +260,19 @@ class SolarRenderer:
             tuple(round(v, 3) for v in direction),
             round(light.sky * 255),
             round(landscape_exposure, 3),
+            bool(scene.show_ground),
         )
         if key != self._moon_key:
             up, cosine = _sky_angles(scene, direction, w, h)
             # Broad molecular scattering and a narrower aerosol lobe. Evaluate
             # in sky coordinates so illumination persists when the Moon is offscreen.
-            horizon = np.exp(np.float32(-4.0) * np.maximum(np.float32(0.0), up))
+            # When the horizon is hidden, omit the horizon-thickening band so the
+            # lower hemisphere matches the upper hemisphere continuously.
+            horizon = (
+                np.exp(np.float32(-4.0) * np.maximum(np.float32(0.0), up))
+                if scene.show_ground
+                else np.float32(0.0)
+            )
             scatter = (
                 np.float32(0.42)
                 + np.float32(0.18) * (cosine * cosine)
@@ -320,7 +327,7 @@ class SolarRenderer:
         w = max(24,min(180,round(rect.width()/7)))
         h = max(20,min(125,round(rect.height()/7)))
         key = (w,h,scene.field_width_deg,scene.field_height_deg,scene.camera_forward,scene.camera_up,
-               tuple(round(v,4) for v in sun.direction),round(light.night_fraction,4))
+               tuple(round(v,4) for v in sun.direction),round(light.night_fraction,4),bool(scene.show_ground))
         if key != self._sky_key:
             z,cosine = _sky_angles(scene, sun.direction, w, h)
             # Reduce the surrounding sky exposure when framing the resolved
@@ -328,7 +335,8 @@ class SolarRenderer:
             separation = math.acos(np.clip(np.dot(scene.camera_forward, sun.direction), -1., 1.))
             framing = math.exp(-.5*(separation/math.radians(scene.field_width_deg))**2)
             gain = 2**(-8.*surface_exposure(scene.field_width_deg)*framing)
-            rgb = daylight_rgb(z,cosine,sun.altitude,light,gain)
+            effective_up = z if scene.show_ground else np.full_like(z, np.float32(0.5))
+            rgb = daylight_rgb(effective_up,cosine,sun.altitude,light,gain)
             self._sky = _rgb_array_to_rgba_qimage(rgb, w, h)
             self._sky_key = key
         painter.save()

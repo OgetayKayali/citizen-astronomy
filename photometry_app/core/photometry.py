@@ -3,6 +3,7 @@ from __future__ import annotations
 
 
 from dataclasses import dataclass
+from hashlib import blake2b
 
 import math
 
@@ -34,7 +35,10 @@ from photometry_app.core.models import (
 
     ManualSourceRole,
 
+    ASSUMED_GAIN_FLAG,
+    INSUFFICIENT_SKY_FLAG,
     NEAR_SATURATION_FRACTION,
+    UNAVAILABLE_APERTURE_ERROR,
 
     PhotometryApertureMode,
 
@@ -44,7 +48,7 @@ from photometry_app.core.models import (
 
 )
 
-from photometry_app.core.settings import AppSettings
+from photometry_app.core.settings import AppSettings, DEFAULT_MINIMUM_SKY_PIXELS
 
 
 
@@ -230,8 +234,6 @@ def measure_targets(
 
             wcs = WCS(header)
 
-            _, background_median, background_std = sigma_clipped_stats(data, sigma=3.0)
-
             sigma_clip = SigmaClip(sigma=3.0)
 
             saturation_threshold = _resolve_saturation_threshold(source_header, data, source_path)
@@ -239,10 +241,6 @@ def measure_targets(
         else:
 
             wcs = WCS(header)
-
-            background_median = 0.0
-
-            background_std = 0.0
 
             sigma_clip = SigmaClip(sigma=3.0)
 
@@ -258,9 +256,7 @@ def measure_targets(
 
         wcs = frame_context.wcs
 
-        background_median = float(frame_context.background_median)
 
-        background_std = float(frame_context.background_std)
 
         sigma_clip = frame_context.sigma_clip
 
@@ -276,13 +272,17 @@ def measure_targets(
 
         ] if variable_stars else []
 
+    defects = _read_detector_mask(source_path, data.shape)
+    if defects is not None:
+        data = np.where(defects, np.nan, data)
     osc_variance, osc_saturation = _osc_science_planes(source_path, source_header, data.shape)
-    osc_sky_mask = (~np.isfinite(data) | (osc_saturation >= .95)) if osc_saturation is not None else None
+    osc_sky_mask = (~np.isfinite(osc_variance) | ~np.isfinite(osc_saturation) | (osc_saturation >= .95)) if osc_saturation is not None else None
     if osc_saturation is not None:
         saturation_threshold = 1.0
 
 
 
+    minimum_sky_pixels = settings.minimum_sky_pixels if settings is not None else DEFAULT_MINIMUM_SKY_PIXELS
     fixed_aperture_radius = max(1.0, float(aperture_radius))
 
     fixed_annulus_inner_radius = max(fixed_aperture_radius + 0.5, float(annulus_inner_radius))
@@ -394,7 +394,7 @@ def measure_targets(
         annulus_stats = ApertureStats(data, annulus, sigma_clip=sigma_clip,
                                      mask=osc_sky_mask)
 
-        local_background = float(annulus_stats.median[0]) if np.isfinite(annulus_stats.median[0]) else float(background_median)
+        local_background = _retained_sky_median(annulus_stats, minimum_sky_pixels, flags)
 
         local_background_scatter = _coerce_stat_value(annulus_stats.std[0])
 
@@ -425,13 +425,21 @@ def measure_targets(
 
 
 
+        weights, samples = _aperture_pixels(aperture, data)
+        missing_source = np.any((weights > 0) & ~np.isfinite(samples))
+        if missing_source:
+            flags.append("Invalid source pixels in aperture; measurement excluded.")
+        if defects is not None:
+            centers, masked = _aperture_pixels(annulus, defects, "center")
+            if np.any((centers > 0) & masked):
+                flags.append("Detector mask excludes pixels from the sky annulus.")
         phot_table = aperture_photometry(data, aperture)
         if osc_variance is not None and _osc_invalid_aperture(data, osc_variance, aperture):
             flags.append("Invalid OSC samples in aperture; measurement excluded.")
 
         aperture_sum = float(phot_table["aperture_sum"][0])
 
-        background_corrected_flux = aperture_sum - local_background * aperture.area
+        background_corrected_flux = None if local_background is None or missing_source else aperture_sum - local_background * aperture.area
 
 
 
@@ -441,13 +449,10 @@ def measure_targets(
 
         snr = None
 
-        if background_corrected_flux > 0:
+        if background_corrected_flux is not None and background_corrected_flux > 0:
 
-            flux_error = _estimate_flux_error(background_corrected_flux, aperture.area, annulus.area, annulus_stats.std[0], background_std, source_header.get("EGAIN"))
-            if osc_variance is not None:
-                flux_error = _osc_flux_error(osc_variance, data, aperture, annulus, osc_saturation)
-                if flux_error is None:
-                    flags.append("OSC uncertainty unavailable: invalid aperture or insufficient clean sky samples.")
+            flux_error = _measurement_flux_error(data, aperture, annulus, annulus_stats, source_header.get("EGAIN"),
+                                                 osc_variance, osc_saturation, flags)
 
             instrumental_magnitude = -2.5 * math.log10(background_corrected_flux)
 
@@ -455,7 +460,7 @@ def measure_targets(
 
                 snr = background_corrected_flux / flux_error
 
-        else:
+        elif background_corrected_flux is not None:
 
             flags.append("Non-positive background-subtracted flux.")
 
@@ -580,6 +585,7 @@ def measure_manual_sources(
     saturation_filter_enabled: bool = True,
 
     catalog_by_source_id: dict[str, CatalogStar] | None = None,
+    minimum_sky_pixels: int = DEFAULT_MINIMUM_SKY_PIXELS,
 
 ) -> list[PhotometryMeasurement]:
 
@@ -605,14 +611,15 @@ def measure_manual_sources(
 
     wcs = WCS(header)
 
-    _, background_median, background_std = sigma_clipped_stats(data, sigma=3.0)
-
     sigma_clip = SigmaClip(sigma=3.0)
 
     saturation_threshold = _resolve_saturation_threshold(source_header, data, source_path)
 
+    defects = _read_detector_mask(source_path, data.shape)
+    if defects is not None:
+        data = np.where(defects, np.nan, data)
     osc_variance, osc_saturation = _osc_science_planes(source_path, source_header, data.shape)
-    osc_sky_mask = (~np.isfinite(data) | (osc_saturation >= .95)) if osc_saturation is not None else None
+    osc_sky_mask = (~np.isfinite(osc_variance) | ~np.isfinite(osc_saturation) | (osc_saturation >= .95)) if osc_saturation is not None else None
     if osc_saturation is not None:
         saturation_threshold = 1.0
 
@@ -692,7 +699,7 @@ def measure_manual_sources(
         annulus_stats = ApertureStats(data, annulus, sigma_clip=sigma_clip,
                                      mask=osc_sky_mask)
 
-        local_background = float(annulus_stats.median[0]) if np.isfinite(annulus_stats.median[0]) else float(background_median)
+        local_background = _retained_sky_median(annulus_stats, minimum_sky_pixels, flags)
 
         local_background_scatter = _coerce_stat_value(annulus_stats.std[0])
 
@@ -723,13 +730,21 @@ def measure_manual_sources(
 
 
 
+        weights, samples = _aperture_pixels(aperture, data)
+        missing_source = np.any((weights > 0) & ~np.isfinite(samples))
+        if missing_source:
+            flags.append("Invalid source pixels in aperture; measurement excluded.")
+        if defects is not None:
+            centers, masked = _aperture_pixels(annulus, defects, "center")
+            if np.any((centers > 0) & masked):
+                flags.append("Detector mask excludes pixels from the sky annulus.")
         phot_table = aperture_photometry(data, aperture)
         if osc_variance is not None and _osc_invalid_aperture(data, osc_variance, aperture):
             flags.append("Invalid OSC samples in aperture; measurement excluded.")
 
         aperture_sum = float(phot_table["aperture_sum"][0])
 
-        background_corrected_flux = aperture_sum - local_background * aperture.area
+        background_corrected_flux = None if local_background is None or missing_source else aperture_sum - local_background * aperture.area
 
 
 
@@ -739,13 +754,10 @@ def measure_manual_sources(
 
         snr = None
 
-        if background_corrected_flux > 0:
+        if background_corrected_flux is not None and background_corrected_flux > 0:
 
-            flux_error = _estimate_flux_error(background_corrected_flux, aperture.area, annulus.area, annulus_stats.std[0], background_std, source_header.get("EGAIN"))
-            if osc_variance is not None:
-                flux_error = _osc_flux_error(osc_variance, data, aperture, annulus, osc_saturation)
-                if flux_error is None:
-                    flags.append("OSC uncertainty unavailable: invalid aperture or insufficient clean sky samples.")
+            flux_error = _measurement_flux_error(data, aperture, annulus, annulus_stats, source_header.get("EGAIN"),
+                                                 osc_variance, osc_saturation, flags)
 
             instrumental_magnitude = -2.5 * math.log10(background_corrected_flux)
 
@@ -753,7 +765,7 @@ def measure_manual_sources(
 
                 snr = background_corrected_flux / flux_error
 
-        else:
+        elif background_corrected_flux is not None:
 
             flags.append("Non-positive background-subtracted flux.")
 
@@ -1025,6 +1037,20 @@ def _coerce_pixel_coordinates(x: object, y: object) -> tuple[float, float]:
 
 
 
+def _read_detector_mask(path, shape):
+    """Use a detector-aligned FITS BPM image extension; zero denotes good."""
+    if not str(path).lower().endswith((".fit", ".fits", ".fts", ".fit.fz", ".fits.fz")):
+        return None
+    from astropy.io import fits
+    with fits.open(path, memmap=False) as hdus:
+        if "BPM" not in hdus:
+            return None
+        pixels = hdus["BPM"].data
+        if pixels is None or pixels.shape != shape:
+            raise ValueError(f"{path}: BPM extension must match the science plane")
+        return pixels != 0
+
+
 def _osc_science_planes(path, header, shape):
     if not header.get("OSCCHAN"):
         return None, None
@@ -1035,7 +1061,7 @@ def _osc_science_planes(path, header, shape):
     return variance, saturation
 
 
-def _osc_pixels(aperture, array, method="exact"):
+def _aperture_pixels(aperture, array, method="exact"):
     masks = aperture.to_mask(method=method)
     mask = masks[0] if isinstance(masks, list) else masks
     large, small = mask.get_overlap_slices(array.shape)
@@ -1045,19 +1071,19 @@ def _osc_pixels(aperture, array, method="exact"):
 
 
 def _osc_invalid_aperture(data, variance, aperture):
-    weights, pixels = _osc_pixels(aperture, data)
-    _, pixel_variance = _osc_pixels(aperture, variance)
+    weights, pixels = _aperture_pixels(aperture, data)
+    _, pixel_variance = _aperture_pixels(aperture, variance)
     return bool(np.any((weights > 0) & (~np.isfinite(pixels) | ~np.isfinite(pixel_variance))))
 
 
 def _osc_flux_error(variance, data, aperture, annulus, saturation):
-    weights, pixel_variance = _osc_pixels(aperture, variance)
+    weights, pixel_variance = _aperture_pixels(aperture, variance)
     used = weights > 0
     if not np.any(used) or np.any(~np.isfinite(pixel_variance[used])):
         return None
-    sky_weights, sky_data = _osc_pixels(annulus, data, "center")
-    _, sky_var = _osc_pixels(annulus, variance, "center")
-    _, sky_sat = _osc_pixels(annulus, saturation, "center")
+    sky_weights, sky_data = _aperture_pixels(annulus, data, "center")
+    _, sky_var = _aperture_pixels(annulus, variance, "center")
+    _, sky_sat = _aperture_pixels(annulus, saturation, "center")
     sky = (sky_weights > 0) & np.isfinite(sky_data) & np.isfinite(sky_var) & (sky_sat < .95)
     values = sky_data[sky]
     if values.size < 5:
@@ -1074,12 +1100,74 @@ def _osc_flux_error(variance, data, aperture, annulus, saturation):
 
 
 def _osc_saturation_stats(saturation, aperture):
-    weights, pixels = _osc_pixels(aperture, saturation)
+    weights, pixels = _aperture_pixels(aperture, saturation)
     used = pixels[(weights > 0) & np.isfinite(pixels)]
     if not used.size:
         return None, 0, False
     count = int(np.count_nonzero(used >= 1.))
     return float(np.max(used)), count, count > 0
+
+
+def _retained_sky_median(stats, minimum, flags):
+    # The center mask is the one used for the median, including sigma rejection.
+    retained = int(stats.data_cutout[0].count())
+    minimum = max(5, minimum)
+    if retained < minimum:
+        flags.append(f"{INSUFFICIENT_SKY_FLAG}: {retained} pixels retained, {minimum} required.")
+        return None
+    return float(stats.median[0])
+
+
+def _monochrome_flux_error(data, aperture, annulus, background, scatter, electrons_per_adu):
+    """Conditional ADU error of the fixed aperture sum with a clipped-median sky."""
+    if not np.isfinite(background) or not np.isfinite(scatter) or scatter <= 0:
+        return None
+    overlap, patch = _aperture_pixels(aperture, data)
+    used = overlap > 0
+    weights = overlap[used]
+    values = patch[used]
+    if not weights.size or not np.isfinite(values).all():
+        return None
+    ring, patch = _aperture_pixels(annulus, data, "center")
+    sky = np.asarray(patch[(ring > 0) & np.isfinite(patch)], dtype="<f8")
+    if sky.size < 2:
+        return None
+
+    # Sample the finite annulus *before* rejection. Seed from the observed
+    # sample so parallel workers, cache misses and source ordering agree.
+    seed = int.from_bytes(blake2b(sky.tobytes(), digest_size=8).digest(), "little")
+    rng = np.random.default_rng(seed)
+    draws = 399
+    medians = np.empty(draws)
+    batch = max(1, min(draws, 262144 // sky.size))
+    clip = SigmaClip(sigma=3., maxiters=5)
+    for start in range(0, draws, batch):
+        count = min(batch, draws - start)
+        resampled = rng.choice(sky, size=(count, sky.size))
+        medians[start:start + count] = np.nanmedian(clip(resampled, axis=1, masked=False), axis=1)
+    if not np.isfinite(medians).all():
+        return None
+    squared = weights**2
+    shot = max(0., float(squared @ (values - background))) / electrons_per_adu
+    variance = shot + squared.sum() * scatter**2 + weights.sum()**2 * medians.var(ddof=1)
+    return math.sqrt(variance) if np.isfinite(variance) and variance > 0 else None
+
+
+def _measurement_flux_error(data, aperture, annulus, annulus_stats, gain, osc_variance, osc_saturation, flags):
+    if osc_variance is not None:
+        error = _osc_flux_error(osc_variance, data, aperture, annulus, osc_saturation)
+        if error is None:
+            flags.append("OSC uncertainty unavailable: invalid aperture or insufficient clean sky samples.")
+    else:
+        gain = _coerce_stat_value(gain)
+        assumed_gain = gain is None or gain <= 0
+        error = _monochrome_flux_error(data, aperture, annulus, annulus_stats.median[0],
+                                      annulus_stats.std[0], 1.0 if assumed_gain else gain)
+        if error is not None and assumed_gain:
+            flags.append(ASSUMED_GAIN_FLAG)
+        if error is None:
+            flags.append(UNAVAILABLE_APERTURE_ERROR)
+    return error
 
 
 def _estimate_flux_error(
@@ -1510,11 +1598,11 @@ def _centroid_source(data: np.ndarray, x: float, y: float, search_radius: float)
 
 
 
-    _, local_background, _ = sigma_clipped_stats(cutout, sigma=3.0)
-
-    signal = cutout - float(local_background)
-
-    signal[signal < 0] = 0
+    finite = np.isfinite(cutout)
+    if not finite.any():
+        return None
+    _, local_background, _ = sigma_clipped_stats(cutout[finite], sigma=3.0)
+    signal = np.where(finite, np.maximum(cutout - local_background, 0.0), 0.0)
 
     total_signal = float(signal.sum())
 
@@ -1672,6 +1760,7 @@ def _build_measurement(
 
         observation_time=scan_result.metadata.date_obs,
         exposure_seconds=scan_result.metadata.exposure_seconds,
+        recorded_midpoint_utc=scan_result.metadata.exposure_midpoint_utc,
 
         filter_name=scan_result.metadata.filter_name,
 
@@ -1701,6 +1790,8 @@ def _build_measurement(
         auid=star.metadata.get("auid"),
 
         flags=flags,
+        excluded_from_analysis=any(flag.startswith((INSUFFICIENT_SKY_FLAG, "Invalid source pixels")) for flag in flags),
+        exclusion_reasons=[flag for flag in flags if flag.startswith((INSUFFICIENT_SKY_FLAG, "Invalid source pixels"))],
 
         aperture_radius=aperture_radius,
 
@@ -1814,6 +1905,7 @@ def _build_manual_measurement(
 
         observation_time=scan_result.metadata.date_obs,
         exposure_seconds=scan_result.metadata.exposure_seconds,
+        recorded_midpoint_utc=scan_result.metadata.exposure_midpoint_utc,
 
         filter_name=scan_result.metadata.filter_name,
 
@@ -1845,6 +1937,8 @@ def _build_manual_measurement(
         is_check=source.role == ManualSourceRole.CHECK,
 
         flags=flags,
+        excluded_from_analysis=any(flag.startswith((INSUFFICIENT_SKY_FLAG, "Invalid source pixels")) for flag in flags),
+        exclusion_reasons=[flag for flag in flags if flag.startswith((INSUFFICIENT_SKY_FLAG, "Invalid source pixels"))],
 
         comparison_source_ids=list(comparison_source_ids),
 

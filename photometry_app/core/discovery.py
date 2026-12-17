@@ -41,6 +41,7 @@ _DISCOVERY_DETECTOR_MODE_POINT = "point"
 _DISCOVERY_DETECTOR_MODE_HYBRID = "hybrid"
 _DISCOVERY_DETECTOR_MODE_STREAK = "streak"
 _DISCOVERY_DETECTOR_MODES = {
+    "v2",
     _DISCOVERY_DETECTOR_MODE_POINT,
     _DISCOVERY_DETECTOR_MODE_HYBRID,
     _DISCOVERY_DETECTOR_MODE_STREAK,
@@ -71,6 +72,7 @@ _DISCOVERY_TEMP_CACHE_ROOT_NAME = "discover-working-cache"
 _DISCOVERY_CANDIDATE_METHOD_RESIDUAL = "residual"
 _DISCOVERY_CANDIDATE_METHOD_SYNTHETIC_SWEEP = "synthetic_sweep"
 _DISCOVERY_CANDIDATE_METHOD_LABELS = {
+    "v2": "Asteroid/comet discovery v2",
     _DISCOVERY_CANDIDATE_METHOD_RESIDUAL: "Residual",
     _DISCOVERY_CANDIDATE_METHOD_SYNTHETIC_SWEEP: "Sweep",
 }
@@ -772,6 +774,7 @@ def recover_known_moving_objects(
     reference_path: Path | None = None,
     assume_aligned: bool = False,
     max_parallel_workers: int = 0,
+    detector_mode: str = _DISCOVERY_DETECTOR_MODE_POINT,
     progress_callback: Callable[[str], None] | None = None,
     cancel_callback: Callable[[], bool] | None = None,
 ) -> MovingObjectRecoveryResult:
@@ -794,7 +797,8 @@ def recover_known_moving_objects(
         detection_fwhm=_DISCOVERY_DETECTION_FWHM,
         max_residuals_per_frame=_DISCOVERY_MAX_RESIDUALS_PER_FRAME,
         edge_margin_px=_DISCOVERY_EDGE_MARGIN_PX,
-        detector_mode=_DISCOVERY_DETECTOR_MODE_POINT,
+        min_seed_displacement_px=_DISCOVERY_MIN_DISPLACEMENT_PX,
+        detector_mode=_normalize_discovery_detector_mode(detector_mode),
         streak_min_area_px=_DISCOVERY_STREAK_MIN_AREA_PX,
         streak_min_elongation=_DISCOVERY_STREAK_MIN_ELONGATION,
         motion_prior_bias=_DISCOVERY_MOTION_PRIOR_BIAS_BALANCED,
@@ -861,7 +865,9 @@ def _detection_within_estimated_limit(detection: SolarSystemDetection, estimated
 
 
 def _discovery_methods_summary(detector_mode: str) -> str:
-    if detector_mode == _DISCOVERY_DETECTOR_MODE_POINT:
+    if detector_mode == "v2":
+        detector_label = "Asteroid/comet discovery v2 matched filter with multi-baseline linking"
+    elif detector_mode == _DISCOVERY_DETECTOR_MODE_POINT:
         detector_label = "point-source residual detector"
     elif detector_mode == _DISCOVERY_DETECTOR_MODE_STREAK:
         detector_label = "streak residual detector"
@@ -1082,7 +1088,11 @@ def _search_moving_candidates(
     _raise_if_cancelled(cancel_callback, cancellation_message)
     _emit_progress(progress_callback, "Linking residual detections into motion-consistent candidates.")
     link_start = time.perf_counter()
-    candidates = _link_moving_candidates(
+    linker = _link_moving_candidates
+    if detector_mode == "v2":
+        from photometry_app.core.discovery_v2 import link
+        linker = link
+    candidates = linker(
         residual_detections_by_frame,
         frame_times=frame_times,
         pixel_scale_arcsec_per_pixel=pixel_scale_arcsec_per_pixel,
@@ -2212,6 +2222,7 @@ def _scan_single_frame_for_residuals(
 ) -> tuple[int, list[_ResidualDetection]]:
     residual_detections = _detect_residual_sources(
         aligned_frame - background_model,
+        template=background_model if detector_mode == "v2" else None,
         source_path=frame_path,
         observation_time=observation_time,
         frame_index=frame_index,
@@ -2443,6 +2454,7 @@ def _known_positions_by_frame(
 def _detect_residual_sources(
     residual_image: np.ndarray,
     *,
+    template: np.ndarray | None = None,
     source_path: Path,
     observation_time: datetime,
     frame_index: int,
@@ -2458,6 +2470,17 @@ def _detect_residual_sources(
     streak_min_area_px: int = _DISCOVERY_STREAK_MIN_AREA_PX,
     streak_min_elongation: float = _DISCOVERY_STREAK_MIN_ELONGATION,
 ) -> list[_ResidualDetection]:
+    if detector_mode == "v2":
+        from photometry_app.core.discovery_v2 import matched_peaks
+        peaks = matched_peaks(
+            residual_image, fwhm=detection_fwhm, threshold=detection_sigma,
+            margin=edge_margin_px, limit=max_residuals_per_frame, excluded=excluded_positions,
+            min_snr=residual_min_snr, max_snr=residual_max_snr, template=template,
+        )
+        return [
+            _ResidualDetection(i, frame_index, source_path, observation_time, x, y, peak, snr)
+            for i, (x, y, peak, snr) in enumerate(peaks, start=next_detection_id)
+        ]
     _, background_median, background_std = sigma_clipped_stats(residual_image, sigma=3.0, maxiters=5)
     if not np.isfinite(background_std) or background_std <= 0:
         return []

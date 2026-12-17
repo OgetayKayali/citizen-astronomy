@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
 
 
@@ -122,6 +122,16 @@ from photometry_app.core.distance_map_clusters import DistanceMapClusterSettings
 from photometry_app.core.distance_map_display import DistanceMapDisplayOptions, coerce_distance_map_display_options
 from photometry_app.core.calibration import CalibrationPipelineRequest, CalibrationPipelineResult
 from photometry_app.core.discovery import *
+from photometry_app.core.variable_discovery import (
+    DISCOVER_DEFAULT_TIERS,
+    DISCOVER_TIER_EXTREME,
+    DISCOVER_TIER_IDEAL,
+    DISCOVER_TIER_LABELS,
+    DISCOVER_TIER_POSSIBLE,
+    calibrate_field_adu_tiers,
+    format_adu_calibration_summary,
+    preview_frame_adu_calibration,
+)
 from photometry_app.core.exporters import (
     export_annotated_images,
     export_light_curve_plot,
@@ -172,6 +182,11 @@ from photometry_app.core.pipeline import (
 )
 from photometry_app.core.plotting import *
 from photometry_app.core.scanner import *
+from photometry_app.core.service_mirrors import (
+    resolve_external_service_url,
+    simbad_web_host,
+    vizier_web_host,
+)
 from photometry_app.core.settings import *
 from photometry_app.core.catalogs import CatalogTargetAtCoordinate
 from photometry_app.core.sky_atlas import *
@@ -311,9 +326,30 @@ from photometry_app.ui.sky_atlas_fov import (
     rotation_deg_from_canvas_point,
 )
 from photometry_app.ui.sky_atlas_time_steps import AtlasTimeSteps
+from photometry_app.core.sky_atlas_object_filters import (
+    ALL_SKY_ATLAS_OBJECT_SUBTYPE_KEYS,
+    ALL_SKY_ATLAS_OBJECT_SUBTYPES_MASK,
+    classify_sky_atlas_object_bit,
+    count_objects_by_subtype,
+    is_object_filter_active,
+    normalize_enabled_object_subtypes,
+    object_subtypes_bitmask,
+    resolved_sky_atlas_object_type_label,
+    sky_atlas_object_filter_summary,
+)
+from photometry_app.core.sky_atlas_planner import plan_tonight_targets
+from photometry_app.ui.sky_atlas_object_filter_panel import SkyAtlasObjectFilterPanel
+from photometry_app.ui.sky_atlas_planner_panel import SkyAtlasPlannerPanel
 from photometry_app.ui.sky_atlas_object_card import ObjectCardScroll, ObjectNightPanel, category_color, object_names
 from photometry_app.ui.sky_atlas_landscape import HorizonLandscape, terrain_covers
-from photometry_app.ui.sky_atlas_deep_sky_images import DEEP_SKY_IMAGES, IMAGE_CATALOGS, DeepSkyImage
+from photometry_app.ui.sky_atlas_deep_sky_images import (
+    DEEP_SKY_IMAGES,
+    IMAGE_CATALOGS,
+    DeepSkyImage,
+    deep_sky_image_for_object,
+    format_deep_sky_image_credit_html,
+    load_deep_sky_image_bytes,
+)
 from photometry_app.core.sky_atlas_sun import TerrainSkylight, lighting as solar_lighting, solar_position, terrain_skylight
 from photometry_app.core.sky_atlas_moonlight import Moonlight, lunar_illumination
 from photometry_app.ui.sky_atlas_sun import SolarRenderer, SolarSurface, lunar_surface_exposure
@@ -1070,6 +1106,12 @@ class _DifferentialDiscoverRunOptions:
     roi_image_path: Path | None = None
 
     search_multiple_comparison_groups: bool = False
+
+    adu_tiers: tuple[str, ...] = DISCOVER_DEFAULT_TIERS
+
+    demote_flagged_artifacts: bool = True
+
+    extend_gaia_for_extreme: bool = True
 
 
 
@@ -3516,14 +3558,14 @@ vec3 compute_horizon_ray() {
 }
 
 void main() {
+    if (u_ground_enabled < 0.5) {
+        gl_FragColor = vec4(u_zenith_glow.rgb * u_zenith_glow.a, u_zenith_glow.a);
+        return;
+    }
     vec3 horizon_ray = compute_horizon_ray();
     float altitude_component = horizon_ray.z;
     if (altitude_component < 0.0) {
-        if (u_ground_enabled >= 0.5) {
-            gl_FragColor = u_ground_rgba;
-        } else {
-            gl_FragColor = vec4(0.0, 0.0, 0.0, 0.0);
-        }
+        gl_FragColor = u_ground_rgba;
         return;
     }
     float altitude_deg = degrees(asin(clamp(altitude_component, 0.0, 1.0)));
@@ -4820,6 +4862,12 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         self._constellation_show_labels = True
 
+        self._enabled_object_subtypes: frozenset[str] = ALL_SKY_ATLAS_OBJECT_SUBTYPE_KEYS
+
+        self._enabled_object_subtypes_mask: int = ALL_SKY_ATLAS_OBJECT_SUBTYPES_MASK
+
+        self._imaged_only_filter: bool = False
+
         self._constellation_line_color = QColor("#dfe7f2")
 
         self._constellation_label_color = QColor("#dfe7f2")
@@ -5471,13 +5519,11 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
                     mag = math.nan
                 if math.isfinite(mag) and mag > max_star_mag:
                     max_star_mag = mag
-            if obj.catalog not in IMAGE_CATALOGS:
-                continue
-            for name in (obj.name, *obj.aliases):
-                asset = DEEP_SKY_IMAGES.get((obj.catalog, name))
-                if asset is not None:
-                    self._deep_sky_image_objects.setdefault(asset, obj)
-                    break
+            asset = deep_sky_image_for_object(obj)
+            if asset is not None:
+                existing = self._deep_sky_image_objects.get(asset)
+                if existing is None or self._magnitude_sort_key(obj.magnitude) < self._magnitude_sort_key(existing.magnitude):
+                    self._deep_sky_image_objects[asset] = obj
         self._base_star_max_mag = max_star_mag
         self._install_star_field()
 
@@ -7238,6 +7284,10 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         self._show_ground = resolved_show_ground
 
         self._clear_rendered_ground_layer_cache()
+        self._atmosphere_image_cache_key = None
+        self._atmosphere_image_cache_value = None
+        self._visible_objects_cache_key = None
+        self._dynamic_gpu_star_cache_key = None
 
         if self.isVisible():
 
@@ -7353,6 +7403,63 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
     def constellation_labels_visible(self) -> bool:
 
         return self._constellation_show_labels
+
+    def enabled_object_subtypes(self) -> frozenset[str]:
+
+        return self._enabled_object_subtypes
+
+    def set_enabled_object_subtypes(self, enabled_subtypes: Iterable[str] | None) -> None:
+
+        normalized = normalize_enabled_object_subtypes(enabled_subtypes)
+        mask = object_subtypes_bitmask(normalized)
+        if normalized == self._enabled_object_subtypes and mask == self._enabled_object_subtypes_mask:
+            return
+        self._enabled_object_subtypes = normalized
+        self._enabled_object_subtypes_mask = mask
+        if (
+            self._hovered_object is not None
+            and self._hovered_object.object_type.casefold() != "star"
+            and not self._is_object_enabled_by_filter(self._hovered_object)
+        ):
+            self._hovered_object = None
+        self._visible_objects_cache_key = None
+        self._cached_overlay_label_key = None
+        self._cached_overlay_label_draw_list = None
+        self._star_hit_grid.clear()
+        self._last_projected_objects = []
+        self.update()
+
+    def imaged_only_filter(self) -> bool:
+
+        return self._imaged_only_filter
+
+    def set_imaged_only_filter(self, enabled: bool) -> None:
+
+        flag = bool(enabled)
+        if flag == self._imaged_only_filter:
+            return
+        self._imaged_only_filter = flag
+        if (
+            self._hovered_object is not None
+            and self._hovered_object.object_type.casefold() != "star"
+            and not self._is_object_enabled_by_filter(self._hovered_object)
+        ):
+            self._hovered_object = None
+        self._visible_objects_cache_key = None
+        self._cached_overlay_label_key = None
+        self._cached_overlay_label_draw_list = None
+        self._star_hit_grid.clear()
+        self._last_projected_objects = []
+        self.update()
+
+    def _is_object_enabled_by_filter(self, sky_object: SkyAtlasObject) -> bool:
+
+        if self._imaged_only_filter and deep_sky_image_for_object(sky_object) is None:
+            return False
+        mask = self._enabled_object_subtypes_mask
+        if mask == ALL_SKY_ATLAS_OBJECT_SUBTYPES_MASK:
+            return True
+        return bool(classify_sky_atlas_object_bit(sky_object) & mask)
 
     def set_constellation_line_width(self, width_px: float) -> None:
 
@@ -8332,6 +8439,25 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         return tuple(self._custom_sky_overlay_entries)
 
+    def _deep_sky_image_visibility_alpha(self, sky_object: SkyAtlasObject) -> float:
+        if sky_object.magnitude is None:
+            return self._unmeasured_object_visibility(sky_object)
+        # Bundled photographic deep-sky cutouts extend down to mag ~10.7; give zoomed-in
+        # photographic textures a deeper magnitude floor so fainter DESI galaxies render
+        # clearly at CAst's default mag 10.0 marker limit while preserving wide-field fade,
+        # Bortle skyglow loss, moonlight, and daylight attenuation.
+        base_limit = max(float(self._object_magnitude_limit), 11.6)
+        fov_limit = self._interpolated_magnitude_limit(
+            base_limit, max(1.0, base_limit - 5.5), exponent=0.9
+        )
+        limit = (
+            min(base_limit, fov_limit - 2.2 * self._skyglow_magnitude_loss())
+            - 1.6 * self._sunlight.magnitude_loss
+        )
+        fade_window = 0.7
+        raw_alpha = (limit + fade_window - float(sky_object.magnitude)) / (fade_window * 2.0)
+        return self._smoothstep(max(0.0, min(1.0, raw_alpha)))
+
     def _draw_deep_sky_images(self, painter: QPainter, scene: _SkyViewRenderScene) -> None:
         for asset, obj in self._deep_sky_image_objects.items():
             self._draw_deep_sky_image(painter, scene, obj, asset)
@@ -8340,7 +8466,12 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
                             obj: SkyAtlasObject, asset: DeepSkyImage) -> None:
         # Reduce extended photographic detail as the field of view widens.
         zoom = min(1.0, 15.0 / scene.field_width_deg)
-        opacity = zoom * self._visibility_alpha(obj) * self._sunlight.night_fraction
+        selected_matches_asset = (
+            self._selected_object is not None
+            and deep_sky_image_for_object(self._selected_object) is asset
+        )
+        vis_alpha = 1.0 if selected_matches_asset else self._deep_sky_image_visibility_alpha(obj)
+        opacity = zoom * vis_alpha * self._sunlight.night_fraction
         opacity *= 10 ** (-0.4 * max(0.0, self._skyglow_magnitude_loss()))
         if opacity < 0.004:
             return
@@ -8358,8 +8489,13 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             return
         image = self._deep_sky_textures.get(asset.filename)
         if image is None:
-            path = Path(__file__).resolve().parents[1] / "data" / asset.filename
-            image = QImage(str(path)).convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+            if asset.archive:
+                raw_bytes = load_deep_sky_image_bytes(asset)
+                loaded = QImage.fromData(raw_bytes) if raw_bytes else QImage()
+            else:
+                path = Path(__file__).resolve().parents[1] / "data" / asset.filename
+                loaded = QImage(str(path))
+            image = loaded.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
             self._deep_sky_textures[asset.filename] = image
         if image.isNull():
             return
@@ -11141,6 +11277,19 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
                     has_mag = has_mag[rough_mask]
                     is_star = is_star[rough_mask]
 
+            enabled_object_mask = self._enabled_object_subtypes_mask
+            imaged_only = self._imaged_only_filter
+            if cand_idx.size > 0 and (enabled_object_mask != ALL_SKY_ATLAS_OBJECT_SUBTYPES_MASK or imaged_only):
+                keep_filter = is_star | ((table.subtype_bits[cand_idx] & enabled_object_mask) != 0)
+                if imaged_only:
+                    keep_filter = keep_filter & (is_star | table.has_photo[cand_idx])
+                if not np.all(keep_filter):
+                    cand_idx = cand_idx[keep_filter]
+                    vecs = vecs[keep_filter]
+                    mags = mags[keep_filter]
+                    has_mag = has_mag[keep_filter]
+                    is_star = is_star[keep_filter]
+
             if cand_idx.size > 0:
                 # Vectorized visibility alpha matching _visibility_alpha_for_magnitude_with_frame_state.
                 alphas = np.zeros(cand_idx.size, dtype=np.float64)
@@ -11397,6 +11546,14 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
             is_selected = sky_object == self._selected_object
 
+            if (
+                not is_selected
+                and sky_object.object_type.casefold() != "star"
+                and not self._is_object_enabled_by_filter(sky_object)
+            ):
+
+                continue
+
             is_magnitude_less_non_star = sky_object.object_type.casefold() != "star" and sky_object.magnitude is None
 
             if magnitude > frame_state.magnitude_scan_cutoff and not is_selected and not is_magnitude_less_non_star:
@@ -11635,6 +11792,8 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             bool(self._show_ground),
             id(self._selected_object),
             self._static_gpu_star_projection_active(),
+            int(self._enabled_object_subtypes_mask),
+            bool(self._imaged_only_filter),
         )
 
     def _sky_view_collect_frame_state(self, rect: QRectF) -> _SkyViewCollectFrameState:
@@ -12435,6 +12594,8 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             round(float(rect.height()), 1),
             id(self._selected_object) if self._selected_object is not None else 0,
             id(self._hovered_object) if self._hovered_object is not None else 0,
+            int(self._enabled_object_subtypes_mask),
+            bool(self._imaged_only_filter),
             len(rich_objects),
             int(
                 round(
@@ -16107,11 +16268,11 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
     def _atmospheric_extinction_alpha(self, altitude_deg: float) -> float:
 
-        if not self._atmosphere_enabled:
+        if not self._atmosphere_enabled or not self._show_ground:
             return 1.0
         if altitude_deg <= -4.0:
 
-            return 0.0 if self._show_ground else 0.16
+            return 0.0
 
         clamped_altitude_deg = max(0.2, min(89.9, float(altitude_deg)))
 
@@ -21979,46 +22140,54 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         numpy_start = perf_counter() if detail is not None else 0.0
 
-        x_values = np.linspace(rect.left(), rect.right(), image_width, endpoint=False, dtype=np.float32) + np.float32(rect.width() / (2.0 * image_width))
-
-        y_values = np.linspace(rect.top(), rect.bottom(), image_height, endpoint=False, dtype=np.float32) + np.float32(rect.height() / (2.0 * image_height))
-
-        x_rad = (((x_values - np.float32(rect.center().x())) / np.float32(rect.width() / 2.0)) * np.float32(half_width_rad))[np.newaxis, :]
-
-        y_rad = (((np.float32(rect.center().y()) - y_values) / np.float32(rect.height() / 2.0)) * np.float32(half_height_rad))[:, np.newaxis]
-
-        angular_distance = np.hypot(x_rad, y_rad).astype(np.float32)
-
-        sin_over_distance = np.divide(
-
-            np.sin(angular_distance),
-
-            angular_distance,
-
-            out=np.ones_like(angular_distance, dtype=np.float32),
-
-            where=angular_distance > np.float32(1.0e-6),
-
-        )
-
-        altitude_component = (
-
-            np.float32(forward_vector[2]) * np.cos(angular_distance)
-
-            + ((np.float32(right_vector[2]) * x_rad) + (np.float32(up_vector[2]) * y_rad)) * sin_over_distance
-
-        )
-
-        sky_mask = altitude_component > np.float32(0.0)
-
-        altitude_deg = np.degrees(np.arcsin(np.clip(altitude_component, np.float32(0.0), np.float32(1.0)))).astype(np.float32)
-
         horizon, zenith = np.asarray(self._skyglow_colors(), dtype=np.float32) * 255.0
-        weight = np.exp(-altitude_deg / 16.0)
-        rgba = np.empty((*weight.shape, 4), dtype=np.uint8)
-        for channel in range(4):
-            rgba[..., channel] = np.rint(zenith[channel] + (horizon[channel] - zenith[channel]) * weight)
-        rgba[..., 3] *= sky_mask
+
+        if not self._show_ground:
+
+            rgba = np.empty((image_height, image_width, 4), dtype=np.uint8)
+            rgba[..., :] = np.rint(zenith).astype(np.uint8)
+
+        else:
+
+            x_values = np.linspace(rect.left(), rect.right(), image_width, endpoint=False, dtype=np.float32) + np.float32(rect.width() / (2.0 * image_width))
+
+            y_values = np.linspace(rect.top(), rect.bottom(), image_height, endpoint=False, dtype=np.float32) + np.float32(rect.height() / (2.0 * image_height))
+
+            x_rad = (((x_values - np.float32(rect.center().x())) / np.float32(rect.width() / 2.0)) * np.float32(half_width_rad))[np.newaxis, :]
+
+            y_rad = (((np.float32(rect.center().y()) - y_values) / np.float32(rect.height() / 2.0)) * np.float32(half_height_rad))[:, np.newaxis]
+
+            angular_distance = np.hypot(x_rad, y_rad).astype(np.float32)
+
+            sin_over_distance = np.divide(
+
+                np.sin(angular_distance),
+
+                angular_distance,
+
+                out=np.ones_like(angular_distance, dtype=np.float32),
+
+                where=angular_distance > np.float32(1.0e-6),
+
+            )
+
+            altitude_component = (
+
+                np.float32(forward_vector[2]) * np.cos(angular_distance)
+
+                + ((np.float32(right_vector[2]) * x_rad) + (np.float32(up_vector[2]) * y_rad)) * sin_over_distance
+
+            )
+
+            sky_mask = altitude_component > np.float32(0.0)
+
+            altitude_deg = np.degrees(np.arcsin(np.clip(altitude_component, np.float32(0.0), np.float32(1.0)))).astype(np.float32)
+
+            weight = np.exp(-altitude_deg / 16.0)
+            rgba = np.empty((*weight.shape, 4), dtype=np.uint8)
+            for channel in range(4):
+                rgba[..., channel] = np.rint(zenith[channel] + (horizon[channel] - zenith[channel]) * weight)
+            rgba[..., 3] *= sky_mask
 
         if detail is not None:
 
@@ -22044,6 +22213,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         return (
             self._atmosphere_enabled,
+            self._show_ground,
             self._bortle_class,
             round(self._sunlight.night_fraction, 3),
 
@@ -24883,6 +25053,10 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         if sky_object == self._selected_object:
 
             return True
+
+        if not self._is_object_enabled_by_filter(sky_object):
+
+            return False
 
         magnitude = self._magnitude_sort_key(sky_object.magnitude)
 
@@ -30210,9 +30384,9 @@ class MainWindow(QMainWindow):
 
         self._light_curve_x_axis_selector = QComboBox()
 
-        self._light_curve_x_axis_selector.addItem("Date/Time", "datetime")
+        self._light_curve_x_axis_selector.addItem("Exposure midpoint (UTC)", "datetime")
 
-        self._light_curve_x_axis_selector.addItem("Julian Date (JD)", "jd")
+        self._light_curve_x_axis_selector.addItem("Exposure midpoint (JD UTC)", "jd")
 
         self._light_curve_x_axis_selector.addItem("Phase", "phase")
 
@@ -32012,6 +32186,12 @@ class MainWindow(QMainWindow):
         self._discover_roi_image_path: Path | None = None
 
         self._discover_search_multiple_comparison_groups = False
+
+        self._discover_adu_tiers: tuple[str, ...] = DISCOVER_DEFAULT_TIERS
+
+        self._discover_demote_flagged_artifacts = True
+
+        self._discover_extend_gaia_for_extreme = True
 
         self._discover_pending_view_refresh = False
 
@@ -39267,6 +39447,8 @@ class MainWindow(QMainWindow):
             self._handle_sky_view_star_renderer_compatibility_activated
         )
 
+        self._sky_view_tonight_menu = self._create_sky_view_tonight_menu(panel)
+        self._sky_view_objects_menu = self._create_sky_view_objects_menu(panel)
         self._sky_view_fov_menu = self._create_sky_view_fov_menu(panel)
         self._sky_view_screenshot_menu = self._create_sky_view_screenshot_menu(panel)
         self._sky_view_last_screenshot_dir: Path | None = None
@@ -39280,6 +39462,18 @@ class MainWindow(QMainWindow):
         self._sky_view_right_track_button.setEnabled(False)
         self._sky_view_right_track_button.setToolTip("Track selected object (Space) — select an object first")
         self._sky_view_right_track_button.clicked.connect(self._toggle_sky_view_tracking_from_toolbar)
+
+        self._sky_view_tonight_button = QToolButton(right_toolbar)
+        self._sky_view_tonight_button.setObjectName("skyToolbarTonight")
+        self._sky_view_tonight_button.setToolTip("Tonight's Best Targets · Ranked observing & imaging planner")
+        self._sky_view_tonight_button.clicked.connect(self._show_sky_view_tonight_popup)
+
+        self._sky_view_objects_button = QToolButton(right_toolbar)
+        self._sky_view_objects_button.setObjectName("skyToolbarObjects")
+        self._sky_view_objects_button.setCheckable(True)
+        self._sky_view_objects_button.setChecked(False)
+        self._sky_view_objects_button.setToolTip("Objects · Filter object markers and labels by type")
+        self._sky_view_objects_button.clicked.connect(self._show_sky_view_objects_popup)
 
         self._sky_view_fov_button = QToolButton(right_toolbar)
         self._sky_view_fov_button.setObjectName("skyToolbarFov")
@@ -39296,6 +39490,8 @@ class MainWindow(QMainWindow):
         right_toolbar.set_commands(
             (
                 (self._sky_view_right_track_button, "Track"),
+                (self._sky_view_tonight_button, "Tonight"),
+                (self._sky_view_objects_button, "Objects"),
                 (self._sky_view_fov_button, "FOV"),
                 (self._sky_view_screenshot_button, "Screenshot"),
             ),
@@ -39503,6 +39699,7 @@ class MainWindow(QMainWindow):
             #skyObjectContent QLabel#nightEvents { color: #d2e6ef; font-size: 14px; }
             #skyObjectContent QLabel#nightHeading { color: #e6f3fa; font-size: 15px; font-weight: 600; }
             #skyObjectContent QLabel#nightPeak { color: #f3cc84; font-size: 14px; font-weight: 600; }
+            #skyObjectContent QLabel#skyViewImageCredit { color: #9db2c8; font-size: 12px; }
             #skyObjectContent QFrame#rule { background: #354557; border: none; }
             #skyObjectContent QToolButton#astrobinTarget { color: #d6eaf0; background: #203341;
                 border: 1px solid #455c6b; border-radius: 5px; padding: 3px 9px; }
@@ -39567,9 +39764,10 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._sky_view_night_panel)
         separator()
         self._sky_view_literature_label = QLabel()
-        self._sky_view_literature_label.setOpenExternalLinks(True)
+        self._sky_view_literature_label.setOpenExternalLinks(False)
         self._sky_view_literature_label.setTextFormat(Qt.TextFormat.RichText)
         self._sky_view_literature_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self._sky_view_literature_label.linkActivated.connect(self._open_sky_view_literature_link)
         actions = QHBoxLayout()
         actions.addWidget(self._sky_view_literature_label, 1)
         self._sky_view_astrobin_button = QToolButton()
@@ -39582,6 +39780,18 @@ class MainWindow(QMainWindow):
         self._sky_view_astrobin_button.clicked.connect(self._open_sky_view_selected_object_astrobin_search)
         actions.addWidget(self._sky_view_astrobin_button, alignment=Qt.AlignmentFlag.AlignRight)
         layout.addLayout(actions)
+        self._sky_view_image_credit_rule = QFrame()
+        self._sky_view_image_credit_rule.setObjectName("rule")
+        self._sky_view_image_credit_rule.setFixedHeight(1)
+        layout.addWidget(self._sky_view_image_credit_rule)
+        self._sky_view_image_credit_label = QLabel()
+        self._sky_view_image_credit_label.setObjectName("skyViewImageCredit")
+        self._sky_view_image_credit_label.setWordWrap(True)
+        self._sky_view_image_credit_label.setOpenExternalLinks(False)
+        self._sky_view_image_credit_label.setTextFormat(Qt.TextFormat.RichText)
+        self._sky_view_image_credit_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self._sky_view_image_credit_label.linkActivated.connect(self._open_sky_view_literature_link)
+        layout.addWidget(self._sky_view_image_credit_label)
         layout.addStretch(1)
         self._sync_sky_view_object_panel(None)
         panel.hide()
@@ -39658,6 +39868,15 @@ class MainWindow(QMainWindow):
                 if not self._sky_view_astrobin_button.isHidden():
                     self._sky_view_astrobin_button.hide()
 
+            if hasattr(self, "_sky_view_image_credit_label"):
+                if self._sky_view_image_credit_label.text():
+                    self._sky_view_image_credit_label.clear()
+                if not self._sky_view_image_credit_label.isHidden():
+                    self._sky_view_image_credit_label.hide()
+            if hasattr(self, "_sky_view_image_credit_rule"):
+                if not self._sky_view_image_credit_rule.isHidden():
+                    self._sky_view_image_credit_rule.hide()
+
         else:
 
             if not same_object:
@@ -39667,7 +39886,7 @@ class MainWindow(QMainWindow):
                 set_text_if_changed(self._sky_view_object_catalog_label, aliases_text)
                 self._sky_view_object_catalog_label.setToolTip("  ·  ".join(aliases))
                 self._sky_view_object_catalog_label.setVisible(bool(aliases))
-                kind = sky_object.object_type or "Object"
+                kind = resolved_sky_atlas_object_type_label(sky_object) or "Object"
                 if self._sky_view_object_type_pill.text() != kind:
                     color = category_color(kind)
                     self._sky_view_object_type_pill.setStyleSheet(
@@ -39678,6 +39897,13 @@ class MainWindow(QMainWindow):
                 literature_html = self._format_sky_view_literature_links(sky_object)
                 set_text_if_changed(self._sky_view_literature_label, literature_html)
                 self._sky_view_literature_label.setVisible(bool(literature_html))
+
+                credit_html = format_deep_sky_image_credit_html(deep_sky_image_for_object(sky_object))
+                if hasattr(self, "_sky_view_image_credit_label"):
+                    set_text_if_changed(self._sky_view_image_credit_label, credit_html)
+                    self._sky_view_image_credit_label.setVisible(bool(credit_html))
+                if hasattr(self, "_sky_view_image_credit_rule"):
+                    self._sky_view_image_credit_rule.setVisible(bool(credit_html))
 
             if hasattr(self, "_sky_view_astrobin_button"):
                 self._sky_view_astrobin_button.setEnabled(True)
@@ -39721,6 +39947,11 @@ class MainWindow(QMainWindow):
             f'<a style="color:#91dbe8" href="{escape(link.url, quote=True)}">{escape(link.label)}</a>'
             for link in links
         )
+
+    def _open_sky_view_literature_link(self, url: str) -> None:
+        resolved = resolve_external_service_url(url)
+        if not QDesktopServices.openUrl(QUrl(resolved)):
+            QMessageBox.warning(self, "Open failed", f"Unable to open:\n{resolved}")
 
     def _open_sky_view_selected_object_astrobin_search(self) -> str | None:
         canvas = getattr(self, "_sky_view_canvas", None)
@@ -39767,6 +39998,165 @@ class MainWindow(QMainWindow):
         canvas.set_tracking_selected(not canvas.is_tracking_selected())
         self._sync_sky_view_tracking_button()
         canvas.setFocus()
+
+    def _create_sky_view_tonight_menu(self, panel: QWidget) -> QMenu:
+        menu = QMenu(panel)
+        menu.aboutToShow.connect(self._refresh_sky_view_tonight_plan)
+
+        self._sky_view_tonight_panel = SkyAtlasPlannerPanel(menu)
+        self._sky_view_tonight_panel.criteriaChanged.connect(self._refresh_sky_view_tonight_plan)
+        self._sky_view_tonight_panel.targetSelected.connect(self._handle_sky_view_tonight_target_selected)
+        self._sky_view_tonight_panel.targetFrameRequested.connect(self._handle_sky_view_tonight_target_frame_requested)
+        self._sky_view_tonight_panel.layoutSizeChanged.connect(self._reposition_sky_view_fullscreen_popup)
+
+        self._sky_view_tonight_menu_action = QWidgetAction(self)
+        self._sky_view_tonight_menu_action.setDefaultWidget(self._sky_view_tonight_panel)
+        menu.addAction(self._sky_view_tonight_menu_action)
+        return menu
+
+    def _show_sky_view_tonight_popup(self) -> None:
+        self._refresh_sky_view_tonight_plan()
+        self._show_sky_view_popup_menu(self._sky_view_tonight_button, self._sky_view_tonight_menu)
+
+    def _refresh_sky_view_tonight_plan(self) -> None:
+        panel = getattr(self, "_sky_view_tonight_panel", None)
+        canvas = getattr(self, "_sky_view_canvas", None)
+        if panel is None or canvas is None:
+            return
+        fov_cfg = canvas.fov_config()
+        fov_metrics = compute_sky_atlas_fov(
+            fov_cfg.focal_length_mm,
+            fov_cfg.sensor_width_mm,
+            fov_cfg.sensor_height_mm,
+        )
+        panel.set_fov_metrics(fov_metrics, enabled=fov_cfg.enabled)
+
+        zone = str(getattr(getattr(self, "_settings", None), "observation_timezone", "UTC") or "UTC")
+        bortle = int(getattr(canvas, "_bortle_class", 3))
+        base_criteria = panel.criteria()
+        criteria = base_criteria.__class__(
+            min_altitude_deg=base_criteria.min_altitude_deg,
+            min_dark_window_hours=base_criteria.min_dark_window_hours,
+            min_moon_separation_deg=base_criteria.min_moon_separation_deg,
+            enabled_subtypes=base_criteria.enabled_subtypes,
+            imaged_only=base_criteria.imaged_only,
+            fov_width_arcmin=fov_metrics.width_arcmin,
+            fov_height_arcmin=fov_metrics.height_arcmin,
+            fov_fit_only=base_criteria.fov_fit_only,
+            bortle_class=bortle,
+            sort_mode=base_criteria.sort_mode,
+            limit=base_criteria.limit,
+            include_stars=base_criteria.include_stars,
+        )
+        candidates = getattr(canvas, "_base_objects", canvas._objects)
+        window, targets = plan_tonight_targets(
+            candidates,
+            latitude_deg=float(getattr(canvas, "_observer_latitude_deg", 0.0)),
+            longitude_deg=float(getattr(canvas, "_observer_longitude_deg", 0.0)),
+            elevation_m=float(getattr(canvas, "_observer_elevation_m", 0.0)),
+            observation_time_utc=getattr(canvas, "_observation_time_utc", datetime.now(UTC)),
+            timezone_name=zone,
+            criteria=criteria,
+            imaged_lookup=deep_sky_image_for_object,
+        )
+        panel.set_plan(window, targets, timezone_name=zone, bortle_class=bortle)
+
+    def _handle_sky_view_tonight_target_selected(self, sky_object: object) -> None:
+        if not isinstance(sky_object, SkyAtlasObject):
+            return
+        self._hide_sky_view_fullscreen_popup()
+        menu = getattr(self, "_sky_view_tonight_menu", None)
+        if isinstance(menu, QMenu) and menu.isVisible():
+            menu.close()
+        self._go_to_sky_view_search_result(sky_object)
+
+    def _handle_sky_view_tonight_target_frame_requested(self, sky_object: object) -> None:
+        if not isinstance(sky_object, SkyAtlasObject):
+            return
+        self._hide_sky_view_fullscreen_popup()
+        menu = getattr(self, "_sky_view_tonight_menu", None)
+        if isinstance(menu, QMenu) and menu.isVisible():
+            menu.close()
+        self._go_to_sky_view_search_result(sky_object)
+        canvas = getattr(self, "_sky_view_canvas", None)
+        if canvas is None:
+            return
+        if hasattr(self, "_sky_view_fov_enabled_checkbox") and not self._sky_view_fov_enabled_checkbox.isChecked():
+            self._sky_view_fov_enabled_checkbox.setChecked(True)
+        fov_cfg = canvas.fov_config()
+        metrics = compute_sky_atlas_fov(
+            fov_cfg.focal_length_mm,
+            fov_cfg.sensor_width_mm,
+            fov_cfg.sensor_height_mm,
+        )
+        rect = canvas._view_rect()
+        aspect = max(0.3, float(rect.width()) / max(1.0, float(rect.height())))
+        target_width = max(metrics.diagonal_deg * 1.45, metrics.diagonal_deg * 1.45 * aspect * 0.72)
+        target_width = max(canvas._minimum_field_width_deg(), min(180.0, target_width))
+        canvas._set_camera_target(float(sky_object.ra_deg), float(sky_object.dec_deg), target_width, animate=True)
+
+    def _create_sky_view_objects_menu(self, panel: QWidget) -> QMenu:
+        menu = QMenu(panel)
+        menu.aboutToShow.connect(self._refresh_sky_view_object_filter_counts)
+
+        self._sky_view_objects_panel = SkyAtlasObjectFilterPanel(menu)
+        self._sky_view_objects_panel.filterChanged.connect(self._handle_sky_view_object_filter_changed)
+        self._sky_view_objects_panel.imagedOnlyChanged.connect(self._handle_sky_view_object_imaged_only_changed)
+        self._sky_view_objects_panel.layoutSizeChanged.connect(self._reposition_sky_view_fullscreen_popup)
+
+        self._sky_view_objects_menu_action = QWidgetAction(self)
+        self._sky_view_objects_menu_action.setDefaultWidget(self._sky_view_objects_panel)
+        menu.addAction(self._sky_view_objects_menu_action)
+        self._refresh_sky_view_object_filter_counts()
+        return menu
+
+    def _show_sky_view_objects_popup(self) -> None:
+        self._sync_sky_view_objects_button()
+        self._refresh_sky_view_object_filter_counts()
+        self._show_sky_view_popup_menu(self._sky_view_objects_button, self._sky_view_objects_menu)
+
+    def _handle_sky_view_object_filter_changed(self, enabled_subtypes: object) -> None:
+        canvas = getattr(self, "_sky_view_canvas", None)
+        if canvas is None:
+            return
+        normalized = normalize_enabled_object_subtypes(
+            enabled_subtypes if isinstance(enabled_subtypes, (frozenset, set, tuple, list)) else None
+        )
+        canvas.set_enabled_object_subtypes(normalized)
+        self._sync_sky_view_objects_button()
+
+    def _handle_sky_view_object_imaged_only_changed(self, enabled: bool) -> None:
+        canvas = getattr(self, "_sky_view_canvas", None)
+        if canvas is None:
+            return
+        canvas.set_imaged_only_filter(bool(enabled))
+        self._sync_sky_view_objects_button()
+
+    def _sync_sky_view_objects_button(self) -> None:
+        button = getattr(self, "_sky_view_objects_button", None)
+        canvas = getattr(self, "_sky_view_canvas", None)
+        if button is None or canvas is None:
+            return
+        enabled = canvas.enabled_object_subtypes()
+        imaged_only = canvas.imaged_only_filter()
+        filtered = is_object_filter_active(enabled, imaged_only=imaged_only)
+        summary = sky_atlas_object_filter_summary(enabled, imaged_only=imaged_only)
+        button.blockSignals(True)
+        button.setChecked(filtered)
+        button.setToolTip(f"Objects · {summary}")
+        button.setAccessibleName(f"Objects · {summary}")
+        button.blockSignals(False)
+
+    def _refresh_sky_view_object_filter_counts(self) -> None:
+        panel = getattr(self, "_sky_view_objects_panel", None)
+        canvas = getattr(self, "_sky_view_canvas", None)
+        if panel is None or canvas is None:
+            return
+        base_objects = getattr(canvas, "_base_objects", canvas._objects)
+        panel.set_enabled_subtypes(canvas.enabled_object_subtypes(), emit=False)
+        panel.set_imaged_only(canvas.imaged_only_filter(), emit=False)
+        panel.set_object_counts(count_objects_by_subtype(base_objects))
+        panel.set_imaged_count(len(getattr(canvas, "_deep_sky_image_objects", ())))
 
     def _create_sky_view_fov_menu(self, panel: QWidget) -> QMenu:
         menu = QMenu(panel)
@@ -40795,7 +41185,7 @@ class MainWindow(QMainWindow):
         catalog_results = search_sky_atlas_objects(
             search_objects,
             query,
-            limit=60,
+            limit=200,
             require_searchable=False,
             apply_magnitude_limits=False,
         )
@@ -40820,11 +41210,46 @@ class MainWindow(QMainWindow):
 
             combined_results.append(sky_object)
 
-            if len(combined_results) >= 60:
+            if len(combined_results) >= 200:
 
                 break
 
         return tuple(combined_results)
+
+    def _browse_sky_view_search_objects(self) -> tuple[SkyAtlasObject, ...]:
+        with self._sky_view_search_lock:
+            search_objects = getattr(self, "_sky_view_search_objects", ())
+        if not search_objects:
+            self._rebuild_sky_view_search_index()
+            with self._sky_view_search_lock:
+                search_objects = getattr(self, "_sky_view_search_objects", ())
+        # Prefer named/Bright/Messier entries ahead of bare NGC/IC duplicates at the same coordinates.
+        catalog_priority = {"Bright": 0, "Messier": 1, "NGC": 2, "IC": 3}
+        ordered_candidates = sorted(
+            (
+                obj
+                for obj in search_objects
+                if obj.searchable or obj.object_type.casefold() != "star"
+            ),
+            key=lambda obj: (
+                catalog_priority.get(obj.catalog, 4),
+                0 if obj.magnitude is not None else 1,
+                float(obj.magnitude) if obj.magnitude is not None else 99.0,
+                obj.name.casefold(),
+            ),
+        )
+        deduped: list[SkyAtlasObject] = []
+        seen_names: set[str] = set()
+        seen_coords: set[tuple[int, int]] = set()
+        for sky_object in ordered_candidates:
+            name_key = sky_object.name.casefold()
+            coord_key = (int(round(float(sky_object.ra_deg) * 30.0)), int(round(float(sky_object.dec_deg) * 30.0)))
+            if name_key in seen_names or coord_key in seen_coords:
+                continue
+            seen_names.add(name_key)
+            seen_coords.add(coord_key)
+            deduped.append(sky_object)
+        return tuple(deduped)
 
     def _perform_sky_view_search(self, query: str) -> SkyAtlasObject | None:
 
@@ -40965,10 +41390,17 @@ class MainWindow(QMainWindow):
 
             return
 
+        canvas = getattr(self, "_sky_view_canvas", None)
+        active_subtypes = canvas.enabled_object_subtypes() if canvas is not None else None
+        active_imaged_only = canvas.imaged_only_filter() if canvas is not None else False
         dialog = SkyAtlasSearchDialog(
             self._query_sky_view_search,
             parent=self,
             marker_color_overrides=self._ensure_sky_view_settings_loaded().sky_atlas_marker_color_overrides,
+            browse_callback=self._browse_sky_view_search_objects,
+            active_filter_subtypes=active_subtypes,
+            active_imaged_only=active_imaged_only,
+            imaged_predicate=lambda obj: deep_sky_image_for_object(obj) is not None,
         )
 
         dialog.objectChosen.connect(self._go_to_sky_view_search_result)
@@ -41035,6 +41467,8 @@ class MainWindow(QMainWindow):
             getattr(self, "_sky_view_atmosphere_menu", None),
             getattr(self, "_sky_view_options_menu", None),
             getattr(self, "_sky_view_custom_overlay_menu", None),
+            getattr(self, "_sky_view_tonight_menu", None),
+            getattr(self, "_sky_view_objects_menu", None),
             getattr(self, "_sky_view_fov_menu", None),
             getattr(self, "_sky_view_screenshot_menu", None),
         }
@@ -41797,6 +42231,10 @@ class MainWindow(QMainWindow):
 
         if hasattr(self, "_sky_view_right_track_button"):
             self._sky_view_right_track_button.setIcon(dock_icon("track"))
+        if hasattr(self, "_sky_view_tonight_button"):
+            self._sky_view_tonight_button.setIcon(dock_icon("tonight"))
+        if hasattr(self, "_sky_view_objects_button"):
+            self._sky_view_objects_button.setIcon(dock_icon("objects"))
         if hasattr(self, "_sky_view_fov_button"):
             self._sky_view_fov_button.setIcon(dock_icon("fov"))
         if hasattr(self, "_sky_view_screenshot_button"):
@@ -55052,7 +55490,7 @@ class MainWindow(QMainWindow):
 
         url = (
 
-            "https://simbad.cds.unistra.fr/simbad/sim-coo?Coord="
+            f"https://{simbad_web_host()}/simbad/sim-coo?Coord="
 
             f"{quote_plus(coord_text)}&CooFrame=FK5&CooEpoch=2000&CooEqui=2000&Radius={search_radius_arcsec:g}&Radius.unit=arcsec"
 
@@ -55078,7 +55516,7 @@ class MainWindow(QMainWindow):
 
         url = (
 
-            "https://simbad.cds.unistra.fr/simbad/sim-coo?Coord="
+            f"https://{simbad_web_host()}/simbad/sim-coo?Coord="
 
             f"{quote_plus(coord_text)}&CooFrame=FK5&CooEpoch=2000&CooEqui=2000&Radius={search_radius_arcsec:g}&Radius.unit=arcsec"
 
@@ -55606,7 +56044,7 @@ class MainWindow(QMainWindow):
 
             return (
 
-                f"https://vizier.cds.unistra.fr/viz-bin/VizieR-S?{quote_plus(gaia_identifier)}",
+                f"https://{vizier_web_host()}/viz-bin/VizieR-S?{quote_plus(gaia_identifier)}",
 
                 f"Opened Gaia DR3 details for {gaia_identifier} in CDS/VizieR.",
 
@@ -55700,7 +56138,7 @@ class MainWindow(QMainWindow):
 
             return (
 
-                f"https://vizier.cds.unistra.fr/viz-bin/VizieR-S?{quote_plus(identifier)}",
+                f"https://{vizier_web_host()}/viz-bin/VizieR-S?{quote_plus(identifier)}",
 
                 f"Opened NGC2000/VizieR details for {identifier}.",
 
@@ -55710,7 +56148,7 @@ class MainWindow(QMainWindow):
 
             return (
 
-                f"https://simbad.cds.unistra.fr/simbad/sim-id?Ident={quote_plus(identifier)}",
+                f"https://{simbad_web_host()}/simbad/sim-id?Ident={quote_plus(identifier)}",
 
                 f"Opened SIMBAD details for {identifier}.",
 
@@ -55720,7 +56158,7 @@ class MainWindow(QMainWindow):
 
         url = (
 
-            "https://simbad.cds.unistra.fr/simbad/sim-coo?Coord="
+            f"https://{simbad_web_host()}/simbad/sim-coo?Coord="
 
             f"{quote_plus(coord_text)}&CooFrame=FK5&CooEpoch=2000&CooEqui=2000&Radius=2&Radius.unit=arcsec"
 
@@ -66705,9 +67143,7 @@ class MainWindow(QMainWindow):
 
         self._asteroid_synthetic_track_button.setEnabled(not is_busy and self._asteroid_synthetic_track_button.isEnabled())
 
-        self._asteroid_trajectory_button.setEnabled(not is_busy and self._selected_asteroid_detection() is not None)
-
-        self._asteroid_3d_button.setEnabled(not is_busy)
+        self._sync_asteroid_trajectory_buttons(is_busy=is_busy)
 
         self._asteroid_image_stretch_combo.setEnabled(not is_busy)
 
@@ -68558,6 +68994,8 @@ class MainWindow(QMainWindow):
             assume_aligned=assume_aligned,
 
             max_parallel_workers=0 if self._settings is None else int(self._settings.asteroid_search_parallel_workers),
+
+            detector_mode="v2" if getattr(self._settings, "asteroid_discovery_detector_mode", None) == "v2" else "point",
 
             parent=self,
 
@@ -70955,13 +71393,19 @@ class MainWindow(QMainWindow):
 
         self._asteroid_export_trail_action.setEnabled(not busy and can_export_trail)
 
+    def _sync_asteroid_trajectory_buttons(self, *, is_busy: bool) -> None:
+        candidate = self._selected_asteroid_candidate()
+        self._asteroid_trajectory_button.setEnabled(
+            not is_busy and (candidate is not None or self._selected_asteroid_detection() is not None)
+        )
+        # Empty lookup is available without a selection. A candidate alone has no heliocentric orbit.
+        self._asteroid_3d_button.setEnabled(
+            not is_busy and (candidate is None or bool(self._selected_asteroid_detections()))
+        )
+
     def _sync_asteroid_focus_controls(self) -> None:
 
         has_selection = self._selected_asteroid_result_entry() is not None
-
-        has_known_selection = self._selected_asteroid_detection() is not None
-
-        has_candidate_selection = self._selected_asteroid_candidate() is not None
 
         has_image = self._current_asteroid_source_image is not None
 
@@ -70971,9 +71415,7 @@ class MainWindow(QMainWindow):
 
         self._asteroid_target_marker_button.setEnabled(has_image)
 
-        self._asteroid_trajectory_button.setEnabled(has_known_selection or has_candidate_selection)
-
-        self._asteroid_3d_button.setEnabled(not self._asteroid_task_running())
+        self._sync_asteroid_trajectory_buttons(is_busy=self._asteroid_task_running())
 
         self._sync_asteroid_export_controls()
 
@@ -72788,8 +73230,10 @@ class MainWindow(QMainWindow):
                     # Markers exist only via Target Marker (selected object). No fallback cross/circle markers.
                     show_object_marker = target_marker_style is not None
 
-                    # Show Labels applies to the selected object only.
-                    show_object_label = bool(labels_enabled and is_selected)
+                    # Before the table is populated a lone known object is the default label.
+                    show_object_label = labels_enabled and (
+                        is_selected or (selected_row is None and len(result.detections) == 1 and self._asteroid_results_table.rowCount() == 0)
+                    )
 
                     if not show_object_marker and not show_object_label:
 
@@ -89895,16 +90339,17 @@ class MainWindow(QMainWindow):
         anchor_mode = self._current_phase_anchor_mode()
         anchor_label = "Primary Minimum" if anchor_mode == "primary_minimum" else "First Observation"
         aavso_note = " AAVSO export stays a time-series file in JD, not this folded phase view."
-        if period_source == "literature" and epoch_hjd is not None:
+        if period_source == "literature" and epoch_hjd is not None and self._current_phase_anchor_jd() is not None:
             return (
                 f"Fold enabled for {series.source_name} [{series.filter_name}] using literature period "
-                f"{period_days:.4f} d{catalog_source}; phase 0 is locked to literature epoch HJD {epoch_hjd:.5f}."
+                f"{period_days:.4f} d{catalog_source}; phase 0 uses literature epoch HJD {epoch_hjd:.5f} (assumed UTC, Earth-center approximation)."
                 f"{aavso_note}"
             )
         if period_source == "literature":
+            reason = "no literature epoch" if epoch_hjd is None else "sky direction unavailable for HJD conversion"
             return (
                 f"Fold enabled for {series.source_name} [{series.filter_name}] using literature period "
-                f"{period_days:.4f} d{catalog_source}; no literature epoch, so phase 0 uses {anchor_label} of this series."
+                f"{period_days:.4f} d{catalog_source}; {reason}, so phase 0 uses {anchor_label} of this series."
                 f"{aavso_note}"
             )
         return (
@@ -91013,7 +91458,7 @@ class MainWindow(QMainWindow):
 
         return str(self._phase_anchor_selector.currentData() or "primary_minimum")
 
-    def _current_phase_anchor_jd(self) -> float | None:
+    def _current_phase_anchor_jd(self) -> HeliocentricEpoch | None:
 
         if not getattr(self, "_light_curve_fold_active", False):
 
@@ -91025,7 +91470,10 @@ class MainWindow(QMainWindow):
 
             return None
 
-        return float(epoch_hjd)
+        row = self._selected_series_measurement()
+        if row is None:
+            return None
+        return HeliocentricEpoch(float(epoch_hjd), row.ra_deg, row.dec_deg)
 
     def _current_period_search_method(self) -> str:
 
@@ -91721,7 +92169,16 @@ class MainWindow(QMainWindow):
 
         role = self._source_role(entry, report)
         if role == "Candidate":
-            return str(entry.metadata.get("discover_type") or "candidate")
+            tier_label = str(entry.metadata.get("discover_adu_tier_label") or "").strip()
+            base_label = tier_label or str(entry.metadata.get("discover_type") or "candidate")
+            badges: list[str] = []
+            if entry.metadata.get("discover_is_blended"):
+                badges.append("Blended")
+            if entry.metadata.get("discover_is_cosmetic_defect"):
+                badges.append("Pixel defect")
+            if badges:
+                return f"{base_label} · {', '.join(badges)}"
+            return base_label
 
         return role.lower()
 
@@ -94149,6 +94606,86 @@ class MainWindow(QMainWindow):
 
         settings = self._ensure_settings()
 
+        report = self._current_processing_report
+
+        adu_calibration_preview = None
+
+        if report is not None and report.field_catalog is not None:
+
+            if current_image_path is not None and current_image_path.exists() and report.field_catalog.gaia_stars:
+
+                try:
+
+                    sidecar_wcs = current_image_path.with_suffix(".wcs")
+
+                    wcs_path = sidecar_wcs if sidecar_wcs.exists() else current_image_path
+
+                    adu_calibration_preview = preview_frame_adu_calibration(
+
+                        current_image_path,
+
+                        wcs_path,
+
+                        report.field_catalog.gaia_stars,
+
+                        edge_margin_percent=float(settings.frame_edge_margin_percent),
+
+                    )
+
+                except Exception:
+
+                    adu_calibration_preview = None
+
+            if adu_calibration_preview is None and report.measurements:
+
+                try:
+
+                    by_star: dict[str, list[PhotometryMeasurement]] = {}
+
+                    for m in report.measurements:
+
+                        if m.peak_pixel_value is not None and m.background_level is not None:
+
+                            by_star.setdefault(str(m.source_id), []).append(m)
+
+                    if by_star:
+
+                        catalog_pool_by_id: dict[str, CatalogStar] = {}
+
+                        for entry in (
+
+                            *report.reference_stars,
+
+                            *report.field_catalog.variable_stars,
+
+                            *report.field_catalog.gaia_stars,
+
+                        ):
+
+                            catalog_pool_by_id.setdefault(str(entry.source_id), entry)
+
+                        adu_calibration_preview = calibrate_field_adu_tiers(
+
+                            by_star,
+
+                            list(catalog_pool_by_id.values()),
+
+                        )
+
+                except Exception:
+
+                    adu_calibration_preview = None
+
+        adu_summary_text = (
+
+            format_adu_calibration_summary(adu_calibration_preview)
+
+            if adu_calibration_preview is not None
+
+            else "ADU calibration will be measured automatically across the solved frames."
+
+        )
+
         palette = self.palette()
 
         theme_colors = self._resolved_theme_editor_colors()
@@ -94361,7 +94898,7 @@ class MainWindow(QMainWindow):
 
         caution_label = QLabel(
 
-            "Build raw light curves for stars outside the current Generate target list.",
+            "Find variable candidates outside the Generate target list using adaptive ADU tiers, blend/pixel-defect vetting, and coherent variability scoring.",
 
             details_widget,
 
@@ -94371,23 +94908,137 @@ class MainWindow(QMainWindow):
 
         caution_label.setWordWrap(True)
 
-        roi_label = QLabel(roi_hint_text, details_widget)
+        adu_calibration_label = QLabel(adu_summary_text, details_widget)
 
-        roi_label.setObjectName("discoverMeta")
+        adu_calibration_label.setObjectName("discoverMeta")
 
-        roi_label.setWordWrap(True)
+        adu_calibration_label.setWordWrap(True)
 
-        instructions_label = QLabel(
+        def _tier_checkbox_text(base_label: str, mag_range: tuple[float, float] | None) -> str:
 
-            "Comparison stars are reused from the field reference pool and ranked by sky position plus magnitude. Enable multi-pool search to try alternate comparison-star groups.",
+            if mag_range is None:
+
+                return base_label
+
+            return f"{base_label} (G {mag_range[0]:.1f}–{mag_range[1]:.1f})"
+
+        active_tiers = set(self._discover_adu_tiers)
+
+        tiers_row = QHBoxLayout()
+
+        tiers_row.setContentsMargins(0, 2, 0, 0)
+
+        tiers_row.setSpacing(14)
+
+        tiers_heading = QLabel("ADU groups:", details_widget)
+
+        tiers_heading.setObjectName("discoverMeta")
+
+        ideal_tier_checkbox = QCheckBox(
+
+            _tier_checkbox_text(
+
+                "Ideal observations",
+
+                None if adu_calibration_preview is None else adu_calibration_preview.best_magnitude_range,
+
+            ),
 
             details_widget,
 
         )
 
-        instructions_label.setObjectName("discoverMeta")
+        ideal_tier_checkbox.setChecked(DISCOVER_TIER_IDEAL in active_tiers)
 
-        instructions_label.setWordWrap(True)
+        ideal_tier_checkbox.setToolTip(
+
+            "High-SNR linear stars (peak ≥ 18σ above sky, SNR ≥ 10, below 80% saturation). Highest precision and cleanest light curves."
+
+        )
+
+        possible_tier_checkbox = QCheckBox(
+
+            _tier_checkbox_text(
+
+                "Possible",
+
+                None if adu_calibration_preview is None else adu_calibration_preview.possible_magnitude_range,
+
+            ),
+
+            details_widget,
+
+        )
+
+        possible_tier_checkbox.setChecked(DISCOVER_TIER_POSSIBLE in active_tiers)
+
+        possible_tier_checkbox.setToolTip(
+
+            "Moderate-SNR stars (7–18σ above sky or 80–92% saturation shoulder). Strong recovery of short-period variables."
+
+        )
+
+        extreme_tier_checkbox = QCheckBox(
+
+            _tier_checkbox_text(
+
+                "Extreme end",
+
+                None if adu_calibration_preview is None else adu_calibration_preview.extreme_magnitude_range,
+
+            ),
+
+            details_widget,
+
+        )
+
+        extreme_tier_checkbox.setChecked(DISCOVER_TIER_EXTREME in active_tiers)
+
+        extreme_tier_checkbox.setToolTip(
+
+            "Faint sky-limited stars (3.5–7σ above sky, SNR ≥ 2) and bright near-saturation stars (92–99.5% saturation). Recovers faint variables via time-binned chi-squared and Lomb-Scargle scoring."
+
+        )
+
+        tiers_row.addWidget(tiers_heading)
+
+        tiers_row.addWidget(ideal_tier_checkbox)
+
+        tiers_row.addWidget(possible_tier_checkbox)
+
+        tiers_row.addWidget(extreme_tier_checkbox)
+
+        tiers_row.addStretch(1)
+
+        options_row = QHBoxLayout()
+
+        options_row.setContentsMargins(0, 0, 0, 0)
+
+        options_row.setSpacing(14)
+
+        demote_artifacts_checkbox = QCheckBox("Demote blended & pixel-defect stars", details_widget)
+
+        demote_artifacts_checkbox.setChecked(self._discover_demote_flagged_artifacts)
+
+        demote_artifacts_checkbox.setToolTip(
+
+            "Flag crowded/blended apertures and undersampled cosmetic-pixel defects and demote them below clean candidates (they remain inspectable with badges)."
+
+        )
+
+        extend_gaia_checkbox = QCheckBox("Extend Gaia depth for Extreme End", details_widget)
+
+        extend_gaia_checkbox.setChecked(self._discover_extend_gaia_for_extreme)
+
+        extend_gaia_checkbox.setEnabled(extreme_tier_checkbox.isChecked())
+
+        extend_gaia_checkbox.setToolTip(
+
+            "When Extreme End is enabled and frames reach fainter than the initial Gaia magnitude limit, query deeper Gaia stars automatically (up to G = 18)."
+
+        )
+
+        extreme_tier_checkbox.toggled.connect(extend_gaia_checkbox.setEnabled)
 
         comparison_search_checkbox = QCheckBox("Try multiple comparison-star pools", details_widget)
 
@@ -94395,19 +95046,35 @@ class MainWindow(QMainWindow):
 
         comparison_search_checkbox.setToolTip(
 
-            "When enabled, Discover tests multiple comparison-star groups for each candidate. When disabled, it uses only the top-ranked group for a faster run."
+            "When enabled, Discover tests multiple comparison-star groups for each candidate. When disabled, it uses only the top-ranked quiet, weight-capped group for a faster run."
 
         )
+
+        options_row.addWidget(demote_artifacts_checkbox)
+
+        options_row.addWidget(extend_gaia_checkbox)
+
+        options_row.addWidget(comparison_search_checkbox)
+
+        options_row.addStretch(1)
+
+        roi_label = QLabel(roi_hint_text, details_widget)
+
+        roi_label.setObjectName("discoverMeta")
+
+        roi_label.setWordWrap(True)
 
         details_layout.addWidget(summary_label)
 
         details_layout.addWidget(caution_label)
 
+        details_layout.addWidget(adu_calibration_label)
+
+        details_layout.addLayout(tiers_row)
+
+        details_layout.addLayout(options_row)
+
         details_layout.addWidget(roi_label)
-
-        details_layout.addWidget(instructions_label)
-
-        details_layout.addWidget(comparison_search_checkbox)
 
         preview_group = QGroupBox("ROI Preview", dialog)
 
@@ -94667,7 +95334,39 @@ class MainWindow(QMainWindow):
 
             cancel_button.setText("Cancel")
 
+        def _selected_adu_tiers() -> tuple[str, ...]:
+
+            chosen: list[str] = []
+
+            if ideal_tier_checkbox.isChecked():
+
+                chosen.append(DISCOVER_TIER_IDEAL)
+
+            if possible_tier_checkbox.isChecked():
+
+                chosen.append(DISCOVER_TIER_POSSIBLE)
+
+            if extreme_tier_checkbox.isChecked():
+
+                chosen.append(DISCOVER_TIER_EXTREME)
+
+            return tuple(chosen)
+
         def accept_dialog() -> None:
+
+            if not _selected_adu_tiers():
+
+                QMessageBox.warning(
+
+                    dialog,
+
+                    "Select an ADU Group",
+
+                    "Select at least one ADU observation group (Ideal observations, Possible, or Extreme end) to run Discover.",
+
+                )
+
+                return
 
             if roi_selection is not None and not self._discover_roi_selection_has_area(roi_selection):
 
@@ -94689,11 +95388,19 @@ class MainWindow(QMainWindow):
 
             return None
 
+        selected_tiers = _selected_adu_tiers() or DISCOVER_DEFAULT_TIERS
+
         if roi_selection is None or current_image_path is None:
 
             return _DifferentialDiscoverRunOptions(
 
                 search_multiple_comparison_groups=comparison_search_checkbox.isChecked(),
+
+                adu_tiers=selected_tiers,
+
+                demote_flagged_artifacts=demote_artifacts_checkbox.isChecked(),
+
+                extend_gaia_for_extreme=extend_gaia_checkbox.isChecked(),
 
             )
 
@@ -94704,6 +95411,12 @@ class MainWindow(QMainWindow):
             roi_image_path=current_image_path,
 
             search_multiple_comparison_groups=comparison_search_checkbox.isChecked(),
+
+            adu_tiers=selected_tiers,
+
+            demote_flagged_artifacts=demote_artifacts_checkbox.isChecked(),
+
+            extend_gaia_for_extreme=extend_gaia_checkbox.isChecked(),
 
         )
 
@@ -94718,6 +95431,12 @@ class MainWindow(QMainWindow):
         self._discover_roi_image_path = options.roi_image_path
 
         self._discover_search_multiple_comparison_groups = options.search_multiple_comparison_groups
+
+        self._discover_adu_tiers = tuple(options.adu_tiers) or DISCOVER_DEFAULT_TIERS
+
+        self._discover_demote_flagged_artifacts = bool(options.demote_flagged_artifacts)
+
+        self._discover_extend_gaia_for_extreme = bool(options.extend_gaia_for_extreme)
 
         self._refresh_discover_roi_draft_preview(update_controls=True)
 
@@ -94763,9 +95482,11 @@ class MainWindow(QMainWindow):
 
         settings = self._ensure_settings()
 
+        tier_labels = ", ".join(DISCOVER_TIER_LABELS.get(tier, tier) for tier in self._discover_adu_tiers)
+
         self._append_work_log(
 
-            f"Started Discover for {report.object_name}: building raw light curves for non-variable field stars outside the current Generate list. Comparison search: {'multi-pool' if self._discover_search_multiple_comparison_groups else 'single ranked pool'}."
+            f"Started Discover for {report.object_name}: scanning ADU group(s) [{tier_labels}] with blend/pixel-defect vetting and V2 variability scoring. Comparison search: {'multi-pool' if self._discover_search_multiple_comparison_groups else 'single ranked pool'}."
 
         )
 
@@ -94812,6 +95533,12 @@ class MainWindow(QMainWindow):
             allowed_source_ids=discover_allowed_source_ids,
 
             search_multiple_comparison_groups=self._discover_search_multiple_comparison_groups,
+
+            adu_tiers=self._discover_adu_tiers,
+
+            demote_flagged_artifacts=self._discover_demote_flagged_artifacts,
+
+            extend_gaia_for_extreme=self._discover_extend_gaia_for_extreme,
 
             parent=self,
 
@@ -96759,9 +97486,19 @@ class MainWindow(QMainWindow):
 
             scatter_text = "-" if source_result.median_comparison_scatter is None else f"{source_result.median_comparison_scatter:.4f}"
 
+            label_text = (
+
+                source_result.entry.metadata.get("discover_adu_tier_label")
+
+                or source_result.entry.metadata.get("discover_type")
+
+                or "discover"
+
+            )
+
             self._append_work_log(
 
-                f"Discover added {source_result.entry.name} ({source_result.entry.metadata.get('discover_type', 'discover')}) [{source_result.best_series.filter_name}]: "
+                f"Discover added {source_result.entry.name} ({label_text}) [{source_result.best_series.filter_name}]: "
 
                 f"score={source_result.best_series.candidate_score:.1f}, valid={source_result.valid_point_count}, "
 
@@ -96782,6 +97519,16 @@ class MainWindow(QMainWindow):
             self._append_work_log("Completed Discover for a stale report; ignored the result set.")
 
             return
+
+        if not result.cancelled and result.source_results:
+
+            # Overwrite provisional streamed scores with final field-wide calibrated Discover V2 scores,
+
+            # ADU tier labels, and blend/pixel-defect metadata before refreshing views and caching.
+
+            self._apply_discover_source_results(result.source_results)
+
+            self._discover_pending_view_refresh = True
 
         cache_persisted = self._flush_pending_discover_ui_updates(persist_cache=bool(result.source_results))
 
@@ -97249,7 +97996,7 @@ class MainWindow(QMainWindow):
 
         if identifier is not None:
 
-            url = f"https://vizier.cds.unistra.fr/viz-bin/VizieR-S?{quote_plus(identifier)}"
+            url = f"https://{vizier_web_host()}/viz-bin/VizieR-S?{quote_plus(identifier)}"
 
             self._open_external_target_url(url, f"Opened the selected target in CDS/VizieR using identifier {identifier}.")
 
@@ -97281,7 +98028,7 @@ class MainWindow(QMainWindow):
 
         if identifier is not None:
 
-            url = f"https://simbad.cds.unistra.fr/simbad/sim-id?Ident={quote_plus(identifier)}"
+            url = f"https://{simbad_web_host()}/simbad/sim-id?Ident={quote_plus(identifier)}"
 
             self._open_external_target_url(url, f"Opened the selected target in SIMBAD using identifier {identifier}.")
 
@@ -97293,7 +98040,7 @@ class MainWindow(QMainWindow):
 
         url = (
 
-            "https://simbad.cds.unistra.fr/simbad/sim-coo?Coord="
+            f"https://{simbad_web_host()}/simbad/sim-coo?Coord="
 
             f"{quote_plus(coord_text)}&CooFrame=FK5&CooEpoch=2000&CooEqui=2000&Radius=2&Radius.unit=arcsec"
 
@@ -97329,7 +98076,7 @@ class MainWindow(QMainWindow):
 
         if identifier is not None:
 
-            url = f"https://simbad.cds.unistra.fr/simbad/sim-id?Ident={quote_plus(identifier)}"
+            url = f"https://{simbad_web_host()}/simbad/sim-id?Ident={quote_plus(identifier)}"
 
             self._open_external_target_url(
 
@@ -97343,7 +98090,7 @@ class MainWindow(QMainWindow):
 
         gaia_identifier = self._gaia_identifier(target)
 
-        url = f"https://vizier.cds.unistra.fr/viz-bin/VizieR-S?{quote_plus(gaia_identifier)}"
+        url = f"https://{vizier_web_host()}/viz-bin/VizieR-S?{quote_plus(gaia_identifier)}"
 
         self._open_external_target_url(
 
@@ -97453,9 +98200,11 @@ class MainWindow(QMainWindow):
 
     def _open_external_target_url(self, url: str, status_message: str) -> None:
 
-        if not QDesktopServices.openUrl(QUrl(url)):
+        resolved_url = resolve_external_service_url(url)
 
-            QMessageBox.warning(self, "Open failed", f"Unable to open:\n{url}")
+        if not QDesktopServices.openUrl(QUrl(resolved_url)):
+
+            QMessageBox.warning(self, "Open failed", f"Unable to open:\n{resolved_url}")
 
             return
 
@@ -103388,6 +104137,10 @@ class MainWindow(QMainWindow):
 
             return
 
+        if menu is getattr(self, "_sky_view_objects_menu", None):
+            popup_card_widget.setMinimumHeight(0)
+            menu.setMinimumHeight(0)
+
         popup_card_widget.ensurePolished()
 
         popup_card_widget.adjustSize()
@@ -103408,7 +104161,8 @@ class MainWindow(QMainWindow):
 
         popup_card_widget.setMinimumWidth(popup_width)
 
-        popup_card_widget.setMinimumHeight(popup_height)
+        if menu is not getattr(self, "_sky_view_objects_menu", None):
+            popup_card_widget.setMinimumHeight(popup_height)
 
         menu.setMinimumWidth(popup_width)
 
@@ -104194,6 +104948,10 @@ class MainWindow(QMainWindow):
             "_sky_view_options_menu",
             "_sky_view_atmosphere_menu",
             "_sky_view_custom_overlay_menu",
+            "_sky_view_tonight_menu",
+            "_sky_view_objects_menu",
+            "_sky_view_fov_menu",
+            "_sky_view_screenshot_menu",
             "_sky_view_search_menu",
             "_sky_view_date_time_menu",
             "_sky_view_location_menu",

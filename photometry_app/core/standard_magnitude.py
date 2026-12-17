@@ -13,7 +13,8 @@ from astropy import units as u
 from astropy.coordinates import SkyCoord
 from astroquery.vizier import Vizier
 
-from photometry_app.core.models import CatalogStar, PhotometryMeasurement, SolvedField
+from photometry_app.core.models import CatalogStar, PhotometryMeasurement, SolvedField, UNAVAILABLE_APERTURE_ERROR
+from photometry_app.core.service_mirrors import query_vizier_region_with_fallback
 
 
 _BAND_PRIORITY = {"vsp": 3, "apass": 2, "gaia-g": 1}
@@ -362,16 +363,31 @@ def query_apass_field(solved_field: SolvedField, *, mag_limit: float | None = No
     center = SkyCoord(solved_field.center_ra_deg * u.deg, solved_field.center_dec_deg * u.deg)
     radius = max(0.02, float(solved_field.radius_deg)) * u.deg
     columns = ["RAJ2000", "DEJ2000", "Bmag", "e_Bmag", "Vmag", "e_Vmag", "g'mag", "e_g'mag", "r'mag", "e_r'mag", "i'mag", "e_i'mag"]
-    vizier = Vizier(columns=columns, row_limit=-1,
-                    **({"vizier_server": vizier_server, "timeout": 25} if vizier_server else {}))
-    if mag_limit is not None and np.isfinite(mag_limit):
-        vizier.COLUMN_FILTERS = {"Vmag": f"<{float(mag_limit):.3f}"}
-    try:
-        tables = vizier.query_region(center, radius=radius, catalog=_APASS_CATALOG)
-    except Exception:
-        if vizier_server is None:
-            return query_apass_field(solved_field, mag_limit=mag_limit, vizier_server="vizier.cfa.harvard.edu")
-        return []
+    column_filters = {"Vmag": f"<{float(mag_limit):.3f}"} if (mag_limit is not None and np.isfinite(mag_limit)) else None
+    if vizier_server is None:
+        try:
+            tables, _server = query_vizier_region_with_fallback(
+                center,
+                radius,
+                _APASS_CATALOG,
+                columns=columns,
+                row_limit=-1,
+                column_filters=column_filters,
+                timeout_seconds=25.0,
+                vizier_cls=Vizier,
+                pass_timeout_kwarg=True,
+                pass_column_filters_kwarg=bool(column_filters),
+            )
+        except Exception:
+            return []
+    else:
+        vizier = Vizier(columns=columns, row_limit=-1, vizier_server=vizier_server, timeout=25)
+        if column_filters:
+            vizier.COLUMN_FILTERS = column_filters
+        try:
+            tables = vizier.query_region(center, radius=radius, catalog=_APASS_CATALOG)
+        except Exception:
+            return []
     if not tables:
         return []
 
@@ -591,6 +607,7 @@ def compute_standard_magnitude_context(
     zero_points: list[float] = []
     reference_errors: list[float] = []
     sources: list[str] = []
+    missing_detector_error = False
     for reference in references:
         catalog_mag, catalog_error, catalog_source = resolve_band_catalog_magnitude(reference, band)
         if band not in get_band_magnitudes(reference) or catalog_source not in {"vsp", "apass"}:
@@ -601,6 +618,7 @@ def compute_standard_magnitude_context(
         if not np.isfinite(zero_point):
             continue
         zero_points.append(zero_point)
+        missing_detector_error |= UNAVAILABLE_APERTURE_ERROR in reference.flags
         if catalog_source:
             sources.append(catalog_source)
         if catalog_error is not None and catalog_error > 0:
@@ -630,12 +648,14 @@ def compute_standard_magnitude_context(
         else:
             zero_point_magnitude_error = None
 
+    if missing_detector_error:
+        zero_point_magnitude_error = None
     standard_magnitude = float(target.instrumental_magnitude + zero_point_magnitude)
     target_mag_error = _instrumental_magnitude_error(target)
     standard_magnitude_error = None
     if target_mag_error is not None and zero_point_magnitude_error is not None:
         standard_magnitude_error = math.sqrt(target_mag_error * target_mag_error + zero_point_magnitude_error * zero_point_magnitude_error)
-    elif target_mag_error is not None:
+    elif target_mag_error is not None and not missing_detector_error:
         standard_magnitude_error = float(target_mag_error)
 
     dominant_source = None

@@ -169,8 +169,12 @@ def solve_wcs_from_metadata_and_gaia(
         )
 
     _raise_if_wcs_solve_cancelled(cancel_event)
+    focus_radius_px = _wide_field_focus_radius_px(seed, gaia_stars)
     try:
-        detected_sources = _detect_image_sources(source_path)
+        if focus_radius_px is not None:
+            detected_sources = _detect_image_sources(source_path, focus_radius_px=focus_radius_px)
+        else:
+            detected_sources = _detect_image_sources(source_path)
     except Exception as exc:
         return _unsolved_result(source_path, f"Gaia WCS fallback could not detect image stars: {exc}")
     if len(detected_sources) < _MINIMUM_FINAL_MATCHES:
@@ -440,9 +444,14 @@ def _query_gaia_stars_for_wcs_fallback(
     attempts = _gaia_wcs_fallback_query_attempts(provisional_field.radius_deg)
     last_error: Exception | None = None
     for index, (maximum_magnitude, radius_deg, label) in enumerate(attempts):
+        cached_ra_deg, cached_dec_deg = _quantize_wcs_recovery_center(
+            provisional_field.center_ra_deg,
+            provisional_field.center_dec_deg,
+            radius_deg,
+        )
         query_field = SolvedField(
-            center_ra_deg=provisional_field.center_ra_deg,
-            center_dec_deg=provisional_field.center_dec_deg,
+            center_ra_deg=cached_ra_deg,
+            center_dec_deg=cached_dec_deg,
             radius_deg=radius_deg,
             width=provisional_field.width,
             height=provisional_field.height,
@@ -469,6 +478,42 @@ def _query_gaia_stars_for_wcs_fallback(
     if last_error is not None:
         raise last_error
     return []
+
+
+def _quantize_wcs_recovery_center(ra_deg: float, dec_deg: float, radius_deg: float) -> tuple[float, float]:
+    """Quantize recovery catalog center slightly so sub-arcsecond frame drift hits cache."""
+    quantum = min(0.01, max(0.002, float(radius_deg) * 0.05))
+    quantized_ra = (round(float(ra_deg) / quantum) * quantum) % 360.0
+    quantized_dec = max(-90.0, min(90.0, round(float(dec_deg) / quantum) * quantum))
+    return float(quantized_ra), float(quantized_dec)
+
+
+def _wide_field_focus_radius_px(
+    seed: MetadataWcsSeed,
+    gaia_stars: Sequence[CatalogStar],
+) -> float | None:
+    """Return the central pixel radius covered by the recovery catalog on wide-field frames."""
+    full_half_diag_px = 0.5 * math.hypot(seed.width, seed.height)
+    scale_arcsec = max(float(seed.mean_pixel_scale_arcsec), 1.0e-6)
+    capped_radius_deg = min(float(seed.field_radius_deg), _GAIA_WCS_MAX_RADIUS_DEG)
+    if gaia_stars:
+        try:
+            coords = SkyCoord(
+                np.asarray([star.ra_deg for star in gaia_stars], dtype=float) * u.deg,
+                np.asarray([star.dec_deg for star in gaia_stars], dtype=float) * u.deg,
+                frame="icrs",
+            )
+            seps_deg = np.asarray(seed.center.separation(coords).deg, dtype=float)
+            finite = seps_deg[np.isfinite(seps_deg)]
+            if finite.size:
+                observed_radius_deg = float(np.percentile(finite, 99.0)) + 0.015
+                capped_radius_deg = min(capped_radius_deg, max(0.05, observed_radius_deg))
+        except Exception:
+            pass
+    catalog_radius_px = capped_radius_deg * 3600.0 / scale_arcsec
+    if not np.isfinite(catalog_radius_px) or catalog_radius_px >= full_half_diag_px * 0.75:
+        return None
+    return max(60.0, float(catalog_radius_px))
 
 
 def _gaia_wcs_fallback_query_attempts(full_radius_deg: float) -> list[tuple[float, float, str]]:
@@ -640,7 +685,11 @@ def _binning_multiplier(header: Header, pixel_key: str, *binning_keys: str) -> f
     return float(binning) if binning is not None else 1.0
 
 
-def _detect_image_sources(source_path: Path) -> list[_DetectedSource]:
+def _detect_image_sources(
+    source_path: Path,
+    *,
+    focus_radius_px: float | None = None,
+) -> list[_DetectedSource]:
     from photometry_app.core.hr_diagram import _detect_hr_image_sources
 
     data = np.asarray(read_photometry_image_data(source_path), dtype=float)
@@ -654,6 +703,45 @@ def _detect_image_sources(source_path: Path) -> list[_DetectedSource]:
     if data.ndim != 2:
         raise ValueError("only two-dimensional or RGB images are supported")
 
+    height, width = int(data.shape[0]), int(data.shape[1])
+    full_half_diag = 0.5 * math.hypot(width, height)
+    if (
+        focus_radius_px is not None
+        and np.isfinite(focus_radius_px)
+        and 0.0 < float(focus_radius_px) < full_half_diag * 0.75
+    ):
+        radius_px = float(focus_radius_px)
+        crop_half = int(math.ceil(max(radius_px * 2.5, radius_px + 400.0)))
+        x0 = max(0, width // 2 - crop_half)
+        x1 = min(width, width // 2 + crop_half)
+        y0 = max(0, height // 2 - crop_half)
+        y1 = min(height, height // 2 + crop_half)
+        crop = data[y0:y1, x0:x1]
+        rows = _detect_hr_image_sources(crop, aperture_radius=4.0, usable_margin=12)
+        crop_candidates = [
+            _DetectedSource(x=float(row.x), y=float(row.y), peak=float(row.peak))
+            for row in rows
+            if np.isfinite(row.x) and np.isfinite(row.y) and np.isfinite(row.peak)
+        ]
+        crop_candidates = _characterize_detected_sources(crop, crop_candidates)
+        candidates = [
+            _DetectedSource(
+                x=float(source.x) + float(x0),
+                y=float(source.y) + float(y0),
+                peak=float(source.peak),
+                snr=source.snr,
+                fwhm_px=source.fwhm_px,
+            )
+            for source in crop_candidates
+        ]
+        return _select_focused_wcs_match_sources(
+            candidates,
+            width=width,
+            height=height,
+            crop_bounds=(x0, x1, y0, y1),
+            focus_radius_px=radius_px,
+        )
+
     rows = _detect_hr_image_sources(data, aperture_radius=4.0, usable_margin=12)
     candidates = [
         _DetectedSource(x=float(row.x), y=float(row.y), peak=float(row.peak))
@@ -661,7 +749,6 @@ def _detect_image_sources(source_path: Path) -> list[_DetectedSource]:
         if np.isfinite(row.x) and np.isfinite(row.y) and np.isfinite(row.peak)
     ]
     candidates = _characterize_detected_sources(data, candidates)
-    height, width = int(data.shape[0]), int(data.shape[1])
     return _select_wcs_match_sources(candidates, width=width, height=height)
 
 
@@ -721,6 +808,122 @@ def _characterize_detected_sources(
     return characterized
 
 
+def _split_saturated_plateau_sources(
+    usable: Sequence[_DetectedSource],
+    *,
+    limit: int,
+) -> tuple[list[_DetectedSource], list[_DetectedSource]]:
+    peaks = np.asarray([float(source.peak) for source in usable], dtype=float)
+    max_peak = float(np.max(peaks))
+    exact_plateau_mask = np.isclose(peaks, max_peak, rtol=1e-4, atol=1.0)
+    exact_plateau_count = int(np.count_nonzero(exact_plateau_mask))
+    # Fully saturated stars share one background-subtracted peak. Stars just
+    # below that ceiling still have unreliable centroids, so once a clear
+    # ceiling pile-up exists, demote the whole near-ceiling band.
+    if exact_plateau_count >= max(_SATURATED_PEAK_PLATEAU_MIN_COUNT, limit // 10):
+        saturation_floor = max_peak * _SATURATED_PEAK_FLOOR_FRACTION
+        plateau_mask = peaks >= saturation_floor
+        preferred = [source for source, is_plateau in zip(usable, plateau_mask) if not is_plateau]
+        deferred = [source for source, is_plateau in zip(usable, plateau_mask) if is_plateau]
+        return preferred, deferred
+    return list(usable), []
+
+
+def _select_focused_wcs_match_sources(
+    sources: Sequence[_DetectedSource],
+    *,
+    width: int,
+    height: int,
+    crop_bounds: tuple[int, int, int, int],
+    focus_radius_px: float,
+    limit: int = _WCS_MATCH_SOURCE_LIMIT,
+) -> list[_DetectedSource]:
+    """Concentrate wide-field match detections inside the queried Gaia cone plus pointing-offset margin."""
+    usable = [
+        source
+        for source in sources
+        if np.isfinite(source.x)
+        and np.isfinite(source.y)
+        and np.isfinite(source.peak)
+        and 0.0 <= float(source.x) < float(max(width, 1))
+        and 0.0 <= float(source.y) < float(max(height, 1))
+    ]
+    if not usable:
+        return []
+
+    preferred, deferred = _split_saturated_plateau_sources(usable, limit=limit)
+    center_x = width / 2.0
+    center_y = height / 2.0
+    core_radius = float(focus_radius_px) * 1.15
+    x0, x1, y0, y1 = crop_bounds
+    core_bounds = (
+        max(float(x0), center_x - core_radius),
+        min(float(x1), center_x + core_radius),
+        max(float(y0), center_y - core_radius),
+        min(float(y1), center_y + core_radius),
+    )
+
+    def _pick_core_and_ring(pool: Sequence[_DetectedSource], target_limit: int) -> list[_DetectedSource]:
+        if target_limit <= 0 or not pool:
+            return []
+        core = [
+            source
+            for source in pool
+            if math.hypot(float(source.x) - center_x, float(source.y) - center_y) <= core_radius
+        ]
+        ring = [
+            source
+            for source in pool
+            if math.hypot(float(source.x) - center_x, float(source.y) - center_y) > core_radius
+        ]
+        core_quota = min(len(core), int(round(target_limit * 0.65)))
+        ring_quota = min(len(ring), target_limit - core_quota)
+        if core_quota + ring_quota < target_limit:
+            extra_core = min(len(core) - core_quota, target_limit - core_quota - ring_quota)
+            core_quota += extra_core
+            ring_quota = min(len(ring), target_limit - core_quota)
+        chosen_core = _spatially_thin_sources(
+            core,
+            width=width,
+            height=height,
+            limit=core_quota,
+            bounds=core_bounds,
+        )
+        chosen_ring = _spatially_thin_sources(
+            ring,
+            width=width,
+            height=height,
+            limit=ring_quota,
+            bounds=(float(x0), float(x1), float(y0), float(y1)),
+        )
+        # Interleave 2 core : 1 ring so early anchor slices see both centered
+        # and moderately offset (e.g. JNow mount) pointings.
+        merged: list[_DetectedSource] = []
+        core_idx = 0
+        ring_idx = 0
+        while len(merged) < target_limit and (core_idx < len(chosen_core) or ring_idx < len(chosen_ring)):
+            for _ in range(2):
+                if core_idx < len(chosen_core) and len(merged) < target_limit:
+                    merged.append(chosen_core[core_idx])
+                    core_idx += 1
+            if ring_idx < len(chosen_ring) and len(merged) < target_limit:
+                merged.append(chosen_ring[ring_idx])
+                ring_idx += 1
+        return merged
+
+    selected = _pick_core_and_ring(preferred, limit)
+    min_preferred = min(limit, max(80, _MINIMUM_FINAL_MATCHES * 5))
+    if len(selected) < min_preferred and deferred:
+        selected_keys = {(round(source.x, 3), round(source.y, 3)) for source in selected}
+        remaining = [
+            source
+            for source in deferred
+            if (round(source.x, 3), round(source.y, 3)) not in selected_keys
+        ]
+        selected.extend(_pick_core_and_ring(remaining, limit - len(selected)))
+    return selected[:limit]
+
+
 def _select_wcs_match_sources(
     sources: Sequence[_DetectedSource],
     *,
@@ -746,21 +949,7 @@ def _select_wcs_match_sources(
     if len(usable) <= limit:
         return usable
 
-    peaks = np.asarray([float(source.peak) for source in usable], dtype=float)
-    max_peak = float(np.max(peaks))
-    exact_plateau_mask = np.isclose(peaks, max_peak, rtol=1e-4, atol=1.0)
-    exact_plateau_count = int(np.count_nonzero(exact_plateau_mask))
-    # Fully saturated stars share one background-subtracted peak. Stars just
-    # below that ceiling still have unreliable centroids, so once a clear
-    # ceiling pile-up exists, demote the whole near-ceiling band.
-    if exact_plateau_count >= max(_SATURATED_PEAK_PLATEAU_MIN_COUNT, limit // 10):
-        saturation_floor = max_peak * _SATURATED_PEAK_FLOOR_FRACTION
-        plateau_mask = peaks >= saturation_floor
-        preferred = [source for source, is_plateau in zip(usable, plateau_mask) if not is_plateau]
-        deferred = [source for source, is_plateau in zip(usable, plateau_mask) if is_plateau]
-    else:
-        preferred = list(usable)
-        deferred = []
+    preferred, deferred = _split_saturated_plateau_sources(usable, limit=limit)
 
     selected = _spatially_thin_sources(preferred, width=width, height=height, limit=limit)
     # Only borrow saturated-plateau stars when the unsaturated pool is too thin.
@@ -792,6 +981,7 @@ def _spatially_thin_sources(
     height: int,
     limit: int,
     grid: int = _WCS_MATCH_SOURCE_GRID,
+    bounds: tuple[float, float, float, float] | None = None,
 ) -> list[_DetectedSource]:
     if limit <= 0 or not sources:
         return []
@@ -802,9 +992,17 @@ def _spatially_thin_sources(
     cell_count = max(1, int(grid) * int(grid))
     buckets: list[list[_DetectedSource]] = [[] for _ in range(cell_count)]
     grid_size = max(1, int(grid))
+    if bounds is not None:
+        bx0, bx1, by0, by1 = bounds
+        span_x = max(1.0, float(bx1) - float(bx0))
+        span_y = max(1.0, float(by1) - float(by0))
+    else:
+        bx0, by0 = 0.0, 0.0
+        span_x = float(max(width, 1))
+        span_y = float(max(height, 1))
     for source in ordered:
-        column = min(grid_size - 1, max(0, int(float(source.x) * grid_size / max(width, 1))))
-        row = min(grid_size - 1, max(0, int(float(source.y) * grid_size / max(height, 1))))
+        column = min(grid_size - 1, max(0, int((float(source.x) - bx0) * grid_size / span_x)))
+        row = min(grid_size - 1, max(0, int((float(source.y) - by0) * grid_size / span_y)))
         buckets[row * grid_size + column].append(source)
 
     selected: list[_DetectedSource] = []
@@ -874,8 +1072,15 @@ def _fit_gaia_wcs(
     gaia_coordinates = gaia_coordinates[finite_catalog]
     if len(catalog) < _MINIMUM_FINAL_MATCHES:
         return None
+    catalog_radii_px = np.hypot(catalog[:, 0], catalog[:, 1])
+    catalog_extent_px = float(np.percentile(catalog_radii_px, 98.0)) if len(catalog_radii_px) else 0.0
 
-    similarity = _find_similarity_solution(detected, catalog, seed)
+    similarity = _find_similarity_solution(
+        detected,
+        catalog,
+        seed,
+        catalog_extent_px=catalog_extent_px,
+    )
     if similarity is None or len(similarity.catalog_indices) < _MINIMUM_FINAL_MATCHES:
         return None
 
@@ -947,7 +1152,11 @@ def _fit_gaia_wcs(
         return None
     if not np.isfinite(p90_pixels) or p90_pixels > _MAXIMUM_FINAL_P90_PIXELS:
         return None
-    if not _matches_cover_image(detected[final_detected_indices], seed):
+    if not _matches_cover_image(
+        detected[final_detected_indices],
+        seed,
+        catalog_extent_px=catalog_extent_px,
+    ):
         return None
     if not _fitted_wcs_is_plausible(wcs, seed):
         return None
@@ -958,6 +1167,8 @@ def _find_similarity_solution(
     detected: np.ndarray,
     catalog: np.ndarray,
     seed: MetadataWcsSeed,
+    *,
+    catalog_extent_px: float | None = None,
 ) -> _SimilaritySolution | None:
     central_radius = min(seed.width, seed.height) * 0.43
     central_catalog = catalog[np.hypot(catalog[:, 0], catalog[:, 1]) <= central_radius]
@@ -968,8 +1179,11 @@ def _find_similarity_solution(
     detected_anchors = detected[:55]
     catalog_anchors = (central_catalog if len(central_catalog) >= 15 else catalog)[:55]
     diagonal = math.hypot(seed.width, seed.height)
-    image_lengths, image_angles = _pair_features(detected_anchors, 0.06 * diagonal, 0.9 * diagonal)
-    catalog_lengths, catalog_angles = _pair_features(catalog_anchors, 0.06 * diagonal, 1.2 * diagonal)
+    effective_diagonal = diagonal
+    if catalog_extent_px is not None and np.isfinite(catalog_extent_px) and catalog_extent_px > 0:
+        effective_diagonal = min(diagonal, max(200.0, float(catalog_extent_px) * 2.0))
+    image_lengths, image_angles = _pair_features(detected_anchors, 0.06 * effective_diagonal, 0.9 * effective_diagonal)
+    catalog_lengths, catalog_angles = _pair_features(catalog_anchors, 0.06 * effective_diagonal, 1.2 * effective_diagonal)
     if len(image_lengths) == 0 or len(catalog_lengths) == 0:
         return None
 
@@ -1370,12 +1584,23 @@ def _fit_wcs(pixel_points: np.ndarray, world_coordinates: SkyCoord, center: SkyC
         return None
 
 
-def _matches_cover_image(points: np.ndarray, seed: MetadataWcsSeed) -> bool:
+def _matches_cover_image(
+    points: np.ndarray,
+    seed: MetadataWcsSeed,
+    *,
+    catalog_extent_px: float | None = None,
+) -> bool:
     if len(points) < _MINIMUM_FINAL_MATCHES:
         return False
     x_span = float(np.ptp(points[:, 0]))
     y_span = float(np.ptp(points[:, 1]))
-    return x_span >= max(20.0, seed.width * 0.12) and y_span >= max(20.0, seed.height * 0.12)
+    min_x_span = max(20.0, seed.width * 0.12)
+    min_y_span = max(20.0, seed.height * 0.12)
+    if catalog_extent_px is not None and np.isfinite(catalog_extent_px) and catalog_extent_px > 0:
+        catalog_diameter = 2.0 * float(catalog_extent_px)
+        min_x_span = max(20.0, min(min_x_span, catalog_diameter * 0.25))
+        min_y_span = max(20.0, min(min_y_span, catalog_diameter * 0.25))
+    return x_span >= min_x_span and y_span >= min_y_span
 
 
 def _fitted_wcs_is_plausible(wcs: WCS, seed: MetadataWcsSeed) -> bool:

@@ -14,7 +14,7 @@ from astropy.coordinates import SkyCoord
 from astropy import units as u
 
 from photometry_app.core.error_calculations import compute_differential_mag_error, flux_error_to_mag_error
-from photometry_app.core.models import CatalogStar, LightCurvePoint, LightCurveSeries, PhotometryMeasurement
+from photometry_app.core.models import INSUFFICIENT_SKY_FLAG, CatalogStar, LightCurvePoint, LightCurveSeries, PhotometryMeasurement, quality_flags
 
 
 _REFERENCE_MAGNITUDE_MIN = 8.0
@@ -104,6 +104,8 @@ def apply_differential_photometry(
     measurements: list[PhotometryMeasurement],
     nearby_reference_count: int = DEFAULT_COMPS_PER_SET,
     comparison_pair_method: str = "catalog",
+    max_reference_weight: float | None = None,
+    use_huber_weighting: bool = False,
 ) -> list[PhotometryMeasurement]:
     grouped_references: dict[tuple[str, str | None], list[PhotometryMeasurement]] = defaultdict(list)
 
@@ -176,19 +178,24 @@ def apply_differential_photometry(
         comparison_source_ids = []
         comparison_source_names = []
         comparison_reference_flux = comparison_scatter = quality_weight = None
+        reference_flux_error = None
+        diagnostic = {"selection": "no usable reference"}
         if measurement.flux and measurement.flux > 0:
             key = (str(measurement.file_path), measurement.filter_name)
             reference_rows = grouped_references.get(key, [])
+            selection = "requested"
             if requested_ids:
                 nearby_references = [item for item in reference_rows if item.source_id in requested_ids]
                 nearby_references.sort(key=lambda item: requested_ids.index(item.source_id))
             elif (ranks := pair_ranks.get(_baseline_key(measurement)[:-1])):
                 available = {r.source_id: r for r in reference_rows if r.source_id != measurement.source_id}
                 pair = next((p for p in ranks if p[0] in available and p[1] in available), None)
+                selection = ("training-ranked pair" if pair else "catalog fallback: no complete ranked pair available")
                 nearby_references = ([available[s] for s in pair] if pair else
                                      _select_comparison_measurements(reference_rows, measurement,
                                                                      nearby_reference_count, typical_snr))
             else:
+                selection = "catalog" if comparison_pair_method == "catalog" else "catalog fallback: no training ranks"
                 nearby_references = _select_comparison_measurements(
                     reference_rows,
                     measurement,
@@ -201,6 +208,7 @@ def apply_differential_photometry(
                 # Express references in a common flux scale before averaging. This
                 # removes intrinsic luminosity while preserving frame transparency.
                 ensemble = nearby_references
+                scales = [1.0] * len(ensemble)
                 keys = [_baseline_key(row) for row in ensemble]
                 ensemble_size = len(requested_ids) if requested_ids else nearby_reference_count
                 if ensemble_size > 1 and all(key in baselines for key in keys):
@@ -209,7 +217,26 @@ def apply_differential_photometry(
                                         flux_error=None if row.flux_error is None else row.flux_error * scale)
                                 for row, scale in zip(ensemble, scales)]
                     comparison_scatter = _fractional_reference_scatter(ensemble)
-                reference_flux, reference_flux_error = _weighted_reference_flux(ensemble)
+                reference_flux, reference_flux_error, capped_coeffs = _weighted_reference_flux(
+                    ensemble,
+                    max_weight=max_reference_weight,
+                    use_huber_weighting=use_huber_weighting,
+                    return_coefficients=True,
+                )
+                if capped_coeffs is not None:
+                    weighted = True
+                    coefficients = capped_coeffs
+                else:
+                    inv = np.array([1/r.flux_error**2 if r.flux_error and r.flux_error > 0 else 0. for r in ensemble])
+                    weighted = np.isfinite(inv.sum()) and inv.sum() > 0
+                    coefficients = inv / inv.sum() if weighted else np.zeros(len(ensemble))
+                    if not weighted:
+                        order = np.argsort([r.flux for r in ensemble], kind="stable")
+                        coefficients[order[(len(order)-1)//2]] += .5
+                        coefficients[order[len(order)//2]] += .5
+                diagnostic = dict(selection=selection, missing_requested=sorted(set(requested_ids)-set(comparison_source_ids)),
+                                  combination="inverse variance" if weighted else "median",
+                                  scale=dict(zip(comparison_source_ids, scales)), weight=dict(zip(comparison_source_ids, coefficients)))
                 if reference_flux > 0:
                     comparison_reference_flux = reference_flux
                     differential_magnitude = -2.5 * math.log10(measurement.flux / reference_flux)
@@ -259,6 +286,8 @@ def apply_differential_photometry(
                 comparison_source_ids=comparison_source_ids,
                 comparison_source_names=comparison_source_names,
                 comparison_reference_flux=comparison_reference_flux,
+                comparison_reference_flux_error=reference_flux_error,
+                ensemble_diagnostics=diagnostic,
                 comparison_scatter=comparison_scatter,
                 quality_weight=quality_weight,
             )
@@ -355,7 +384,7 @@ def apply_measurement_quality_analysis(
 
             value = analysis_values[index]
             robust_z = None
-            if value is not None and global_center is not None and global_scale is not None and global_scale > 0:
+            if measurement.target_outlier_filter and value is not None and global_center is not None and global_scale is not None and global_scale > 0:
                 robust_z = abs(value - global_center) / global_scale
                 if robust_z > outlier_sigma and excluded:
                     flags.append(f"Global robust outlier (z={robust_z:.2f}).")
@@ -364,7 +393,7 @@ def apply_measurement_quality_analysis(
 
             hampel_z = _hampel_score(analysis_values, index, hampel_window)
             globally_unusual = robust_z is not None and robust_z > outlier_sigma
-            if hampel_z is not None and hampel_z > outlier_sigma and (
+            if measurement.target_outlier_filter and hampel_z is not None and hampel_z > outlier_sigma and (
                 excluded or (globally_unusual and _isolated_excursion(
                     ordered_rows, analysis_values, index, outlier_sigma, global_center, global_scale
                 ))
@@ -386,7 +415,7 @@ def apply_measurement_quality_analysis(
                 flags=_deduplicate_strings(flags),
                 quality_score=quality_score,
                 quality_weight=_measurement_quality_weight(
-                    measurement.differential_magnitude_error or measurement.flux_error,
+                    _point_analysis_error(measurement),
                     quality_score,
                 ),
                 excluded_from_analysis=excluded,
@@ -562,25 +591,112 @@ def _reference_flux_error(references: list[PhotometryMeasurement]) -> float | No
     return math.sqrt(sum(error * error for error in valid_errors)) / len(valid_errors)
 
 
-def _weighted_reference_flux(references: list[PhotometryMeasurement]) -> tuple[float, float | None]:
+def _cap_normalized_weights(weights: np.ndarray, max_weight: float) -> np.ndarray:
+    """Water-fill cap so no single comparison star exceeds max(max_weight, 1/n)."""
+    w = np.asarray(weights, dtype=float).copy()
+    positive = np.isfinite(w) & (w > 0)
+    n_pos = int(np.count_nonzero(positive))
+    if n_pos == 0:
+        return np.zeros_like(w)
+    w = np.where(positive, w, 0.0)
+    cap = max(float(max_weight), 1.0 / n_pos)
+    if cap >= 1.0:
+        return w / float(np.sum(w))
+    fixed = np.zeros(w.size, dtype=bool)
+    result = np.zeros(w.size, dtype=float)
+    remaining_mass = 1.0
+    for _ in range(n_pos + 1):
+        free = positive & (~fixed)
+        if not np.any(free):
+            break
+        free_sum = float(np.sum(w[free]))
+        if free_sum <= 0:
+            break
+        trial = (w[free] / free_sum) * remaining_mass
+        over = trial > cap + 1e-12
+        if not np.any(over):
+            result[free] = trial
+            break
+        free_indices = np.where(free)[0]
+        over_indices = free_indices[over]
+        result[over_indices] = cap
+        fixed[over_indices] = True
+        remaining_mass = max(0.0, 1.0 - float(np.sum(result[fixed])))
+    total = float(np.sum(result))
+    return result / total if total > 0 else np.where(positive, 1.0 / n_pos, 0.0)
+
+
+def _weighted_reference_flux(
+    references: list[PhotometryMeasurement],
+    *,
+    max_weight: float | None = None,
+    use_huber_weighting: bool = False,
+    return_coefficients: bool = False,
+) -> tuple[float, float | None] | tuple[float, float | None, np.ndarray | None]:
     valid_rows = [item for item in references if item.flux is not None and item.flux > 0]
     if not valid_rows:
-        return 0.0, None
+        return (0.0, None, None) if return_coefficients else (0.0, None)
 
     weighted_rows = [item for item in valid_rows if item.flux_error is not None and item.flux_error > 0]
     if not weighted_rows:
         reference_flux = median(item.flux for item in valid_rows if item.flux is not None)
-        return reference_flux, _reference_flux_error(valid_rows)
+        err = _reference_flux_error(valid_rows)
+        return (reference_flux, err, None) if return_coefficients else (reference_flux, err)
 
-    weights = np.asarray([1.0 / (item.flux_error * item.flux_error) for item in weighted_rows], dtype=float)
+    errors = np.asarray([item.flux_error for item in weighted_rows], dtype=float)
+    variances = errors * errors
+    inv_variances = 1.0 / variances
     fluxes = np.asarray([item.flux for item in weighted_rows if item.flux is not None], dtype=float)
-    weight_sum = float(np.sum(weights))
+    weight_sum = float(np.sum(inv_variances))
     if not np.isfinite(weight_sum) or weight_sum <= 0:
         reference_flux = median(item.flux for item in valid_rows if item.flux is not None)
-        return reference_flux, _reference_flux_error(valid_rows)
+        err = _reference_flux_error(valid_rows)
+        return (reference_flux, err, None) if return_coefficients else (reference_flux, err)
 
-    reference_flux = float(np.sum(fluxes * weights) / weight_sum)
+    has_cap = max_weight is not None and math.isfinite(float(max_weight)) and 0.0 < float(max_weight) < 1.0 and len(weighted_rows) > 1
+    if use_huber_weighting and len(weighted_rows) >= 3:
+        # 3-step Huber-IRLS comparison ensemble: automatically downweights any single comparison star
+        # hit by a cosmic ray, cloud patch, or unflagged variability on this frame.
+        cur_w = inv_variances.copy()
+        norm_weights = np.zeros_like(cur_w)
+        reference_flux = 0.0
+        for step in range(3):
+            if has_cap:
+                norm_weights = _cap_normalized_weights(cur_w, float(max_weight))
+            else:
+                ws = float(np.sum(cur_w))
+                norm_weights = (cur_w / ws) if ws > 0 else np.full(cur_w.size, 1.0 / cur_w.size)
+            reference_flux = float(np.sum(fluxes * norm_weights))
+            if step < 2 and reference_flux > 0:
+                resid = np.abs(fluxes - reference_flux)
+                sig_c = np.maximum(errors, 0.015 * reference_flux)
+                hub = np.minimum(1.0, (2.0 * sig_c) / np.maximum(resid, 1e-9))
+                cur_w = inv_variances * hub
+        reference_error = math.sqrt(max(0.0, float(np.sum((norm_weights ** 2) * variances))))
+        if return_coefficients:
+            full_coeffs = np.zeros(len(references), dtype=float)
+            weighted_lookup = {id(row): float(coeff) for row, coeff in zip(weighted_rows, norm_weights)}
+            for idx, row in enumerate(references):
+                full_coeffs[idx] = weighted_lookup.get(id(row), 0.0)
+            return reference_flux, reference_error, full_coeffs
+        return reference_flux, reference_error
+
+    if has_cap:
+        norm_weights = _cap_normalized_weights(inv_variances, float(max_weight))
+        reference_flux = float(np.sum(fluxes * norm_weights))
+        reference_error = math.sqrt(max(0.0, float(np.sum((norm_weights ** 2) * variances))))
+        if return_coefficients:
+            full_coeffs = np.zeros(len(references), dtype=float)
+            weighted_lookup = {id(row): float(coeff) for row, coeff in zip(weighted_rows, norm_weights)}
+            for idx, row in enumerate(references):
+                full_coeffs[idx] = weighted_lookup.get(id(row), 0.0)
+            return reference_flux, reference_error, full_coeffs
+        return reference_flux, reference_error
+
+    reference_flux = float(np.sum(fluxes * inv_variances) / weight_sum)
     reference_error = math.sqrt(1.0 / weight_sum)
+    if return_coefficients:
+        return reference_flux, reference_error, None
     return reference_flux, reference_error
 
 
@@ -611,7 +727,7 @@ def _differential_magnitude_error(
     return scale * math.sqrt(max(0.0, fractional_variance))
 
 
-def _instrumental_magnitude_error(measurement: PhotometryMeasurement) -> float | None:
+def _instrumental_magnitude_error(measurement: PhotometryMeasurement | LightCurvePoint) -> float | None:
     if measurement.flux is None or measurement.flux_error is None:
         return None
     value = flux_error_to_mag_error(measurement.flux, measurement.flux_error)
@@ -849,6 +965,8 @@ def build_overview_light_curve_layers(
 @dataclass(frozen=True, slots=True)
 class _OverviewFrameContext:
     comparison_reference_flux: float | None
+    comparison_reference_flux_error: float | None
+    comparison_source_ids: tuple[str, ...]
     zero_point_magnitude: float | None
     zero_point_magnitude_error: float | None
     standard_zero_point_magnitude: float | None
@@ -860,6 +978,8 @@ def _overview_frame_contexts(target_rows: list[PhotometryMeasurement]) -> dict[t
     for row in target_rows:
         contexts[(str(row.file_path), row.filter_name)] = _OverviewFrameContext(
             comparison_reference_flux=row.comparison_reference_flux,
+            comparison_reference_flux_error=row.comparison_reference_flux_error,
+            comparison_source_ids=tuple(row.comparison_source_ids),
             zero_point_magnitude=row.zero_point_magnitude,
             zero_point_magnitude_error=row.zero_point_magnitude_error,
             standard_zero_point_magnitude=row.standard_zero_point_magnitude,
@@ -936,6 +1056,7 @@ def _build_light_curve_series_from_rows(
             quality_weight=row.quality_weight,
             excluded_from_analysis=row.excluded_from_analysis,
             exclusion_reasons=list(row.exclusion_reasons),
+            flags=list(row.flags),
             is_saturated=row.is_saturated,
         )
         for row in ordered_rows
@@ -978,14 +1099,11 @@ def _overview_light_curve_point_from_row(
             and reference_flux > 0
         ):
             differential_magnitude = -2.5 * math.log10(row.flux / reference_flux)
-            differential_magnitude_error = _differential_magnitude_error(
-                row.flux,
-                row.flux_error,
-                reference_flux,
-                row.flux_error,
-            )
-            if differential_magnitude_error is None:
-                differential_magnitude_error = _instrumental_magnitude_error(row)
+            # A comparison in its own denominator has correlated errors.
+            if row.source_id not in context.comparison_source_ids:
+                differential_magnitude_error = _differential_magnitude_error(
+                    row.flux, row.flux_error, reference_flux, context.comparison_reference_flux_error
+                )
             comparison_reference_flux = reference_flux
         if (
             calibrated_magnitude is None
@@ -995,12 +1113,10 @@ def _overview_light_curve_point_from_row(
             calibrated_magnitude = float(row.instrumental_magnitude + context.zero_point_magnitude)
             if row.flux is not None and row.flux > 0 and row.flux_error is not None and row.flux_error >= 0:
                 target_mag_error = (2.5 / math.log(10.0)) * (row.flux_error / row.flux)
-                if context.zero_point_magnitude_error is not None:
+                if context.zero_point_magnitude_error is not None and row.source_id not in context.comparison_source_ids:
                     calibrated_magnitude_error = float(
                         compute_differential_mag_error(target_mag_error, context.zero_point_magnitude_error)
                     )
-                else:
-                    calibrated_magnitude_error = float(target_mag_error)
         if (
             standard_magnitude is None
             and row.instrumental_magnitude is not None
@@ -1009,12 +1125,10 @@ def _overview_light_curve_point_from_row(
             standard_magnitude = float(row.instrumental_magnitude + context.standard_zero_point_magnitude)
             if row.flux is not None and row.flux > 0 and row.flux_error is not None and row.flux_error >= 0:
                 target_mag_error = (2.5 / math.log(10.0)) * (row.flux_error / row.flux)
-                if context.standard_zero_point_magnitude_error is not None:
+                if context.standard_zero_point_magnitude_error is not None and row.source_id not in context.comparison_source_ids:
                     standard_magnitude_error = float(
                         compute_differential_mag_error(target_mag_error, context.standard_zero_point_magnitude_error)
                     )
-                else:
-                    standard_magnitude_error = float(target_mag_error)
     return LightCurvePoint(
         observation_time=row.midpoint_utc,
         file_path=row.file_path,
@@ -1033,6 +1147,7 @@ def _overview_light_curve_point_from_row(
         quality_weight=row.quality_weight,
         excluded_from_analysis=row.excluded_from_analysis,
         exclusion_reasons=list(row.exclusion_reasons),
+        flags=list(row.flags),
         is_saturated=row.is_saturated,
     )
 
@@ -1073,6 +1188,9 @@ def _isolated_excursion(rows, values, index, sigma, center, scale) -> bool:
     if all((neighbor - center) * (value - center) > 0 and abs(neighbor - center) > sigma * scale
            for neighbor in (left, right)):
         return False
+    # Preserve fast-rise exponential-decay stellar flare peaks (sharp brightening followed by cooling tail).
+    if (value - center) < -sigma * scale and (right - center) < -1.5 * scale:
+        return False
     t0, t1, t2 = (row.midpoint_utc for row in rows[index - 1:index + 2])
     if t0 is None or t1 is None or t2 is None:
         return False
@@ -1105,6 +1223,8 @@ def _has_hard_quality_flag(flags: list[str]) -> bool:
         "non-2d image",
         "saturated",
         "invalid osc samples",
+        "invalid source pixels",
+        INSUFFICIENT_SKY_FLAG.lower(),
         "fallback is disabled",
         "osc uncertainty unavailable",
     )
@@ -1112,7 +1232,7 @@ def _has_hard_quality_flag(flags: list[str]) -> bool:
 
 
 def _soft_flag_count(flags: list[str]) -> int:
-    return sum(1 for flag in flags if not _has_hard_quality_flag([flag]))
+    return sum(1 for flag in quality_flags(flags) if not _has_hard_quality_flag([flag]))
 
 
 def _measurement_quality_weight(error_value: float | None, quality_score: float) -> float | None:
@@ -1205,12 +1325,12 @@ def _point_analysis_value(point: LightCurvePoint) -> float | None:
     return None
 
 
-def _point_analysis_error(point: LightCurvePoint) -> float:
-    if point.differential_magnitude_error is not None and point.differential_magnitude_error > 0:
+def _point_analysis_error(point: LightCurvePoint | PhotometryMeasurement) -> float | None:
+    if point.differential_magnitude is not None:
         return point.differential_magnitude_error
-    if point.flux_error is not None and point.flux_error > 0:
-        return point.flux_error
-    return float("nan")
+    if point.instrumental_magnitude is not None:
+        return _instrumental_magnitude_error(point)
+    return point.flux_error
 
 
 def _reduced_chi_square(values: np.ndarray, errors: np.ndarray) -> float | None:

@@ -13,12 +13,12 @@ from uuid import uuid4
 
 import numpy as np
 from astropy import units as u
-from astropy.coordinates import AltAz, EarthLocation, SkyCoord
+from astropy.coordinates import AltAz, Angle, EarthLocation, SkyCoord
 from astropy.time import Time
 from astropy.utils import iers
 
 from .image_io import read_header
-from .scanner import parse_observation_timestamp
+from .scanner import exposure_times
 from .transit_catalog import CLEAR_FILTERS, EXOCLOCK, limb_coefficients
 from .transit_fit import fit_transit
 from .transit_plot import TRANSIT_PLOT_LAYOUT, save_transit_figures
@@ -30,11 +30,20 @@ def transit_input_signature(planets, rows, settings):
                r.differential_magnitude_error, r.excluded_from_analysis, r.is_saturated, r.comparison_source_ids,
                r.exposure_seconds, str(r.observation_time), r.exclusion_reasons)
               for r in rows if r.source_id in hosts and not r.is_reference]
-    state = [sorted(inputs, key=lambda v: (v[0], v[1])), [p.metadata for p in planets],
+    state = ["exposure-timing-v2", sorted(inputs, key=lambda v: (v[0], v[1])), [p.metadata for p in planets],
              settings.theme, settings.custom_theme_colors, settings.observer_name, settings.telescope,
              settings.camera, settings.site_name, settings.observation_timezone, settings.observing_site_latitude_deg,
              settings.observing_site_longitude_deg, settings.observing_site_elevation_m]
     return sha256(json.dumps(state, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def midpoint_bjd_tdb(utc, target):
+    """Barycentric JD TDB from observer UTC midpoints with attached EarthLocation."""
+    if utc.location is None:
+        raise ValueError("Observer location is required")
+    with iers.conf.set_temp("auto_download", False), iers.conf.set_temp("auto_max_age", None):
+        light_time = utc.light_travel_time(target, kind="barycentric", ephemeris="builtin")
+        return (utc.tdb + light_time).jd
 
 
 def _frame(row, settings):
@@ -42,29 +51,8 @@ def _frame(row, settings):
     seconds = row.duration_seconds
     if seconds is None or seconds <= 0:
         raise ValueError("Missing exposure length")
-    scale = str(header.get("TIMESYS", "UTC")).strip().lower()
-    if scale not in {"utc", "tai", "tt"}:
-        raise ValueError("Unknown image clock")
-    ref = str(header.get("TREFPOS", "TOPOCENTER")).strip().upper()
-    if ref not in {"TOPOCENTER", "TOPOCENTRIC"}:
-        raise ValueError("Image time is already corrected to another location")
-    for key, fraction in (("DATE-AVG", 0), ("MJD-AVG", 0), ("DATE-OBS", .5),
-                          ("MJD-OBS", .5), ("DATE-END", -.5), ("MJD-END", -.5)):
-        if key not in header:
-            continue
-        if key.startswith("MJD"):
-            instant = Time(float(header[key]), format="mjd", scale=scale)
-        elif scale == "utc":
-            timezone_name = "UTC" if "TIMESYS" in header else settings.observation_timezone
-            dt = parse_observation_timestamp(header[key], timezone_name)
-            if dt is None:
-                raise ValueError("Unreadable exposure timestamp")
-            instant = Time(dt)
-        else:
-            instant = Time(header[key], scale=scale)
-        utc = (instant + (fraction * seconds) * u.s).utc
-        break
-    else:
+    _, utc, key = exposure_times(header, seconds)
+    if utc is None:
         raise ValueError("No image timestamp")
     if all(k in header for k in ("OBSGEO-X", "OBSGEO-Y", "OBSGEO-Z")):
         location = EarthLocation.from_geocentric(*(float(header[k]) for k in ("OBSGEO-X", "OBSGEO-Y", "OBSGEO-Z")), unit=u.m)
@@ -83,7 +71,7 @@ def _frame(row, settings):
             location = EarthLocation.from_geocentric(0, 0, 0, unit=u.m)
             site_source = "Earth center (site unknown)"
         else:
-            location = EarthLocation.from_geodetic(longitude, latitude, float(elevation) * u.m)
+            location = EarthLocation.from_geodetic(Angle(longitude, unit=u.deg), Angle(latitude, unit=u.deg), float(elevation) * u.m)
     air = next((header[k] for k in ("AIRMASS", "SECZ", "SECAIRM", "AIRMAS") if k in header), None)
     try:
         air = float(air)
@@ -105,16 +93,16 @@ def _save(record, directory, settings, rows, excluded):
             writer = csv.writer(f)
             writer.writerow(["file", "midpoint_utc", "bjd_tdb", "exposure_s", "phase", "relative_flux", "relative_flux_error",
                              "baseline", "normalized_flux", "error", "expected", "fit", "residual", "airmass",
-                             "comparison_stars", "excluded_reason"])
+                             "comparison_stars", "excluded_reason", "exposure_start_utc", "midpoint_jd_utc"])
             fit = record["fit"]
             for i, frame in enumerate(rows):
                 writer.writerow([frame["file"], frame["utc"], frame["bjd"], frame["seconds"], fit["phase"][i],
                                  frame["flux"], frame["error"], fit["trend"][i], fit["normalized"][i],
                                  fit["uncertainty"][i], fit["expected"][i], fit["model"][i] if fit["fitted"] else "",
                                  fit["residuals"][i] if fit["fitted"] else "", frame["airmass"],
-                                 ", ".join(frame["comparisons"]), ""])
+                                 ", ".join(frame["comparisons"]), "", frame["start_utc"], frame["jd_utc"]])
             for filename, reason in excluded:
-                writer.writerow([filename] + [""] * 14 + [reason])
+                writer.writerow([filename] + [""] * 14 + [reason, "", ""])
         (stage / "Fit.json").write_text(json.dumps(record, allow_nan=False, indent=2), encoding="utf-8")
         stage.rename(final)
     return str(final / "Transit.png")
@@ -128,7 +116,7 @@ def _analyze_run(planet, band, frames, rejected, settings, directory, cancel):
     fit = fit_transit(t, flux, error, seconds, air, params, limb, cancel)
     equipment = frames[0]["equipment"]
     record = dict(planet=params, catalog=planet.metadata.get("transit_catalog_source", EXOCLOCK), catalog_date=planet.metadata["transit_catalog_date"],
-                  filter=band, date=frames[0]["utc"][:10], start_utc=frames[0]["utc"], span_hours=float(np.ptp(t)*24),
+                  filter=band, date=frames[0]["utc"][:10], start_utc=frames[0]["start_utc"], span_hours=float(np.ptp(t)*24),
                   target_radec_deg=[planet.ra_deg, planet.dec_deg],
                   midpoints_utc=[f["utc"] for f in frames],
                   observer=equipment["OBSERVER"] or settings.observer_name,
@@ -198,7 +186,7 @@ def make_transit_reports(planets, measurements, settings, directory, progress, c
                     times.append(utc)
                     sites.append(site)
                     airs.append(air)
-                    frames.append(dict(file=str(row.file_path), utc=utc.isot, seconds=float(sec), flux=float(flux),
+                    frames.append(dict(file=str(row.file_path), utc=utc.isot, start_utc=(row.exposure_start_utc.isoformat() if row.exposure_start_utc else (utc - sec/2*u.s).isot), jd_utc=float(utc.jd), seconds=float(sec), flux=float(flux),
                                        error=float(error), comparisons=row.comparison_source_ids, time_key=key,
                                        site_source=site_source, equipment=equipment,
                                        site_deg_m=None if site_source.startswith("Earth center") else
@@ -211,9 +199,9 @@ def make_transit_reports(planets, measurements, settings, directory, progress, c
                 continue
             locations = EarthLocation.from_geocentric(*[u.Quantity([getattr(s, axis) for s in sites])
                                                          for axis in "xyz"])
-            utc = Time([t.jd for t in times], format="jd", scale="utc", location=locations)
+            utc = Time([t.jd1 for t in times], [t.jd2 for t in times], format="jd", scale="utc", location=locations)
             with iers.conf.set_temp("auto_download", False), iers.conf.set_temp("auto_max_age", None):
-                bjds = (utc.tdb + utc.light_travel_time(coord)).jd
+                bjds = midpoint_bjd_tdb(utc, coord)
                 airs = np.array(airs)
                 missing = ~np.isfinite(airs) | (airs < 1)
                 airs[missing] = np.nan

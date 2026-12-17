@@ -298,7 +298,7 @@ class PipelineIntegrationTest(unittest.TestCase):
 
         self.assertEqual(metadata.aavso_chart_id, "X12345ABC")
 
-        self.assertEqual(metadata.time_standard, "BJD_TDB")
+        self.assertEqual(metadata.time_standard, "UTC")
 
         self.assertTrue(metadata.transformed)
 
@@ -1668,6 +1668,121 @@ class PipelineIntegrationTest(unittest.TestCase):
                 results[0][1].reasons,
 
             )
+
+    def test_aligned_group_fallback_caps_retries_when_all_solves_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            object_dir = root / "Files" / "M 35"
+            object_dir.mkdir(parents=True)
+            for idx in range(15):
+                header = fits.Header()
+                header["DATE-OBS"] = f"2026-12-15T04:{idx:02d}:00"
+                header["RA"] = 92.27
+                header["DEC"] = 24.34
+                header["FOCALLEN"] = 250.0
+                header["XPIXSZ"] = 3.76
+                header["YPIXSZ"] = 3.76
+                fits.PrimaryHDU(data=np.ones((32, 48), dtype=np.float32), header=header).writeto(
+                    object_dir / f"frame_{idx:03d}.fit"
+                )
+            (root / ".photometry-settings.json").write_text(
+                json.dumps({"cache_dir": ".photometry-cache"}),
+                encoding="utf-8",
+            )
+            pipeline = PhotometryPipeline()
+            report = pipeline.scan_workspace(root)
+            settings = AppSettings.from_root(root)
+            settings.astrometry_api_key = None
+
+            def always_fail(source_path, _cache_dir, **_kwargs):
+                return PlateSolveResult(
+                    source_path=source_path,
+                    status=WcsStatus.UNSOLVED,
+                    solved_field=None,
+                    reasons=["Gaia WCS fallback could not find an unambiguous star-pattern match."],
+                )
+
+            progress: list[str] = []
+            with (
+                patch(
+                    "photometry_app.core.pipeline.solve_wcs_from_metadata_and_gaia",
+                    side_effect=always_fail,
+                ) as local_solver,
+                patch("photometry_app.core.pipeline.AstrometryNetClient"),
+            ):
+                results = pipeline._resolve_summary_fields(
+                    report.object_summaries[0].files,
+                    settings,
+                    progress_callback=progress.append,
+                )
+
+            # 1 representative + at most 3 backup attempts, never all 15 frames.
+            self.assertEqual(local_solver.call_count, 4)
+            self.assertEqual(len(results), 15)
+            self.assertTrue(all(result.solved_field is None for _scan, result in results))
+            self.assertTrue(any("Skipped 11 remaining aligned frame(s)" in line for line in progress))
+
+    def test_aligned_group_fallback_reuses_successful_backup_frame(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            object_dir = root / "Files" / "M 35"
+            object_dir.mkdir(parents=True)
+            for idx in range(10):
+                header = fits.Header()
+                header["DATE-OBS"] = f"2026-12-15T04:{idx:02d}:00"
+                header["RA"] = 92.27
+                header["DEC"] = 24.34
+                header["FOCALLEN"] = 250.0
+                header["XPIXSZ"] = 3.76
+                header["YPIXSZ"] = 3.76
+                fits.PrimaryHDU(data=np.ones((32, 48), dtype=np.float32), header=header).writeto(
+                    object_dir / f"frame_{idx:03d}.fit"
+                )
+            (root / ".photometry-settings.json").write_text(
+                json.dumps({"cache_dir": ".photometry-cache"}),
+                encoding="utf-8",
+            )
+            pipeline = PhotometryPipeline()
+            report = pipeline.scan_workspace(root)
+            settings = AppSettings.from_root(root)
+            settings.astrometry_api_key = None
+
+            def fail_first_only(source_path, _cache_dir, **_kwargs):
+                if source_path.name == "frame_000.fit":
+                    return PlateSolveResult(
+                        source_path=source_path,
+                        status=WcsStatus.UNSOLVED,
+                        solved_field=None,
+                        reasons=["Cloudy representative frame."],
+                    )
+                return PlateSolveResult(
+                    source_path=source_path,
+                    status=WcsStatus.SOLVED,
+                    solved_field=SolvedField(
+                        center_ra_deg=92.27,
+                        center_dec_deg=24.34,
+                        radius_deg=3.25,
+                        width=48,
+                        height=32,
+                        wcs_path=source_path,
+                    ),
+                    reasons=[],
+                )
+
+            with (
+                patch(
+                    "photometry_app.core.pipeline.solve_wcs_from_metadata_and_gaia",
+                    side_effect=fail_first_only,
+                ) as local_solver,
+                patch("photometry_app.core.pipeline.AstrometryNetClient"),
+            ):
+                results = pipeline._resolve_summary_fields(report.object_summaries[0].files, settings)
+
+            # Frame 0 fails -> backup frame succeeds -> remaining 8 frames reuse it!
+            self.assertEqual(local_solver.call_count, 2)
+            self.assertEqual(len(results), 10)
+            self.assertIsNone(results[0][1].solved_field)
+            self.assertEqual(sum(1 for _scan, result in results if result.solved_field is not None), 9)
 
 
 

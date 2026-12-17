@@ -32,17 +32,24 @@ import requests
 
 from photometry_app.core.image_io import read_header
 from photometry_app.core.models import CatalogStar, FieldCatalog, SolvedField
+from photometry_app.core.service_mirrors import (
+    FAILOVER_HTTP_STATUSES as _VIZIER_FAILOVER_HTTP_STATUSES,
+    VIZIER_MIRROR_SERVERS as _VIZIER_MIRRORS,
+    VIZIER_MIRRORS as _VIZIER_MIRROR_POOL,
+    query_esa_gaia_dr3_cone,
+    query_mast_panstarrs_cone,
+    query_noirlab_des_dr1_cone,
+    query_simbad_with_fallback,
+    query_skymapper_dr4_cone,
+    query_vizier_region_with_fallback,
+)
 from photometry_app.core.wcs import _raise_if_wcs_solve_cancelled, celestial_wcs, validate_wcs
-
-
-_VIZIER_MIRRORS = ("vizier.cfa.harvard.edu", "vizier.idia.ac.za")
-_VIZIER_FAILOVER_HTTP_STATUSES = {404, 429, 500, 502, 503, 504}
 
 _GAIA_DR3_VIZIER_COLUMNS = (
     "Source",
     "RA_ICRS",
     "DE_ICRS",
-    "Gmag",
+    "+Gmag",
     "Plx",
     "e_Plx",
     "pmRA",
@@ -507,7 +514,8 @@ class CatalogService:
 
         self._cache_dir.mkdir(parents=True, exist_ok=True)
 
-        self._preferred_vizier_server = vizier_conf.server
+        self._preferred_vizier_server = _VIZIER_MIRROR_POOL.preferred(vizier_conf.server)
+        self._last_gaia_source = self._preferred_vizier_server
 
 
 
@@ -621,7 +629,7 @@ class CatalogService:
                 tile_options=gaia_tile_options,
             )
             if progress_callback is not None:
-                progress_callback(f"Gaia DR3 lookup complete: {len(gaia_stars)} star(s) returned via {self._preferred_vizier_server}.")
+                progress_callback(f"Gaia DR3 lookup complete: {len(gaia_stars)} star(s) returned via {self._last_gaia_source}.")
             enrich_notes = enrich_gaia_stars_with_standard_catalogs(
                 gaia_stars,
                 solved_field,
@@ -1101,21 +1109,41 @@ class CatalogService:
         min_magnitude: float,
         max_magnitude: float,
     ) -> list[CatalogStar]:
-        vizier = Vizier(
-            columns=list(_PANSTARRS_VIZIER_COLUMNS),
-            row_limit=-1,
-            column_filters={"rmag": f"{float(min_magnitude):.3f}..{float(max_magnitude):.3f}"},
-        )
         last_error: Exception | None = None
+        stars: list[CatalogStar] = []
         for attempt in range(2):
             try:
-                tables = vizier.query_region(center, radius=radius, catalog=_PANSTARRS_VIZIER_CATALOG)
-                return self._panstarrs_stars_from_tables(tables, min_magnitude=min_magnitude, max_magnitude=max_magnitude)
+                tables = self._query_vizier_region(
+                    center,
+                    radius,
+                    _PANSTARRS_VIZIER_CATALOG,
+                    columns=list(_PANSTARRS_VIZIER_COLUMNS),
+                    row_limit=-1,
+                    column_filters={"rmag": f"{float(min_magnitude):.3f}..{float(max_magnitude):.3f}"},
+                )
+                stars = self._panstarrs_stars_from_tables(tables, min_magnitude=min_magnitude, max_magnitude=max_magnitude)
+                last_error = None
+                break
             except Exception as exc:
                 last_error = exc
                 if attempt == 0 and _is_vizier_empty_parse_error(exc):
                     continue
-                raise
+                break
+        if stars:
+            return stars
+        try:
+            mast_rows = query_mast_panstarrs_cone(
+                center,
+                radius,
+                min_magnitude=min_magnitude,
+                max_magnitude=max_magnitude,
+            )
+            if mast_rows:
+                return self._panstarrs_stars_from_tables([mast_rows], min_magnitude=min_magnitude, max_magnitude=max_magnitude)
+        except Exception:
+            if last_error is not None:
+                raise last_error
+            return []
         if last_error is not None:
             raise last_error
         return []
@@ -1128,21 +1156,41 @@ class CatalogService:
         min_magnitude: float,
         max_magnitude: float,
     ) -> list[CatalogStar]:
-        vizier = Vizier(
-            columns=list(_SKYMAPPER_VIZIER_COLUMNS),
-            row_limit=-1,
-            column_filters={"rPSF": f"{float(min_magnitude):.3f}..{float(max_magnitude):.3f}"},
-        )
         last_error: Exception | None = None
+        stars: list[CatalogStar] = []
         for attempt in range(2):
             try:
-                tables = vizier.query_region(center, radius=radius, catalog=_SKYMAPPER_VIZIER_CATALOG)
-                return self._skymapper_stars_from_tables(tables, min_magnitude=min_magnitude, max_magnitude=max_magnitude)
+                tables = self._query_vizier_region(
+                    center,
+                    radius,
+                    _SKYMAPPER_VIZIER_CATALOG,
+                    columns=list(_SKYMAPPER_VIZIER_COLUMNS),
+                    row_limit=-1,
+                    column_filters={"rPSF": f"{float(min_magnitude):.3f}..{float(max_magnitude):.3f}"},
+                )
+                stars = self._skymapper_stars_from_tables(tables, min_magnitude=min_magnitude, max_magnitude=max_magnitude)
+                last_error = None
+                break
             except Exception as exc:
                 last_error = exc
                 if attempt == 0 and _is_vizier_empty_parse_error(exc):
                     continue
-                raise
+                break
+        if stars:
+            return stars
+        try:
+            sm_rows = query_skymapper_dr4_cone(
+                center,
+                radius,
+                min_magnitude=min_magnitude,
+                max_magnitude=max_magnitude,
+            )
+            if sm_rows:
+                return self._skymapper_stars_from_tables([sm_rows], min_magnitude=min_magnitude, max_magnitude=max_magnitude)
+        except Exception:
+            if last_error is not None:
+                raise last_error
+            return []
         if last_error is not None:
             raise last_error
         return []
@@ -1155,21 +1203,41 @@ class CatalogService:
         min_magnitude: float,
         max_magnitude: float,
     ) -> list[CatalogStar]:
-        vizier = Vizier(
-            columns=list(_DES_VIZIER_COLUMNS),
-            row_limit=-1,
-            column_filters={"rmag": f"{float(min_magnitude):.3f}..{float(max_magnitude):.3f}"},
-        )
         last_error: Exception | None = None
+        stars: list[CatalogStar] = []
         for attempt in range(2):
             try:
-                tables = vizier.query_region(center, radius=radius, catalog=_DES_VIZIER_CATALOG)
-                return self._des_stars_from_tables(tables, min_magnitude=min_magnitude, max_magnitude=max_magnitude)
+                tables = self._query_vizier_region(
+                    center,
+                    radius,
+                    _DES_VIZIER_CATALOG,
+                    columns=list(_DES_VIZIER_COLUMNS),
+                    row_limit=-1,
+                    column_filters={"rmag": f"{float(min_magnitude):.3f}..{float(max_magnitude):.3f}"},
+                )
+                stars = self._des_stars_from_tables(tables, min_magnitude=min_magnitude, max_magnitude=max_magnitude)
+                last_error = None
+                break
             except Exception as exc:
                 last_error = exc
                 if attempt == 0 and _is_vizier_empty_parse_error(exc):
                     continue
-                raise
+                break
+        if stars:
+            return stars
+        try:
+            des_rows = query_noirlab_des_dr1_cone(
+                center,
+                radius,
+                min_magnitude=min_magnitude,
+                max_magnitude=max_magnitude,
+            )
+            if des_rows:
+                return self._des_stars_from_tables([des_rows], min_magnitude=min_magnitude, max_magnitude=max_magnitude)
+        except Exception:
+            if last_error is not None:
+                raise last_error
+            return []
         if last_error is not None:
             raise last_error
         return []
@@ -1410,21 +1478,40 @@ class CatalogService:
         *,
         max_magnitude: float,
     ) -> list[CatalogStar]:
-        vizier = Vizier(
-            columns=list(_PANSTARRS_VIZIER_COLUMNS),
-            row_limit=-1,
-            column_filters={"rmag": f"..{float(max_magnitude):.3f}"},
-        )
         last_error: Exception | None = None
+        galaxies: list[CatalogStar] = []
         for attempt in range(2):
             try:
-                tables = vizier.query_region(center, radius=radius, catalog=_PANSTARRS_VIZIER_CATALOG)
-                return self._panstarrs_galaxies_from_tables(tables, max_magnitude=max_magnitude)
+                tables = self._query_vizier_region(
+                    center,
+                    radius,
+                    _PANSTARRS_VIZIER_CATALOG,
+                    columns=list(_PANSTARRS_VIZIER_COLUMNS),
+                    row_limit=-1,
+                    column_filters={"rmag": f"..{float(max_magnitude):.3f}"},
+                )
+                galaxies = self._panstarrs_galaxies_from_tables(tables, max_magnitude=max_magnitude)
+                last_error = None
+                break
             except Exception as exc:
                 last_error = exc
                 if attempt == 0 and _is_vizier_empty_parse_error(exc):
                     continue
-                raise
+                break
+        if galaxies:
+            return galaxies
+        try:
+            mast_rows = query_mast_panstarrs_cone(
+                center,
+                radius,
+                max_magnitude=max_magnitude,
+            )
+            if mast_rows:
+                return self._panstarrs_galaxies_from_tables([mast_rows], max_magnitude=max_magnitude)
+        except Exception:
+            if last_error is not None:
+                raise last_error
+            return []
         if last_error is not None:
             raise last_error
         return []
@@ -1436,21 +1523,40 @@ class CatalogService:
         *,
         max_magnitude: float,
     ) -> list[CatalogStar]:
-        vizier = Vizier(
-            columns=list(_SKYMAPPER_VIZIER_COLUMNS),
-            row_limit=-1,
-            column_filters={"rPSF": f"..{float(max_magnitude):.3f}"},
-        )
         last_error: Exception | None = None
+        galaxies: list[CatalogStar] = []
         for attempt in range(2):
             try:
-                tables = vizier.query_region(center, radius=radius, catalog=_SKYMAPPER_VIZIER_CATALOG)
-                return self._skymapper_galaxies_from_tables(tables, max_magnitude=max_magnitude)
+                tables = self._query_vizier_region(
+                    center,
+                    radius,
+                    _SKYMAPPER_VIZIER_CATALOG,
+                    columns=list(_SKYMAPPER_VIZIER_COLUMNS),
+                    row_limit=-1,
+                    column_filters={"rPSF": f"..{float(max_magnitude):.3f}"},
+                )
+                galaxies = self._skymapper_galaxies_from_tables(tables, max_magnitude=max_magnitude)
+                last_error = None
+                break
             except Exception as exc:
                 last_error = exc
                 if attempt == 0 and _is_vizier_empty_parse_error(exc):
                     continue
-                raise
+                break
+        if galaxies:
+            return galaxies
+        try:
+            sm_rows = query_skymapper_dr4_cone(
+                center,
+                radius,
+                max_magnitude=max_magnitude,
+            )
+            if sm_rows:
+                return self._skymapper_galaxies_from_tables([sm_rows], max_magnitude=max_magnitude)
+        except Exception:
+            if last_error is not None:
+                raise last_error
+            return []
         if last_error is not None:
             raise last_error
         return []
@@ -1462,24 +1568,44 @@ class CatalogService:
         *,
         max_magnitude: float,
     ) -> list[CatalogStar]:
-        vizier = Vizier(
-            columns=list(_DES_VIZIER_COLUMNS),
-            row_limit=-1,
-            column_filters={
-                "rmag": f"..{float(max_magnitude):.3f}",
-                "S/Gr": f"<{DES_GALAXY_CLASS_MAX:.3f}",
-            },
-        )
         last_error: Exception | None = None
+        galaxies: list[CatalogStar] = []
         for attempt in range(2):
             try:
-                tables = vizier.query_region(center, radius=radius, catalog=_DES_VIZIER_CATALOG)
-                return self._des_galaxies_from_tables(tables, max_magnitude=max_magnitude)
+                tables = self._query_vizier_region(
+                    center,
+                    radius,
+                    _DES_VIZIER_CATALOG,
+                    columns=list(_DES_VIZIER_COLUMNS),
+                    row_limit=-1,
+                    column_filters={
+                        "rmag": f"..{float(max_magnitude):.3f}",
+                        "S/Gr": f"<{DES_GALAXY_CLASS_MAX:.3f}",
+                    },
+                )
+                galaxies = self._des_galaxies_from_tables(tables, max_magnitude=max_magnitude)
+                last_error = None
+                break
             except Exception as exc:
                 last_error = exc
                 if attempt == 0 and _is_vizier_empty_parse_error(exc):
                     continue
-                raise
+                break
+        if galaxies:
+            return galaxies
+        try:
+            des_rows = query_noirlab_des_dr1_cone(
+                center,
+                radius,
+                max_magnitude=max_magnitude,
+                max_star_class=DES_GALAXY_CLASS_MAX,
+            )
+            if des_rows:
+                return self._des_galaxies_from_tables([des_rows], max_magnitude=max_magnitude)
+        except Exception:
+            if last_error is not None:
+                raise last_error
+            return []
         if last_error is not None:
             raise last_error
         return []
@@ -1808,6 +1934,7 @@ class CatalogService:
 
             column_filters["Gmag"] = f"<{float(maximum_magnitude):.3f}"
 
+        last_error: Exception | None = None
         for attempt in range(2):
             try:
                 tables = self._query_vizier_region(
@@ -1818,10 +1945,26 @@ class CatalogService:
                     row_limit=-1 if row_limit is None else max(1, int(row_limit)),
                     column_filters=column_filters,
                 )
+                self._last_gaia_source = self._preferred_vizier_server
                 return self._gaia_stars_from_tables(tables)
             except Exception as exc:
-                if attempt == 1 or not _is_vizier_empty_parse_error(exc):
-                    raise
+                last_error = exc
+                if attempt == 0 and _is_vizier_empty_parse_error(exc):
+                    continue
+                break
+        try:
+            esa_stars = query_esa_gaia_dr3_cone(
+                center,
+                radius,
+                maximum_magnitude=maximum_magnitude,
+                row_limit=row_limit,
+            )
+        except Exception:
+            if last_error is not None:
+                raise last_error
+            raise
+        self._last_gaia_source = "ESA Gaia Archive"
+        return esa_stars
 
     def _query_vizier_region(
         self,
@@ -1833,29 +1976,21 @@ class CatalogService:
         row_limit: int = -1,
         column_filters: dict[str, str] | None = None,
     ) -> object:
-        servers = tuple(dict.fromkeys((self._preferred_vizier_server, vizier_conf.server, *_VIZIER_MIRRORS)))
-        for server in servers:
-            vizier = Vizier(
-                vizier_server=server,
-                columns=columns,
-                row_limit=row_limit,
-                column_filters=column_filters or {},
-            )
-            try:
-                tables = vizier.query_region(center, radius=radius, catalog=catalog)
-                # Astroquery returns None for HTML (e.g. an outage notice) and an empty TableList for no matches.
-                if tables is None:
-                    raise TableParseError(f"{server} returned no VizieR table response for {catalog}.")
-            except (requests.ConnectionError, requests.Timeout, requests.HTTPError, TableParseError) as exc:
-                if server == servers[-1]:
-                    raise
-                if isinstance(exc, requests.HTTPError) and (
-                    exc.response is None or exc.response.status_code not in _VIZIER_FAILOVER_HTTP_STATUSES
-                ):
-                    raise
-                continue
-            self._preferred_vizier_server = server
-            return tables
+        tables, server = query_vizier_region_with_fallback(
+            center,
+            radius,
+            catalog,
+            columns=columns,
+            row_limit=row_limit,
+            column_filters=column_filters,
+            vizier_cls=Vizier,
+            primary_server=vizier_conf.server,
+            preferred_server=self._preferred_vizier_server,
+            pass_timeout_kwarg=False,
+            pass_column_filters_kwarg=True,
+        )
+        self._preferred_vizier_server = server
+        return tables
 
 
 
@@ -2232,7 +2367,7 @@ class CatalogService:
 
         if row_limit is not None:
 
-            suffix += f"_n{max(1, int(row_limit))}"
+            suffix += f"_n{max(1, int(row_limit))}_gasc"
 
         if gaia_field_needs_tiles(solved_field):
 
@@ -2345,6 +2480,10 @@ def summarize_catalog_service_error(error: str | BaseException) -> str:
 
         "vizier.cds.unistra.fr" in lowered_message
 
+        or "vizier.cfa.harvard.edu" in lowered_message
+
+        or "vizier.idia.ac.za" in lowered_message
+
         or "viz-bin/votable" in lowered_message
 
         or "i/355/gaiadr3" in lowered_message
@@ -2376,6 +2515,30 @@ def summarize_catalog_service_error(error: str | BaseException) -> str:
             )
 
         return "Could not reach the VizieR catalog service for the Gaia/VSX lookup. Check the network connection or try again later."
+
+    simbad_lookup = (
+
+        "simbad.cds.unistra.fr" in lowered_message
+
+        or "simbad.harvard.edu" in lowered_message
+
+        or "simbad.cfa.harvard.edu" in lowered_message
+
+        or "simbad.idia.ac.za" in lowered_message
+
+        or "simbad/sim-tap" in lowered_message
+
+        or "capabilities endpoint" in lowered_message
+
+    )
+
+    if simbad_lookup:
+
+        if "timed out" in lowered_message or "timeout" in lowered_message:
+
+            return "Could not reach SIMBAD or its mirrors before the request timed out. Retry after a moment."
+
+        return "Could not reach SIMBAD or its mirrors. Check the network connection or try again later."
 
     if isinstance(error, requests.RequestException):
 
@@ -2519,22 +2682,6 @@ def fetch_catalog_target_details(
 
 
 
-    simbad = Simbad()
-
-    try:
-
-        simbad.TIMEOUT = max(1, int(round(float(timeout_seconds))))
-
-    except Exception:
-
-        pass
-
-    simbad.ROW_LIMIT = 1
-
-    simbad.add_votable_fields("ids", "otype", "sp_type", "V")
-
-
-
     result = None
 
     search_radii_arcsec: list[float] = []
@@ -2553,7 +2700,16 @@ def fetch_catalog_target_details(
 
         try:
 
-            result = simbad.query_region(target_coord, radius=search_radius_arcsec * u.arcsec)
+            result, _server = query_simbad_with_fallback(
+                lambda simbad, query_radius=search_radius_arcsec: simbad.query_region(
+                    target_coord,
+                    radius=query_radius * u.arcsec,
+                ),
+                simbad_cls=Simbad,
+                votable_fields=("ids", "otype", "sp_type", "V"),
+                row_limit=1,
+                timeout_seconds=timeout_seconds,
+            )
 
         except Exception:
 
@@ -2631,29 +2787,19 @@ def fetch_catalog_targets_at_coordinate(
 
 
 
-    simbad = Simbad()
-
-    try:
-
-        simbad.TIMEOUT = max(1, int(round(float(timeout_seconds))))
-
-    except Exception:
-
-        pass
-
-    simbad.ROW_LIMIT = max(1, int(row_limit))
-
-    # Modern astroquery SIMBAD (TAP) already returns ICRS degrees as ra/dec.
-    # Do not request legacy ra(d)/dec(d) formatting fields — they raise ValueError.
-    simbad.add_votable_fields("ids", "otype", "sp_type", "V", "ra", "dec")
-
-
-
     search_radius_arcsec = max(0.5, float(radius_arcsec))
 
     try:
 
-        result = simbad.query_region(target_coord, radius=search_radius_arcsec * u.arcsec)
+        # Modern astroquery SIMBAD (TAP) already returns ICRS degrees as ra/dec.
+        # Do not request legacy ra(d)/dec(d) formatting fields — they raise ValueError.
+        result, _server = query_simbad_with_fallback(
+            lambda simbad: simbad.query_region(target_coord, radius=search_radius_arcsec * u.arcsec),
+            simbad_cls=Simbad,
+            votable_fields=("ids", "otype", "sp_type", "V", "ra", "dec"),
+            row_limit=max(1, int(row_limit)),
+            timeout_seconds=timeout_seconds,
+        )
 
     except Exception:
 

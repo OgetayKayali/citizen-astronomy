@@ -43,7 +43,7 @@ def category_color(kind):
         return "#d7bcff"
     if "cluster" in kind or kind == "asterism":
         return "#f6d28f"
-    if "nebula" in kind or "remnant" in kind:
+    if "nebula" in kind or "remnant" in kind or "hii" in kind:
         return "#8de4d2"
     if "star" in kind and "cloud" not in kind:
         return "#b7d9ff"

@@ -10,6 +10,21 @@ from photometry_app.core.models import PhotometryMeasurement
 from photometry_app.core.reference_pairs import rank_reference_pairs
 
 
+def test_catalog_exclusion_and_training_eligibility_have_different_scopes():
+    from photometry_app.core.matching import select_reference_stars
+    from photometry_app.core.models import CatalogStar
+    def star(name, seconds, **metadata):
+        return CatalogStar("gaia", name, name, seconds/3600, 0., 12., False, metadata=metadata)
+    vsx = star("known variable",0)
+    # Close ordinary neighbors, Gaia variability and motion metadata alone are not vetoes.
+    a = star("A",31, phot_variable_flag="VARIABLE", pm_ra=800.)
+    b = star("B",32)
+    pool = select_reference_stars([star("inside",29),a,b],[vsx])
+    assert {s.source_id for s in pool} == {"A","B"}
+    data = {"A":np.zeros(10),"B":np.ones(10),"missing":np.r_[np.zeros(9),np.nan]}
+    assert rank_reference_pairs(data,"pair_scatter") == [("A","B")]
+
+
 def test_field_ranking_can_reject_two_stars_that_drift_together():
     t = np.arange(24)
     series = {"a": 0.2*t, "b": 0.2*t+1, "c": np.sin(t)*0.01,

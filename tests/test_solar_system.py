@@ -522,6 +522,7 @@ class SolarSystemTest(unittest.TestCase):
         self.assertEqual(kwargs["params"]["-filter"], 3600.0)
 
         self.assertEqual(kwargs["params"]["-loc"], "807")
+        self.assertEqual(kwargs["params"]["-observer"], "807")
 
         self.assertEqual(kwargs["params"]["-objFilter"], "101")
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 import math
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -111,7 +112,8 @@ class PhotometryErrorTest(unittest.TestCase):
         self.assertFalse(_is_near_saturated(60000.0, 65535.0, False))
         self.assertFalse(_is_near_saturated(65535.0, 65535.0, True))
 
-    def test_measure_targets_uses_local_fwhm_per_source_in_adaptive_mode(self) -> None:
+    @patch("photometry_app.core.photometry._read_detector_mask", return_value=None)
+    def test_measure_targets_uses_local_fwhm_per_source_in_adaptive_mode(self, _mask_reader) -> None:
         data = np.zeros((120, 120), dtype=float)
         self._add_gaussian_star(data, x_center=35.0, y_center=40.0, sigma=1.1, amplitude=4000.0)
         self._add_gaussian_star(data, x_center=80.0, y_center=78.0, sigma=2.7, amplitude=4000.0)

@@ -105,6 +105,7 @@ class OcDialog(QDialog):
             star_name=log.star_name,
             source_id=log.source_id,
             t0_hjd=log.t0_hjd,
+            epoch_basis=log.epoch_basis,
             period_days=log.period_days,
             oc_kind=log.oc_kind or EXTREMUM_MAXIMUM,
             records=list(log.records),
@@ -138,6 +139,10 @@ class OcDialog(QDialog):
             self._t0_spin.setValue(float(log.t0_hjd))
         self._t0_spin.valueChanged.connect(self._handle_ephemeris_changed)
 
+        self._clock_selector = QComboBox(self)
+        self._clock_selector.addItems(["HJD", "JD UTC", "BJD TDB"])
+        self._clock_selector.setCurrentText(log.epoch_basis)
+        self._clock_selector.currentTextChanged.connect(self._handle_ephemeris_changed)
         self._period_spin = QDoubleSpinBox(self)
         self._period_spin.setDecimals(8)
         self._period_spin.setRange(0.0, 10000.0)
@@ -172,7 +177,8 @@ class OcDialog(QDialog):
         ephemeris.setSpacing(12)
         for label_text, widget in (
             ("Star", self._star_name_edit),
-            ("T₀ (HJD)", self._t0_spin),
+            ("Epoch date", self._t0_spin),
+            ("Epoch convention", self._clock_selector),
             ("Period (d)", self._period_spin),
             ("Uses", self._kind_selector),
         ):
@@ -471,6 +477,7 @@ class OcDialog(QDialog):
     def _handle_ephemeris_changed(self) -> None:
         t0 = float(self._t0_spin.value())
         period = float(self._period_spin.value())
+        self._log.epoch_basis = self._clock_selector.currentText()
         self._log.t0_hjd = t0 if t0 > 0 else None
         self._log.period_days = period if period > 0 else None
         self._log.oc_kind = str(self._kind_selector.currentData() or EXTREMUM_MAXIMUM)
@@ -650,7 +657,7 @@ class OcDialog(QDialog):
             values = [
                 record.session_name,
                 record.kind,
-                f"{record.jd:.6f}",
+                f"{record.jd:.6f} ({record.time_basis})",
                 "" if record.jd_error is None else f"{record.jd_error:.6f}",
                 "" if record.magnitude is None else f"{record.magnitude:.4f}",
                 record.filter_name,
@@ -668,9 +675,9 @@ class OcDialog(QDialog):
         if t0 is None or period is None or period <= 0:
             self._oc_plot.show_message("Set T₀ and period to plot O–C.")
             return
-        residuals = compute_oc_residuals(self._log.records, t0_hjd=t0, period_days=period, kind=self._log.oc_kind)
+        residuals = compute_oc_residuals(self._log.records, t0_hjd=t0, period_days=period, kind=self._log.oc_kind, epoch_basis=self._log.epoch_basis)
         if not residuals:
-            self._oc_plot.show_message(f"No {self._log.oc_kind} times in the log yet.")
+            self._oc_plot.show_message(f"No {self._log.oc_kind} times matching the {self._log.epoch_basis} epoch.")
             return
         self._oc_plot.plot_points(
             np.asarray([residual.epoch for residual in residuals], dtype=float),

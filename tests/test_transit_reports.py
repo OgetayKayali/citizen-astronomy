@@ -153,7 +153,7 @@ def test_utc_axis_uses_exposure_times_across_midnight(planet):
     for ax, phase_ax in zip(utc.axes, phase_fig.axes):
         np.testing.assert_equal(ax.containers[0].lines[0].get_xdata(), dates)
         np.testing.assert_equal(ax.containers[0].lines[0].get_ydata(), phase_ax.containers[0].lines[0].get_ydata())
-    assert residual.get_xlabel() == "Time (UTC)"
+    assert residual.get_xlabel() == "Exposure midpoint (UTC)"
     assert "Predicted midpoint\n00:00 UTC" in [text.get_text() for text in main.texts]
     assert main.get_lines()[1].get_xdata()[1] == pytest.approx(np.mean(dates[1:3]), abs=1e-9, rel=0)
     assert any("02 Dec 2026" in text.get_text() for text in utc.texts)

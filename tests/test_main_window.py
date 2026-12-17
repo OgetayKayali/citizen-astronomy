@@ -16226,7 +16226,8 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
     def test_fold_locks_phase_zero_to_literature_epoch_when_available(self) -> None:
 
         measurement_time = datetime(2026, 3, 16, 1, 0, 0)
-        epoch_hjd = float(Time(measurement_time).jd)
+        from photometry_app.core.heliocentric_time import HeliocentricEpoch
+        epoch_hjd = float(HeliocentricEpoch(0., 10., 20.).observation_dates([measurement_time])[0])
         series = LightCurveSeries(
             object_name="Demo",
             source_id="vsx-1",
@@ -16311,7 +16312,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         self.assertFalse(self.window._phase_anchor_selector.isEnabled())
         self.assertEqual(self.window._phase_anchor_label.text(), "Literature Epoch")
         work_log = self.window._work_log_output.toPlainText()
-        self.assertIn(f"phase 0 is locked to literature epoch HJD {epoch_hjd:.5f}", work_log)
+        self.assertIn(f"phase 0 uses literature epoch HJD {epoch_hjd:.5f}", work_log)
         self.assertIn("AAVSO export stays a time-series file in JD, not this folded phase view", work_log)
 
 
@@ -25675,11 +25676,10 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         # The new airglow extends above the old 32-degree cutoff.
         self.assertGreater(max(visible_alpha_values) - min(visible_alpha_values), 20)
 
-    def test_sky_view_bortle_brightens_zenith_and_horizon_independently_of_ground(self) -> None:
+    def test_sky_view_bortle_brightens_zenith_and_horizon_and_stays_seamless_without_ground(self) -> None:
         widget = _SkyAtlasViewWidget()
         widget.set_observation_time(datetime(2026, 3, 20, 0, tzinfo=UTC))
         rect = QRectF(0, 0, 640, 400)
-        widget.set_show_ground(False)
 
         def glow(altitude):
             direction = widget._horizon_vector_from_az_alt(90.0, altitude)
@@ -25688,6 +25688,8 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
             color = image.pixelColor(image.width() // 2, image.height() // 2)
             return color.greenF() * color.alphaF()
 
+        # With Horizon enabled, Bortle brightens both zenith and horizon, with horizon brighter than zenith.
+        widget.set_show_ground(True)
         zenith = []
         horizon = []
         for bortle in range(1, 10):
@@ -25698,8 +25700,28 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         self.assertTrue(all(a < b for a, b in zip(zenith, zenith[1:])))
         self.assertTrue(all(a < b for a, b in zip(horizon, horizon[1:])))
         self.assertEqual(glow(-25.0), 0.0)
+
+        # With Horizon removed, skyglow is uniform across the entire celestial sphere (no shelf at alt=0°).
+        widget.set_show_ground(False)
+        uniform_zenith = []
+        for bortle in range(1, 10):
+            widget.set_bortle_class(bortle)
+            above = glow(5.0)
+            high = glow(85.0)
+            below = glow(-25.0)
+            self.assertAlmostEqual(above, high, places=6)
+            self.assertAlmostEqual(below, high, places=6)
+            uniform_zenith.append(high)
+        self.assertTrue(all(a < b for a, b in zip(uniform_zenith, uniform_zenith[1:])))
+
+        # Verify GL atmosphere fragment shader also outputs uniform zenith glow when ground is disabled.
+        shader = widget._gl_atmosphere_mask_layer._FRAGMENT_SHADER_SOURCE
+        self.assertIn("if (u_ground_enabled < 0.5)", shader)
+        self.assertIn("u_zenith_glow.rgb * u_zenith_glow.a", shader)
+
         widget.set_atmosphere_enabled(False)
         self.assertEqual(glow(5.0), 0.0)
+        self.assertEqual(glow(-25.0), 0.0)
 
 
     def test_sky_view_ground_mask_preserves_split_edge_ground_when_horizon_center_is_offscreen(self) -> None:
@@ -56165,7 +56187,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
             self.assertEqual(updated_settings.observation_timezone, "America/New_York")
 
-            self.assertEqual(updated_settings.time_standard, "BJD_TDB")
+            self.assertEqual(updated_settings.time_standard, "UTC")
 
             self.assertTrue(updated_settings.transformed)
 
@@ -56963,6 +56985,18 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
             dialog.close()
 
 
+
+    def test_settings_dialog_retained_sky_minimum(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            settings = AppSettings.defaults(root)
+            dialog = SettingsDialog(root, settings, parent=self.window)
+            self.assertEqual(dialog._minimum_sky_pixels_input.minimum(), 5)
+            dialog._minimum_sky_pixels_input.setValue(38)
+            self.assertEqual(dialog.build_settings().minimum_sky_pixels, 38)
+            dialog._restore_defaults()
+            self.assertEqual(dialog.build_settings().minimum_sky_pixels, settings.minimum_sky_pixels)
+            dialog.close()
 
     def test_settings_dialog_default_button_restores_product_defaults(self) -> None:
 

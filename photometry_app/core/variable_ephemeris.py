@@ -16,6 +16,12 @@ from astroquery.vizier import Vizier
 import numpy as np
 import requests
 
+from photometry_app.core.heliocentric_time import HeliocentricEpoch
+from photometry_app.core.service_mirrors import (
+    query_simbad_with_fallback,
+    query_vizier_constraints_with_fallback,
+    query_vizier_region_with_fallback,
+)
 from photometry_app.core.settings import (
     DEFAULT_EPHEMERIS_MIN_ALTITUDE_DEG,
     normalize_ephemeris_min_altitude_deg,
@@ -197,7 +203,7 @@ def compute_variable_ephemeris(
     resolved_timezone_name = _timezone_label(zone, timezone_name)
     min_altitude_deg = normalize_ephemeris_min_altitude_deg(min_altitude_deg)
     night_start, night_end = _local_night_window(now_local, zone, location)
-    current_epoch = current_ephemeris_epoch(star, now_utc)
+    current_epoch = current_ephemeris_epoch(star, now_utc, location)
     current_phase = None if current_epoch is None else current_epoch % 1.0
     events: list[VariableEphemerisEvent] = []
     if star.period_days is not None and star.period_days > 0 and star.epoch_hjd is not None:
@@ -251,11 +257,12 @@ def compute_variable_ephemeris(
     )
 
 
-def current_ephemeris_epoch(star: VsxEphemerisStar, now: datetime) -> float | None:
-    """Cycle count E = (JD − reference epoch) / period. The fractional part is the phase."""
+def current_ephemeris_epoch(star: VsxEphemerisStar, now: datetime, location: EarthLocation | None = None) -> float | None:
+    """Cycle count using an HJD reference epoch assumed to be on UTC."""
     if star.period_days is None or star.period_days <= 0 or star.epoch_hjd is None:
         return None
-    elapsed_days = _datetime_to_jd(_as_utc(now)) - float(star.epoch_hjd)
+    clock = HeliocentricEpoch(star.epoch_hjd, star.ra_deg, star.dec_deg)
+    elapsed_days = clock.observation_dates(_as_utc(now), location) - star.epoch_hjd
     return elapsed_days / float(star.period_days)
 
 
@@ -567,13 +574,17 @@ def _lookup_vsx_via_simbad(name: str, timeout_seconds: float) -> VsxEphemerisSta
     coordinate = _simbad_coordinate(name, timeout_seconds)
     if coordinate is None:
         return None
-    vizier = Vizier(columns=["*"], row_limit=8)
     try:
-        vizier.TIMEOUT = max(1, int(round(timeout_seconds)))
-    except Exception:
-        pass
-    try:
-        tables = vizier.query_region(coordinate, radius=_SIMBAD_CONE_ARCSEC * u.arcsec, catalog=_VSX_CATALOG)
+        tables, _server = query_vizier_region_with_fallback(
+            coordinate,
+            _SIMBAD_CONE_ARCSEC * u.arcsec,
+            _VSX_CATALOG,
+            columns=["*"],
+            row_limit=8,
+            timeout_seconds=timeout_seconds,
+            vizier_cls=Vizier,
+            pass_column_filters_kwarg=False,
+        )
     except Exception:
         return None
     stars = _vsx_stars_from_vizier_tables(tables, source="VizieR VSX")
@@ -583,13 +594,17 @@ def _lookup_vsx_via_simbad(name: str, timeout_seconds: float) -> VsxEphemerisSta
 
 
 def _query_vsx_vizier(*, Name: str, timeout_seconds: float, row_limit: int) -> object:
-    vizier = Vizier(columns=["*"], row_limit=max(1, int(row_limit)))
     try:
-        vizier.TIMEOUT = max(1, int(round(timeout_seconds)))
-    except Exception:
-        pass
-    try:
-        return vizier.query_constraints(catalog=_VSX_CATALOG, Name=Name)
+        tables, _server, _failures = query_vizier_constraints_with_fallback(
+            _VSX_CATALOG,
+            columns=["*"],
+            row_limit=max(1, int(row_limit)),
+            timeout_seconds=timeout_seconds,
+            vizier_cls=Vizier,
+            pass_timeout_kwarg=False,
+            Name=Name,
+        )
+        return tables
     except Exception:
         return None
 
@@ -680,7 +695,8 @@ def _upcoming_events(
     epoch_hjd = float(star.epoch_hjd or 0.0)
     if period_days <= 0:
         return []
-    now_jd = _datetime_to_jd(now_utc)
+    clock = HeliocentricEpoch(epoch_hjd, star.ra_deg, star.dec_deg)
+    now_jd = clock.observation_dates(now_utc, location)
     start_jd = now_jd - _LOOKBACK_DAYS
     kinds = event_kinds_for_variability_type(star.variability_type)
     window_days = _LOOKBACK_DAYS + _HORIZON_DAYS
@@ -690,9 +706,10 @@ def _upcoming_events(
     for kind, phase_offset in kinds:
         elapsed_cycles = ((start_jd - epoch_hjd) / period_days) - phase_offset
         first_cycle = int(math.ceil(elapsed_cycles - 1e-8))
-        for cycle in range(first_cycle, first_cycle + per_kind):
-            event_jd = epoch_hjd + (float(cycle) + phase_offset) * period_days
-            utc = _jd_to_datetime(event_jd)
+        cycles = range(first_cycle, first_cycle + per_kind)
+        dates = epoch_hjd + (np.asarray(cycles) + phase_offset) * period_days
+        for cycle, instant in zip(cycles, clock.observer_times(dates, location), strict=True):
+            utc = _time_to_datetime(instant)
             local, altitude_deg, sun_altitude_deg, is_night, is_up = _condition_at_time(
                 star,
                 utc,
@@ -940,18 +957,14 @@ def _observer_location(
 
 
 def _simbad_coordinate(name: str, timeout_seconds: float) -> SkyCoord | None:
-    simbad = Simbad()
     try:
-        simbad.TIMEOUT = max(1, int(round(timeout_seconds)))
-    except Exception:
-        pass
-    simbad.ROW_LIMIT = 1
-    try:
-        simbad.add_votable_fields("ra", "dec")
-    except Exception:
-        pass
-    try:
-        result = simbad.query_object(name)
+        result, _server = query_simbad_with_fallback(
+            lambda simbad: simbad.query_object(name),
+            simbad_cls=Simbad,
+            votable_fields=("ra", "dec"),
+            row_limit=1,
+            timeout_seconds=timeout_seconds,
+        )
     except Exception:
         return None
     if result is None or len(result) == 0:

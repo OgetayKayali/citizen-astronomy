@@ -287,6 +287,7 @@ class ExportersTest(unittest.TestCase):
                         object_name="R_Cas",
                         file_path=root / "Files" / "R_Cas" / "a.fits",
                         observation_time=datetime(2026, 3, 16, 1, 0, 0),
+                        exposure_seconds=60.0,
                         filter_name="R",
                         ra_deg=10.0,
                         dec_deg=20.0,
@@ -307,6 +308,7 @@ class ExportersTest(unittest.TestCase):
                         object_name="R_Cas",
                         file_path=root / "Files" / "R_Cas" / "b.fits",
                         observation_time=datetime(2026, 3, 16, 2, 0, 0),
+                        exposure_seconds=60.0,
                         filter_name="R",
                         ra_deg=10.2,
                         dec_deg=20.2,
@@ -501,7 +503,7 @@ class ExportersTest(unittest.TestCase):
 
             self.assertIn("julian_date_utc", accepted_csv)
             self.assertIn("R Cas", accepted_csv)
-            self.assertEqual(accepted_json["schema"], "science-observation-v3")
+            self.assertEqual(accepted_json["schema"], "science-observation-v4")
             self.assertEqual(accepted_json["observation_count"], 1)
             self.assertEqual(accepted_json["rows"][0]["source_name"], "R Cas")
             self.assertEqual(accepted_json["rows"][0]["comparison_source_count"], 1)
@@ -520,7 +522,7 @@ class ExportersTest(unittest.TestCase):
             self.assertEqual(accepted_json["rows"][0]["aavso_mtype_candidate"], "DIF")
             self.assertNotIn("SNR 2.5 is below the analysis threshold.", accepted_csv)
             self.assertIn("SNR 2.5 is below the analysis threshold.", rejected_csv)
-            self.assertEqual(rejected_json["schema"], "science-observation-v3")
+            self.assertEqual(rejected_json["schema"], "science-observation-v4")
             self.assertEqual(rejected_json["observation_count"], 1)
             self.assertEqual(rejected_json["rows"][0]["excluded_from_analysis"], True)
             self.assertEqual(rejected_json["rows"][0]["comparison_method"], "none")
@@ -528,9 +530,9 @@ class ExportersTest(unittest.TestCase):
             self.assertEqual(rejected_json["rows"][0]["aavso_mtype_candidate"], "DIF")
             self.assertIn("accepted_usage_count", reference_csv)
             self.assertIn("Comp 1", reference_csv)
-            self.assertEqual(reduction_manifest["observation_schema"], "science-observation-v3")
+            self.assertEqual(reduction_manifest["observation_schema"], "science-observation-v4")
             self.assertEqual(provenance_manifest["schema"], "science-provenance-v1")
-            self.assertEqual(provenance_manifest["observation_schema"], "science-observation-v3")
+            self.assertEqual(provenance_manifest["observation_schema"], "science-observation-v4")
             self.assertEqual(provenance_manifest["accepted_observation_count"], 1)
             self.assertEqual(provenance_manifest["rejected_observation_count"], 1)
             self.assertEqual(provenance_manifest["calibration_state_counts"]["zero_point_calibrated_untransformed"], 1)
@@ -566,6 +568,7 @@ class ExportersTest(unittest.TestCase):
                         object_name="R_Cas",
                         file_path=measurement_path,
                         observation_time=datetime(2026, 3, 16, 1, 0, 0),
+                        exposure_seconds=60.0,
                         filter_name="R",
                         ra_deg=10.0,
                         dec_deg=20.0,
@@ -589,6 +592,7 @@ class ExportersTest(unittest.TestCase):
                         object_name="R_Cas",
                         file_path=measurement_path,
                         observation_time=datetime(2026, 3, 16, 1, 0, 0),
+                        exposure_seconds=60.0,
                         filter_name="R",
                         ra_deg=10.2,
                         dec_deg=20.2,
@@ -609,6 +613,7 @@ class ExportersTest(unittest.TestCase):
                         object_name="R_Cas",
                         file_path=measurement_path,
                         observation_time=datetime(2026, 3, 16, 1, 0, 0),
+                        exposure_seconds=60.0,
                         filter_name="R",
                         ra_deg=10.3,
                         dec_deg=20.3,
@@ -697,6 +702,7 @@ class ExportersTest(unittest.TestCase):
                         object_name="Demo",
                         file_path=measurement_path,
                         observation_time=datetime(2026, 3, 16, 1, 0, 0),
+                        exposure_seconds=60.0,
                         filter_name="L",
                         standard_magnitude=12.1, standard_magnitude_error=0.012,
                         standard_catalog_source="vsp", standard_catalog_band="V",
@@ -757,6 +763,7 @@ class ExportersTest(unittest.TestCase):
                         object_name="R_Cas",
                         file_path=measurement_path,
                         observation_time=datetime(2026, 3, 16, 1, 0, 0),
+                        exposure_seconds=60.0,
                         filter_name="R",
                         ra_deg=10.0,
                         dec_deg=20.0,
@@ -783,6 +790,7 @@ class ExportersTest(unittest.TestCase):
                         object_name="R_Cas",
                         file_path=measurement_path,
                         observation_time=datetime(2026, 3, 16, 1, 0, 0),
+                        exposure_seconds=60.0,
                         filter_name="R",
                         ra_deg=10.2,
                         dec_deg=20.2,
@@ -901,6 +909,15 @@ class ExportersTest(unittest.TestCase):
             expected_jd = f"{Time(start_time + timedelta(seconds=60.0), scale='utc').jd:.6f}"
 
             self.assertEqual(export_line.split(",")[1], expected_jd)
+            manifest = json.loads((root / "exports" / "R_Cas_reduction_manifest.json").read_text())
+            self.assertEqual(manifest["observation_start_utc"], "2026-03-16T01:00:00+00:00")
+            self.assertEqual(manifest["observation_end_utc"], "2026-03-16T01:02:00.000Z")
+            import csv
+            with (root / "exports" / "R_Cas_accepted_observations.csv").open(newline="") as handle:
+                row, = csv.DictReader(handle)
+            self.assertEqual(row["exposure_midpoint_utc"], "2026-03-16T01:01:00+00:00")
+            self.assertEqual(row["exposure_start_utc"], manifest["observation_start_utc"])
+            self.assertAlmostEqual(float(row["exposure_midpoint_jd_utc"]), 2461115.542361111, places=8)
 
     def test_export_processing_report_records_check_residual_and_rms(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1102,6 +1119,7 @@ class ExportersTest(unittest.TestCase):
                         object_name="R_Cas",
                         file_path=measurement_path,
                         observation_time=datetime(2026, 3, 16, 1, 0, 0),
+                        exposure_seconds=60.0,
                         filter_name="R",
                         ra_deg=10.0,
                         dec_deg=20.0,
@@ -1125,6 +1143,7 @@ class ExportersTest(unittest.TestCase):
                         object_name="R_Cas",
                         file_path=measurement_path,
                         observation_time=datetime(2026, 3, 16, 1, 0, 0),
+                        exposure_seconds=60.0,
                         filter_name="R",
                         ra_deg=10.2,
                         dec_deg=20.2,
@@ -1181,6 +1200,7 @@ class ExportersTest(unittest.TestCase):
                         object_name="R_Cas",
                         file_path=measurement_path,
                         observation_time=observation_time,
+                        exposure_seconds=60.0,
                         filter_name="R",
                         ra_deg=target_ra_deg,
                         dec_deg=target_dec_deg,
@@ -1204,6 +1224,7 @@ class ExportersTest(unittest.TestCase):
                         object_name="R_Cas",
                         file_path=measurement_path,
                         observation_time=observation_time,
+                        exposure_seconds=60.0,
                         filter_name="R",
                         ra_deg=target_ra_deg + 0.2,
                         dec_deg=target_dec_deg + 0.2,
@@ -1737,7 +1758,7 @@ class ExportersTest(unittest.TestCase):
         short_gap = x_values[1] - x_values[0]
         long_gap = x_values[2] - x_values[1]
         self.assertGreater(long_gap, short_gap * 10)
-        self.assertEqual(axis.get_xlabel(), "Observation Time (UTC)")
+        self.assertEqual(axis.get_xlabel(), "Exposure midpoint (UTC)")
         self.assertIn(axis.lines[0].get_linestyle(), {"None", "none", ""})
         self.assertEqual(axis.lines[0].get_markersize(), 3)
         self.assertGreater(len(axis.collections), 0)
@@ -1773,7 +1794,7 @@ class ExportersTest(unittest.TestCase):
         payload = build_light_curve_plot_payload(series, "No valid values.")
 
         self.assertEqual(payload.x_axis_mode, "datetime")
-        self.assertEqual(payload.x_axis_label, "Observation Time (UTC)")
+        self.assertEqual(payload.x_axis_label, "Exposure midpoint (UTC)")
         self.assertAlmostEqual(payload.points[1].x - payload.points[0].x, 2.0 / 24.0)
 
     def test_build_light_curve_plot_payload_can_use_julian_date_axis(self) -> None:
@@ -1807,7 +1828,7 @@ class ExportersTest(unittest.TestCase):
         payload = build_light_curve_plot_payload(series, "No valid values.", x_axis_mode="jd")
 
         self.assertEqual(payload.x_axis_mode, "jd")
-        self.assertEqual(payload.x_axis_label, "Julian Date (JD)")
+        self.assertEqual(payload.x_axis_label, "Exposure midpoint (JD UTC)")
         self.assertAlmostEqual(payload.points[1].x - payload.points[0].x, 2.0 / 24.0)
 
     def test_build_light_curve_plot_payload_can_phase_fold_series(self) -> None:

@@ -135,7 +135,7 @@ class OcExtremaTest(unittest.TestCase):
             kind=EXTREMUM_MAXIMUM,
             jd=2460002.10,
         )
-        residuals = compute_oc_residuals([record], t0_hjd=2460000.0, period_days=1.0, kind=EXTREMUM_MAXIMUM)
+        residuals = compute_oc_residuals([record], t0_hjd=2460000.0, period_days=1.0, kind=EXTREMUM_MAXIMUM, epoch_basis="JD UTC")
         self.assertEqual(len(residuals), 1)
         self.assertEqual(residuals[0].epoch, 2)
         self.assertAlmostEqual(residuals[0].oc_days, 0.10, places=6)
