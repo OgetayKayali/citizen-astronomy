@@ -143,7 +143,11 @@ def nea_report(result, hashes, *, followup=False):
 
 
 def tess_report(result, *, followup=False):
-    cands = result["candidates"]
+    # A noisy wide aperture may brighten or have a nearly zero reference
+    # depth. Leave these rejected signals in evidence.json without sending
+    # unrepresentable ratios or changing the measured depth to fit the wire.
+    cands = [c for c in result["candidates"]
+             if c["quality"] or 0.0 <= c["aperture_depth_ratio"] <= 100.0]
     quality = [
         [float(c["ra_deg"]), float(c["dec_deg"]), float(c["depth_ppm"]), float(c["red_snr"])]
         for c in cands if c["quality"]

@@ -981,6 +981,8 @@ def _vet_candidate(
         d_wide = float(np.nanmedian(y_wide[out_tr]) - np.nanmedian(y_wide[in_tr]))
         if d_tight > 1e-5:
             aperture_ratio = d_wide / d_tight
+            if not 0.0 <= aperture_ratio <= 100.0:
+                reasons.append("inconsistent_aperture_depth")
             if aperture_ratio > 1.55 and (d_wide - d_tight) > 3.0 * white_sig / math.sqrt(max(1, int(in_tr.sum()))):
                 reasons.append("aperture_blend")
 

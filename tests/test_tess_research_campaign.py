@@ -378,6 +378,17 @@ class TestTessDifferentialPhotometryPipeline(unittest.TestCase):
             # 1. Real planet recovered cleanly with accurate period, depth, small centroid shift & quality=True
             self.assertIn(truth["planet_tic"], cands)
             pc = cands[truth["planet_tic"]]
+            # A brightening or an unstable denominator in rejected detections
+            # must not block the other measurements in a Wave 1 report.
+            bad = [dict(pc, id=f"tess-{n}", quality=False, aperture_depth_ratio=ratio)
+                   for n, ratio in [(101, -0.105), (102, 87096.366)]]
+            local = dict(rep1["science"], candidates=[pc, *bad])
+            filtered = batch_compute.tess_report(local)
+            self.assertEqual(filtered["science"]["candidates"], [pc])
+            self.assertEqual(filtered["shuffled"], rep1["shuffled"])
+            self.assertEqual(len(local["candidates"]), 3)
+            with self.assertRaises(ValueError):
+                batch_compute.tess_report(dict(local, candidates=[dict(bad[0], quality=True)]))
             self.assertTrue(pc["quality"], f"Planet unexpectedly failed vetting: {pc['vetting_flags']}")
             self.assertEqual(pc["kind"], "periodic")
             self.assertAlmostEqual(pc["period_days"], truth["planet_period"], delta=0.05)

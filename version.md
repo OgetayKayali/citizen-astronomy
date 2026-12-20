@@ -2,9 +2,17 @@
 
 Version history for Citizen Astronomy (CAst), newest first. Installer releases and delta updates are published on the [Releases](https://github.com/OgetayKayali/citizen-astronomy/releases) page.
 
-Current app version: **0.1.2-beta.1**
+Current app version: **0.1.2-beta.2**
 
 This log also tracks finished fixes and features staged for the next published update. Group notes by mode (or App/Display). Prefer one short bullet per change—not intermediate debugging steps.
+
+## 0.1.2-beta.2
+
+### Research Network
+
+- Fix a TESS reporting error that could prevent a whole tile from being submitted when a rejected signal had an extreme or negative aperture depth ratio. CAst keeps the raw measurements in local evidence. The server still checks every submitted signal and the inverted controls.
+- Open **TESS CVZ Exoplanet Differential Photometry (Wave 1)** for CPU volunteers. Two members independently search each of 500 Sector 55 tiles. Manual review is enabled. Accepted survey runs earn 100 RC and follow-ups earn 50 RC.
+- Enable follow-up searches across all eligible TESS sectors for this campaign.
 
 ## 0.1.2-beta.1 (after 0.1.1-alpha.26)
 
