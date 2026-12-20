@@ -12,7 +12,7 @@
           "title": "Open Galaxy Merger",
           "requires": "Start Citizen Astronomy. If a workspace is open, choose **Mode → Choose Mode…** to return to the launcher.",
           "actions": [
-            "Scroll down to **Simulations**. Click the **Galaxy Merger** card, outlined in amber."
+            "Scroll down to **Interactive Simulations**. Click the **Galaxy Merger** card."
           ],
           "check": "The left panel says **GALAXY MERGER**. Its status says the scene is loaded. The sky view can be empty until you run the simulation.",
           "image": "launch.webp",

@@ -2,20 +2,21 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from PySide6.QtCore import QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
-from photometry_app.app_metadata import APP_DISPLAY_NAME, APP_VERSION
+from photometry_app.app_metadata import APP_WINDOW_TITLE_NAME, APP_VERSION
 from photometry_app.core.models import AppMode
 from photometry_app.core.settings import AppSettings
 from photometry_app.ui.mode_launcher import (
     EXPLORE_LEARN_ENTRIES,
-    LAUNCHER_HEADER_SUBTITLE,
     MODE_LAUNCHER_ENTRIES,
     SCIENCE_WORKFLOW_ENTRIES,
     SCIENCE_WORKFLOW_LABEL,
@@ -24,6 +25,7 @@ from photometry_app.ui.mode_launcher import (
     VISUALIZATIONS_TOOLS_LABEL,
     _CONTENT_MAX_WIDTH,
     ModeLauncherWidget,
+    ModeLauncherCard,
     launcher_content_width,
     _draw_cover_pixmap,
     _resolve_mode_launcher_image,
@@ -91,23 +93,49 @@ class ModeLauncherWidgetTest(unittest.TestCase):
 
     def test_section_labels_name_the_workflows(self) -> None:
         self.assertEqual(SCIENCE_WORKFLOW_LABEL, "Detect & Measure")
-        self.assertEqual(VISUALIZATIONS_TOOLS_LABEL, "Explore, Visualize & Process")
-        self.assertEqual(SIMULATIONS_LABEL, "Simulations")
+        self.assertEqual(VISUALIZATIONS_TOOLS_LABEL, "Explore & Process")
+        self.assertEqual(SIMULATIONS_LABEL, "Interactive Simulations")
         self.assertEqual([entry.title for entry in SIMULATION_ENTRIES], ["Black Hole", "Galaxy Merger", "Cluster Flow", "Binary Light Lab", "Aurora & Magnetosphere Lab"])
 
     def test_launcher_header_names_the_app_and_version(self) -> None:
         launcher = ModeLauncherWidget()
         title = launcher.findChild(QLabel, "modeLauncherHeaderTitle")
-        subtitle = launcher.findChild(QLabel, "modeLauncherHeaderSubtitle")
-        version = launcher.findChild(QLabel, "modeLauncherVersion")
-        self.assertIsNotNone(title)
-        self.assertIsNotNone(subtitle)
-        self.assertIsNotNone(version)
-        assert title is not None and subtitle is not None and version is not None
-        self.assertEqual(title.text(), APP_DISPLAY_NAME)
-        self.assertEqual(subtitle.text(), LAUNCHER_HEADER_SUBTITLE)
-        self.assertEqual(version.text(), APP_VERSION)
-        self.assertIs(launcher.findChild(QLabel, "modeLauncherIdentity"), None)
+        self.assertEqual(title.text(), APP_WINDOW_TITLE_NAME)
+        self.assertIn(APP_VERSION, title.toolTip())
+        self.assertTrue(launcher.navigation.home.isChecked())
+        self.assertFalse(launcher.activity.isHidden())
+        self.assertEqual(launcher.navigation.research.text(), "Research Network")
+
+    def test_network_bar_stays_on_home_when_signed_out_and_scrolling(self) -> None:
+        launcher = ModeLauncherWidget()
+        self.addCleanup(launcher.close)
+        launcher.resize(2556, 1316)
+        launcher.show()
+        self._app.processEvents()
+        bar = launcher.activity
+        self.assertEqual(bar.width(), launcher._content_column.width())
+        launcher.resize(900, 650)
+        self._app.processEvents()
+        self.assertEqual(launcher.width(), 900)
+        self.assertEqual(bar.width(), launcher._content_column.width())
+        self.assertTrue(bar.heading.isVisible())
+        self.assertTrue(bar.open_network.isVisible())
+        self.assertIn("Sign in", bar.open_network.text())
+        self.assertFalse(bar.pause.isVisible())
+        self.assertFalse(bar.bar.isVisible())
+        self.assertFalse(bar.view.isVisible())
+        position = bar.mapTo(launcher, bar.rect().topLeft())
+        scroll = launcher._scroll_area.verticalScrollBar()
+        self.assertGreater(scroll.maximum(), 0)
+        scroll.setValue(scroll.maximum())
+        self._app.processEvents()
+        self.assertEqual(bar.mapTo(launcher, bar.rect().topLeft()), position)
+        self.assertTrue(bar.isVisible())
+        requests = []
+        launcher.research_requested.connect(lambda: requests.append("network"))
+        launcher.view_run_requested.connect(lambda: requests.append("worker"))
+        bar.open_network.click()
+        self.assertEqual(requests, ["network"])
 
     def test_launcher_places_section_headings_with_their_cards(self) -> None:
         launcher = ModeLauncherWidget()
@@ -123,8 +151,8 @@ class ModeLauncherWidgetTest(unittest.TestCase):
             self.assertIsNotNone(simulation_title)
             assert science_title is not None and explore_title is not None and simulation_title is not None
             self.assertEqual(science_title.text(), "Detect & Measure")
-            self.assertEqual(explore_title.text(), "Explore, Visualize & Process")
-            self.assertEqual(simulation_title.text(), "Simulations")
+            self.assertEqual(explore_title.text(), "Explore & Process")
+            self.assertEqual(simulation_title.text(), "Interactive Simulations")
             self.assertIs(launcher.findChild(QWidget, "modeLauncherEditorialScience"), None)
             self.assertIs(launcher.findChild(QWidget, "modeLauncherEditorialExplore"), None)
             science_card = launcher._cards_by_mode[AppMode.DIFFERENTIAL_PHOTOMETRY]  # noqa: SLF001
@@ -140,9 +168,9 @@ class ModeLauncherWidgetTest(unittest.TestCase):
             self.assertLess(explore_title_pos.y(), explore_card_pos.y())
             self.assertLess(explore_card_pos.y(), simulation_title_pos.y())
             self.assertLess(simulation_title_pos.y(), simulation_card_pos.y())
-            self.assertLess(abs(science_title_pos.x() - science_card_pos.x()), 24)
-            self.assertLess(abs(explore_title_pos.x() - explore_card_pos.x()), 24)
-            self.assertLess(abs(simulation_title_pos.x() - simulation_card_pos.x()), 24)
+            self.assertLess(abs(science_title_pos.x() - science_card_pos.x()), 32)
+            self.assertLess(abs(explore_title_pos.x() - explore_card_pos.x()), 32)
+            self.assertLess(abs(simulation_title_pos.x() - simulation_card_pos.x()), 32)
         finally:
             launcher.close()
 
@@ -169,9 +197,21 @@ class ModeLauncherWidgetTest(unittest.TestCase):
             for card in (science_card, explore_card):
                 self.assertGreater(card.footer_band_height(), 36)
                 self.assertGreaterEqual(card.height(), card.image_band_height() + card.footer_band_height())
-            self.assertTrue(science_card.toolTip())
         finally:
             launcher.close()
+
+    def test_mode_launcher_wrapped_rows_scroll_in_small_window(self) -> None:
+        launcher = ModeLauncherWidget()
+        self.addCleanup(launcher.close)
+        launcher.resize(960, 690)
+        launcher.show()
+        QApplication.processEvents()
+        self.assertGreater(launcher._scroll_area.verticalScrollBar().maximum(), 0)
+        self.assertLess(launcher._science_row.geometry().bottom(), launcher._explore_heading.y())
+        self.assertLess(launcher._explore_row.geometry().bottom(), launcher._simulation_heading.y())
+        launcher.resize(1440, 900)
+        QApplication.processEvents()
+        self.assertEqual(launcher._scroll_area.verticalScrollBar().maximum(), 0)
 
     def test_launcher_emits_selected_mode(self) -> None:
         launcher = ModeLauncherWidget()
@@ -183,10 +223,23 @@ class ModeLauncherWidgetTest(unittest.TestCase):
 
     def test_launcher_content_max_width_is_desktop_friendly(self) -> None:
         self.assertGreaterEqual(_CONTENT_MAX_WIDTH, 1250)
-        self.assertLessEqual(_CONTENT_MAX_WIDTH, 1800)
+        self.assertLessEqual(_CONTENT_MAX_WIDTH, 2200)
+        self.assertGreater(launcher_content_width(2556), 2000)
+        self.assertEqual(launcher_content_width(3840), _CONTENT_MAX_WIDTH)
         reference = launcher_content_width(1650)
         self.assertGreaterEqual(reference, 1300)
         self.assertLessEqual(reference, 1400)
+
+    def test_launcher_uses_wide_desktop_without_a_large_top_gap(self):
+        launcher = ModeLauncherWidget()
+        self.addCleanup(launcher.close)
+        launcher.resize(2556, 1316)
+        launcher.show()
+        QApplication.processEvents()
+        self.assertGreater(launcher._content_column.width(), 2000)
+        self.assertLessEqual(launcher._content_column.y(), 36)
+        self.assertEqual(launcher._scroll_area.verticalScrollBar().maximum(), 0)
+        self.assertGreater(launcher._simulation_row.height(), 280)
 
     def test_launcher_grid_breakpoints(self) -> None:
         self.assertEqual(launcher_grid_column_count(1500, tier="explore", card_count=5), 5)
@@ -220,6 +273,64 @@ class ModeLauncherWidgetTest(unittest.TestCase):
             launcher._cards_by_mode[mode].click()  # noqa: SLF001
             self.assertEqual(received, [mode])
 
+    def test_previews_do_not_block_selection_or_survive_a_hidden_launcher(self) -> None:
+        with patch("photometry_app.ui.mode_launcher.QThreadPool") as pool:
+            launcher = ModeLauncherWidget()
+            self.addCleanup(launcher.close)
+            self.assertFalse(pool.globalInstance.called)
+            launcher.show()
+            pool.globalInstance.return_value.start.assert_called_once()
+            mode = AppMode.ASTEROID_COMET_DETECTION
+            card = launcher._cards_by_mode[mode]
+            selected = []
+            launcher.mode_selected.connect(selected.append)
+            card.click()
+            self.assertEqual(selected, [mode])
+            previous = launcher._previews
+            image = QImage(32, 32, QImage.Format.Format_RGB32)
+            image.fill(Qt.GlobalColor.red)
+            previous.publish(mode, image)
+            launcher.hide()
+            self.assertTrue(previous.cancelled)
+            launcher.show()
+            self._app.processEvents()
+            self.assertTrue(card._master.isNull(), "Stale preview from the previous session")
+            self.assertIsNot(previous, launcher._previews)
+
+    def test_hover_highlights_cards_without_changing_posters_or_showing_tooltips(self) -> None:
+        launcher = ModeLauncherWidget()
+        self.addCleanup(launcher.close)
+        launcher.resize(1600, 970)
+        launcher.show()
+        cards = list(launcher._cards_by_mode.values())
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            self._app.processEvents()
+            if all(not c._master.isNull() for c in cards):
+                break
+            time.sleep(.01)
+        self.assertTrue(all(not c._master.isNull() for c in cards))
+        QTest.mouseMove(launcher.navigation.home)
+        QTest.qWait(200)  # Let the resize refinement timer settle before comparing pixels.
+        for card in cards:
+            with self.subTest(mode=card.entry.mode):
+                self.assertEqual(card._image_path.parent.name, "cards")
+                self.assertEqual(card._image_path.stem, Path(card.entry.image_names[0]).stem.lower())
+                self.assertEqual(card.toolTip(), "")
+                self.assertEqual(card.accessibleDescription(), card.entry.detail or card.entry.subtitle)
+                footer = card._footer_rect().toAlignedRect()
+                before = card.grab(footer).toImage()
+                poster = card._ensure_cover().toImage()
+                QTest.mouseMove(card, card.rect().center())
+                QTest.qWait(100)
+                self.assertNotEqual(card.grab(footer).toImage(), before)
+                self.assertEqual(card._ensure_cover().toImage(), poster)
+        QTest.mouseMove(launcher.navigation.home)
+        QTest.qWait(250)
+        self.assertTrue(all(c._hover_progress == 0 for c in cards))
+        launcher.hide()
+        self.assertTrue(all(not c._master.isNull() for c in cards))
+
 
 class ModeLauncherAssetResolutionTest(unittest.TestCase):
     @classmethod
@@ -235,6 +346,37 @@ class ModeLauncherAssetResolutionTest(unittest.TestCase):
             with patch("photometry_app.ui.mode_launcher.application_root_path", return_value=Path(tmp_dir)):
                 resolved = _resolve_mode_launcher_image(("sky_explorer.png",))
             self.assertEqual(resolved, image_path)
+
+    def test_card_uses_original_when_poster_is_missing(self) -> None:
+        entry = SIMULATION_ENTRIES[0]
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            original = Path(tmp_dir) / "assets" / "mode_launcher" / entry.image_names[0]
+            original.parent.mkdir(parents=True)
+            original.touch()
+            with patch("photometry_app.ui.mode_launcher.application_root_path", return_value=Path(tmp_dir)):
+                card = ModeLauncherCard(entry)
+                self.addCleanup(card.close)
+                self.assertEqual(card._image_path, original)
+
+    def test_chart_posters_fit_both_tall_and_wide_cards(self) -> None:
+        entry = SCIENCE_WORKFLOW_ENTRIES[0]
+        card = ModeLauncherCard(entry)
+        self.addCleanup(card.close)
+        image = QImage(300, 100, QImage.Format.Format_RGB32)
+        image.fill(Qt.GlobalColor.white)
+        card.set_preview(image)
+        for width, height in ((200, 125), (480, 90)):
+            with self.subTest(width=width, height=height):
+                card.resize(width, height + card.footer_band_height() + 2)
+                card.set_band_heights(image_height=height, footer_height=card.footer_band_height())
+                cover = card._ensure_cover().toImage()
+                # The entire 3:1 image should fit without cropping or stretching.
+                white = QColor(Qt.GlobalColor.white)
+                w, h = cover.width(), cover.height()
+                line = sum(cover.pixelColor(x, h // 2) == white for x in range(w))
+                column = sum(cover.pixelColor(w // 2, y) == white for y in range(h))
+                self.assertAlmostEqual(line, 3 * column, delta=3)
+                self.assertTrue(line == w or column == h)
 
     def test_mode_entries_reference_user_asset_names(self) -> None:
         image_names = {entry.mode: entry.image_names[0] for entry in MODE_LAUNCHER_ENTRIES}

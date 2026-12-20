@@ -1,4 +1,4 @@
-Citizen Astronomy (CAst) — Unsigned macOS alpha build
+Citizen Astronomy (CAst) — Unsigned macOS beta build
 
 This build is not signed or notarized by Apple.
 

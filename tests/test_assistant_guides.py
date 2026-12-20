@@ -140,6 +140,9 @@ class BundledGuidesTest(unittest.TestCase):
             "find co-moving stars in a cluster": "hr_diagram",
             "make a stacking animation": "astrostack",
             "blink frames to find moving objects": "asteroid_comet_detection",
+            "set worker load and max batches": "research_network",
+            "my research pending credits": "research_network",
+            "set up AI Assistant API key and model": "ai_assistant",
         }
         for query, guide_id in cases.items():
             with self.subTest(query=query):
@@ -192,6 +195,32 @@ class GuideToolsTest(unittest.TestCase):
         self.assertEqual(status, "ok")
         self.assertEqual(payload["results"], [])
         self.assertIn("No guide section matched", payload["note"])
+
+    def test_research_question_finds_first_run_instructions(self) -> None:
+        self.registry = ToolRegistry(guide_tools(GuideLibrary()))
+        for question in ("How can I use Research Network?", "How can I user Research Network?"):
+            with self.subTest(question=question):
+                status, payload = self._run("search_guides", {"query": question})
+                self.assertEqual(status, "ok")
+                hit = payload["results"][0]
+                self.assertEqual(hit["guide"], "Research Network")
+                self.assertIn("Join & start", hit["excerpt"])
+                status, page = self._run("read_guide_section", {"section_id": hit["section_id"]})
+                self.assertEqual(status, "ok")
+                for label in ("Register", "Worker", "Max batches", "Campaigns", "Join & start", "My research"):
+                    self.assertIn(label, page["text"])
+
+    def test_guide_filters_accept_the_title_and_tutorial_slug(self) -> None:
+        self.registry = ToolRegistry(guide_tools(GuideLibrary()))
+        for value in ("Research Network", "research-network", "research_network"):
+            with self.subTest(guide=value):
+                status, payload = self._run("search_guides", {"query": "join campaign", "guide": value})
+                self.assertEqual(status, "ok")
+                self.assertTrue(payload["results"][0]["section_id"].startswith("research_network#"))
+        status, payload = self._run("list_guide_sections", {"guide": "AI Assistant"})
+        self.assertEqual(status, "ok")
+        self.assertEqual(payload["guide"], "AI Assistant")
+        self.assertTrue(payload["sections"][0]["section_id"].startswith("ai_assistant#"))
 
     def test_unknown_guide_or_section_is_an_error(self) -> None:
         status, payload = self._run("search_guides", {"query": "x", "guide": "nope"})

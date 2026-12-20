@@ -62,6 +62,17 @@ class ReleaseUpdateContractTest(unittest.TestCase):
             self.assertIn("packaging/public_app_data.txt", text)
             self.assertNotIn('data_tree("guides"', text)
 
+    def test_desktop_builds_include_the_assistant_markdown_references(self) -> None:
+        names = (ROOT / "packaging/assistant_guides.txt").read_text().splitlines()
+        self.assertCountEqual(names, [path.name for path in (ROOT / "guides").glob("*.md")])
+        for spec in ROOT.glob("Citizen*.spec"):
+            text = spec.read_text()
+            self.assertIn("packaging/assistant_guides.txt", text)
+            self.assertIn('f"guides/{name}", "guides"', text.replace("'", '"'))
+        kit = (ROOT / "packaging/pack_macos_build_kit.ps1").read_text()
+        self.assertIn(r"packaging\assistant_guides.txt", kit)
+        self.assertIn(r"guides\$_", kit)
+
     def test_runtime_package_and_velopack_versions_are_synchronized(self) -> None:
         project = tomllib.loads(
             (ROOT / "pyproject.toml").read_text(encoding="utf-8")
@@ -86,7 +97,7 @@ class ReleaseUpdateContractTest(unittest.TestCase):
             main_source.index("_parse_cli_args(sys.argv)"),
         )
 
-    def test_publisher_builds_signed_full_delta_and_alpha_feed(self) -> None:
+    def test_publisher_builds_signed_full_delta_and_channel_feed(self) -> None:
         source = PUBLISHER_PATH.read_text(encoding="utf-8")
 
         self.assertIn(
@@ -95,6 +106,8 @@ class ReleaseUpdateContractTest(unittest.TestCase):
         )
         self.assertIn("-Version '$Version' does not match the version embedded", source)
         self.assertIn('"status", "--porcelain=v1", "--untracked-files=all"', source)
+        self.assertIn('[switch]$FirstChannelRelease', source)
+        self.assertIn('scripts\\check_packaged_research.py', source)
         self.assertIn('"download", "github"', source)
         self.assertIn('"pack"', source)
         self.assertIn('"--delta", "BestSize"', source)

@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Citizen Astronomy (CAst) · Tutorials and downloads</title>
+    <meta name="description" content="Measure a star, track a comet or explore a black hole in Citizen Astronomy. Get the free desktop app, example images and illustrated tutorials.">
+    <link rel="stylesheet" href="https://www.ogetay.com/assets/home.css?v=39">
+    <link rel="stylesheet" href="assets/intro.css?v=observations-2">
+    <script defer src="assets/intro.js?v=observations-2"></script>
+</head>
+<body>
+<a class="skip" href="#ca-page">Skip to Citizen Astronomy</a>
+<header class="home-nav">
+    <a class="home-nav-icon" href="https://www.ogetay.com/" aria-label="Home">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10.5 12 4l8 6.5V20a1 1 0 0 1-1 1h-5v-6H10v6H5a1 1 0 0 1-1-1Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+    </a>
+    <button class="home-nav-toggle" type="button" aria-label="Menu" aria-expanded="false" aria-controls="site-menu">
+        <span></span><span></span><span></span>
+    </button>
+    <nav class="home-nav-links" id="site-menu" aria-label="Primary">
+        <a href="https://www.ogetay.com/#about">Science</a>
+        <a href="https://www.ogetay.com/#videos">Outreach</a>
+        <a href="https://www.ogetay.com/#photographs">Photography</a>
+        <a href="https://www.ogetay.com/#cast">Software</a>
+        <div class="home-nav-drop">
+            <button class="home-nav-drop-toggle" type="button" aria-expanded="false" aria-haspopup="true" aria-controls="viz-menu">
+                Scientific Visualizations
+                <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.2 4.4 6 8.1 9.8 4.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <div class="home-nav-menu" id="viz-menu">
+                <div class="home-nav-menu-panel" role="menu">
+                    <a role="menuitem" href="https://www.ogetay.com/minkowski-diagram/">Minkowski Diagram</a>
+                    <a role="menuitem" href="https://www.ogetay.com/galaxy-merger/">Galaxy Merger Simulation</a>
+                    <a role="menuitem" href="https://www.ogetay.com/cluster-flow/">Cluster Flow Simulation</a>
+                    <a role="menuitem" href="https://www.ogetay.com/black-hole/">Black Hole</a>
+                </div>
+            </div>
+        </div>
+        <a href="https://www.ogetay.com/art-hobbies/">Art &amp; Hobbies</a>
+        <a href="https://www.ogetay.com/#about">About</a>
+    </nav>
+    <a class="home-nav-icon home-nav-cart" href="https://www.ogetay.com/cart/" aria-label="Shopping cart">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="20" r="1.15" fill="currentColor"/><circle cx="17" cy="20" r="1.15" fill="currentColor"/><path d="M3 4h2.2l2.1 11h11.2l1.7-7H7.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </a>
+</header>
+<main id="ca-page">
+    <section class="hero" id="overview" aria-labelledby="what">
+        <div>
+            <p class="brand"><span aria-hidden="true">✳</span> Citizen Astronomy <span>CAst</span></p>
+            <h1 id="what">There’s science<br>in <em>your images.</em></h1>
+            <p class="intro">Use CAst to measure a star’s brightness or track a comet. It’s free for Windows and macOS.</p>
+            <div class="actions">
+                <a class="primary" href="tutorials/index.html">Browse tutorials <span aria-hidden="true">→</span></a>
+                <a class="secondary" href="#install">Download CAst <span aria-hidden="true">↓</span></a>
+            </div>
+            <p class="hint">No telescope? <a href="tutorials/index.html#datasets">Try sample images</a> or run a simulation.</p>
+        </div>
+        <figure id="simulations">
+            <div class="screen">
+                <video muted playsinline loop preload="none" poster="https://www.ogetay.com/assets/cast-home-6a9f6ed2557f8166/black-hole.webp" src="https://www.ogetay.com/assets/cast-home-6a9f6ed2557f8166/black-hole.mp4" aria-label="Light bending around a black hole"></video>
+                <a class="film-guide" href="tutorials/black-hole.html">Black Hole tutorial <span aria-hidden="true">→</span></a>
+            </div>
+            <figcaption class="films" aria-label="Simulation previews">
+                <button type="button" data-film="black-hole" aria-pressed="true" hidden>Black Hole</button>
+                <button type="button" data-film="galaxy-merger" aria-pressed="false" hidden>Galaxy Merger</button>
+                <button type="button" data-film="aurora-lab" aria-pressed="false" hidden>Aurora Lab</button>
+                <button type="button" data-film="cluster-flow" aria-pressed="false" hidden>Cluster Flow</button>
+            </figcaption>
+            <noscript><a href="tutorials/index.html#simulations">All simulation tutorials →</a></noscript>
+        </figure>
+    </section>
+
+    <section id="modes" aria-labelledby="observing-title">
+        <div class="heading" id="organized">
+            <div>
+                <p class="label">Observing tutorials</p>
+                <h2 id="observing-title">What changed between frames?</h2>
+            </div>
+            <a href="tutorials/index.html#datasets">Example datasets <span aria-hidden="true">↓</span></a>
+        </div>
+        <div class="projects">
+            <article>
+                <figure>
+                    <img src="assets/w-uma.webp" alt="W UMa marked in the field above its light curve. The brightness drops by nearly half at two and six hours.">
+                    <figcaption>W UMa · 7 h 35 min <span>299 frames</span></figcaption>
+                </figure>
+                <p class="label">Differential Photometry</p>
+                <h3>Measure a variable star</h3>
+                <p>W UMa looks like one star. Its light dips twice as the two stars take turns eclipsing each other.</p>
+                <a href="tutorials/photometry.html">Plot a light curve →</a>
+            </article>
+            <article>
+                <figure>
+                    <div class="screen">
+                        <video muted loop playsinline preload="none" poster="assets/atlas-wide.webp" src="assets/atlas-wide.mp4" aria-label="3I/ATLAS moving from upper left to lower right against the stars on 7 December 2025. Cyan brackets follow the comet."></video>
+                    </div>
+                    <figcaption>3I/ATLAS · 2 h 52 min <span>76 frames</span></figcaption>
+                </figure>
+                <p class="label">Asteroid / Comet Detection</p>
+                <h3>Track a passing comet</h3>
+                <p>Follow 3I/ATLAS across nearly three hours of exposures. The stars stay fixed while the comet moves.</p>
+                <a href="tutorials/moving-objects.html">Trace the comet’s path →</a>
+            </article>
+            <article>
+                <figure>
+                    <img src="assets/hat-p-32b.webp?v=residuals-2" alt="HAT-P-32b transit fit and 349 brightness measurements over six hours. The lower plot shows each measurement minus the fit on the same time axis.">
+                    <figcaption>HAT-P-32b · 6 h 07 min <a href="https://www.ogetay.com/citizen-astronomy-cast/datasets/hat-p-32b.zip" download aria-label="Download HAT-P-32b, 349 FITS cutouts, 332 MB ZIP"><small>349 frames · 332 MB ↓</small></a></figcaption>
+                </figure>
+                <p class="label">Exoplanet transits</p>
+                <h3>Detect a planet crossing its star</h3>
+                <p>HAT-P-32b blocks about 3% of its star’s light. The residuals show how far each measurement falls above or below the fitted curve.</p>
+                <a href="tutorials/exoplanet-transit.html">Measure a transit →</a>
+            </article>
+        </div>
+    </section>
+
+    <section id="explore" aria-labelledby="survey-title">
+        <div>
+            <p class="label">Sky Explorer</p>
+            <h2 id="survey-title">Is it in the survey, too?</h2>
+            <p>Drag the divider across the faint circle near the center. Then learn how to line up your own photo with a public sky survey and identify objects in the field.</p>
+            <a href="tutorials/sky-explorer.html">Compare a sky field →</a>
+        </div>
+        <div class="wipe">
+            <img fetchpriority="low" src="https://www.ogetay.com/assets/cast-home-6a9f6ed2557f8166/sky-survey.webp" alt="Public survey of the same field.">
+            <img fetchpriority="low" class="photo" src="https://www.ogetay.com/assets/cast-home-6a9f6ed2557f8166/sky-photo.webp" alt="A telescope image showing a faint round patch among the stars.">
+            <span class="left-tag">Your image</span><span class="right-tag">Survey</span>
+            <span class="divider" aria-hidden="true"></span>
+            <input type="range" min="0" max="100" value="51" aria-label="Reveal more of the telescope image">
+        </div>
+    </section>
+
+    <section id="create" aria-labelledby="create-title">
+        <div class="heading">
+            <div>
+                <p class="label">For classrooms &amp; creators</p>
+                <h2 id="create-title">See the sky in motion</h2>
+            </div>
+            <a href="tutorials/index.html#simulations">All simulations →</a>
+        </div>
+        <div class="lessons">
+            <article>
+                <div class="screen">
+                    <video muted loop playsinline preload="none" poster="https://www.ogetay.com/assets/cast-home-6a9f6ed2557f8166/deep-stack-poster.webp" src="https://www.ogetay.com/assets/cast-home-6a9f6ed2557f8166/deep-stack.mp4" aria-label="Watch Andromeda emerge"></video>
+                </div>
+                <p class="label">Deep Stack</p>
+                <h3><a href="https://www.ogetay.com/deep-stack/#tutorial">Watch Andromeda emerge <span aria-hidden="true">→</span></a></h3>
+                <p>Stack exposures one at a time and export a film of the galaxy’s dust lanes coming into view.</p>
+            </article>
+            <article>
+                <div class="screen">
+                    <video muted loop playsinline preload="none" poster="https://www.ogetay.com/assets/cast-home-cdc898c58db283d4/binary-lab-poster.webp" src="https://www.ogetay.com/assets/cast-home-cdc898c58db283d4/binary-lab.mp4" aria-label="Measure an eclipse"></video>
+                </div>
+                <p class="label">Binary Light Lab</p>
+                <h3><a href="tutorials/binary-lab.html">Measure an eclipse <span aria-hidden="true">→</span></a></h3>
+                <p>Follow two stars through an orbit and see the light dip as one passes in front of the other.</p>
+            </article>
+            <article>
+                <div class="screen">
+                    <video muted loop playsinline preload="none" poster="https://www.ogetay.com/assets/cast-home-6a9f6ed2557f8166/sky-atlas-poster.webp" src="https://www.ogetay.com/assets/cast-home-6a9f6ed2557f8166/sky-atlas.mp4" aria-label="Map your night sky"></video>
+                </div>
+                <p class="label">Sky Atlas</p>
+                <h3><a href="tutorials/sky-atlas.html">Map your night sky <span aria-hidden="true">→</span></a></h3>
+                <p>Find Orion from your location, then place your own pictures on the sky.</p>
+            </article>
+            <article>
+                <div class="screen">
+                    <video muted loop playsinline preload="none" poster="https://www.ogetay.com/assets/cast-home-6a9f6ed2557f8166/hr-diagram-poster.webp" src="https://www.ogetay.com/assets/cast-home-6a9f6ed2557f8166/hr-diagram.mp4" aria-label="Compare stars in M46"></video>
+                </div>
+                <p class="label">HR Diagram</p>
+                <h3><a href="tutorials/hr-diagram.html">Compare stars in M46 <span aria-hidden="true">→</span></a></h3>
+                <p>Select a star in the photograph to see how its color and brightness compare with its neighbors.</p>
+            </article>
+            <article>
+                <div class="screen">
+                    <video muted loop playsinline preload="none" poster="https://www.ogetay.com/assets/cast-home-6a9f6ed2557f8166/distance-map-poster.webp" src="https://www.ogetay.com/assets/cast-home-6a9f6ed2557f8166/distance-map.mp4" aria-label="Explore a star field in 3D"></video>
+                </div>
+                <p class="label">Distance Map</p>
+                <h3><a href="tutorials/distance-map.html">Explore a star field in 3D <span aria-hidden="true">→</span></a></h3>
+                <p>Use Gaia distances to see which stars only look close together from Earth.</p>
+            </article>
+        </div>
+    </section>
+
+    <section id="install" aria-labelledby="install-title">
+        <div>
+            <p class="label">Free beta release · About 2 GB</p>
+            <h2 id="install-title">Get Citizen Astronomy</h2>
+            <div class="actions">
+                <a class="primary" href="https://github.com/OgetayKayali/citizen-astronomy/releases/latest/download/CitizenAstronomy.CAst-beta-Setup.exe">Windows <span aria-hidden="true">↓</span></a>
+                <a class="primary" href="https://github.com/OgetayKayali/citizen-astronomy/releases/latest/download/CitizenAstronomy-macos-arm64-unsigned.zip">macOS · Apple silicon <span aria-hidden="true">↓</span></a>
+            </div>
+            <a href="tutorials/index.html">Browse illustrated tutorials →</a>
+        </div>
+        <div class="notes">
+            <details>
+                <summary>Install or update on Windows</summary>
+                <p>On 64-bit Windows 10 or 11, open <strong>CitizenAstronomy.CAst-beta-Setup.exe</strong>. This installer is unsigned. Install it once to switch from alpha to beta. For updates, choose <strong>File → Check for Updates</strong>.</p>
+            </details>
+            <details>
+                <summary>Install or update on macOS</summary>
+                <p>Requires Apple silicon (M1 or newer). Unzip the download and drag <strong>Citizen Astronomy.app</strong> into Applications. To update, replace the app with the new copy.</p>
+                <p>The beta is unsigned and unnotarized. On first launch, right-click the app and choose <strong>Open</strong>, then <strong>Open</strong> again. On macOS 15 or later, use <strong>System Settings → Privacy &amp; Security → Open Anyway</strong> if you trust the download.</p>
+            </details>
+            <details id="start">
+                <summary>What do I need to get started?</summary>
+                <p>Choose a mode in the launcher. Sky Atlas and the simulations include their own scenes. Some simulations require Windows and OpenGL 3.3. Each tutorial lists what you need.</p>
+                <p>For observing, unzip an <a href="tutorials/index.html#datasets">example dataset</a> or use your own FITS or XISF frames. For precision photometry use calibrated, single-channel images. For exploration you can also use TIFF, PNG or JPEG.</p>
+                <p>CAst processes images on your computer. Catalogs and public surveys need internet access. If a file lacks sky coordinates, you can set an astrometry.net API key in Settings to solve it online. You can also enter equipment and observatory details there.</p>
+                <a href="https://github.com/OgetayKayali/citizen-astronomy/blob/master/guides/themes_layout_ui.md">Workspace and settings →</a>
+            </details>
+        </div>
+    </section>
+</main>
+<footer id="status">
+    <span>Citizen Astronomy · Beta</span>
+    <a href="https://github.com/OgetayKayali/citizen-astronomy">Source on GitHub</a>
+    <a href="https://github.com/OgetayKayali/citizen-astronomy/tree/master/guides">Mode references</a>
+    <a href="https://github.com/OgetayKayali/citizen-astronomy/blob/master/version.md">Version history</a>
+    <a href="https://github.com/OgetayKayali/citizen-astronomy/releases">All releases</a>
+</footer>
+</body>
+</html>

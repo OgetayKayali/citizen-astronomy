@@ -8,7 +8,7 @@ from pathlib import Path
 import threading
 
 from PySide6.QtCore import QEvent, QObject, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QActionGroup, QFont, QKeyEvent, QPalette
+from PySide6.QtGui import QActionGroup, QFont, QKeyEvent, QPalette, QTextCursor
 from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
@@ -57,7 +57,8 @@ _EFFORT_TOOLTIP = (
     "but is slower and uses more tokens. Default lets the provider decide."
 )
 _WELCOME_TEXT = (
-    "Ask how to do something in CAst, or ask me to look at a folder of images. "
+    "**What would you like to learn?**\n\n"
+    "I can walk you through CAst using the built-in guides or help you inspect a folder of images.\n\n"
     "I can read files and settings, but I never change, move, or delete your files."
 )
 _TOOL_STATUS_LABELS = {
@@ -90,9 +91,12 @@ def assistant_setup_problem(settings: object | None) -> str | None:
     except CredentialStoreError as exc:
         return str(exc)
     name = provider_info(config.provider_id).display_name
+    needs_key = provider_requires_api_key(config.provider_id, config.base_url) and not (config.api_key or "").strip()
     if not config.model:
+        if needs_key:
+            return f"Choose a {name} model and add your API key in AI Settings to start chatting."
         return f"Choose a {name} model in Settings > AI Assistant."
-    if provider_requires_api_key(config.provider_id, config.base_url) and not (config.api_key or "").strip():
+    if needs_key:
         return f"Add your {name} API key in Settings > AI Assistant."
     return None
 
@@ -376,6 +380,8 @@ class AssistantPanel(QWidget):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self.setObjectName("assistantPanel")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         self._settings_provider = settings_provider
         self._on_settings_changed = on_settings_changed
         self._registry_factory = registry_factory
@@ -397,7 +403,8 @@ class AssistantPanel(QWidget):
         self._relay.event_emitted.connect(self._handle_event)
         self._relay.approval_requested.connect(self._handle_approval_request)
 
-        self.setStyleSheet(
+        self._panel_style = (
+            "QFrame#assistantSetupBanner { border: 1px solid palette(highlight); border-radius: 6px; }"
             "QFrame#assistantUserBubble { background-color: palette(alternate-base); border-radius: 6px; }"
             "QFrame#assistantReplyBubble { border: 1px solid palette(mid); border-radius: 6px; }"
             "QFrame#assistantErrorBubble { border: 1px solid palette(bright-text); border-radius: 6px; }"
@@ -407,6 +414,7 @@ class AssistantPanel(QWidget):
             "QToolButton#assistantComposerChoice:hover { background-color: palette(alternate-base); }"
             "QToolButton#assistantComposerChoice::menu-indicator { image: none; width: 0px; }"
         )
+        self.setStyleSheet(self._panel_style)
 
         self._new_chat_button = QPushButton("New Chat")
         self._new_chat_button.setToolTip("Start over. The current conversation is forgotten.")
@@ -417,11 +425,11 @@ class AssistantPanel(QWidget):
 
         self._setup_banner = QFrame()
         self._setup_banner.setObjectName("assistantSetupBanner")
-        self._setup_banner.setStyleSheet("QFrame#assistantSetupBanner { border: 1px solid palette(highlight); border-radius: 6px; }")
         banner_layout = QVBoxLayout(self._setup_banner)
         self._setup_label = QLabel()
         self._setup_label.setWordWrap(True)
         self._setup_button = QPushButton("Open AI Settings")
+        self._setup_button.setObjectName("assistantOpenSettings")
         self._setup_button.clicked.connect(self.open_settings_requested.emit)
         banner_layout.addWidget(self._setup_label)
         banner_layout.addWidget(self._setup_button, alignment=Qt.AlignmentFlag.AlignLeft)
@@ -432,7 +440,6 @@ class AssistantPanel(QWidget):
         self._status_label.hide()
 
         self._input = _ChatInput()
-        self._input.setPlaceholderText("Ask AI")
         self._input.setToolTip("Enter sends. Shift+Enter starts a new line. Esc stops a running answer.")
         self._input.setTabChangesFocus(True)
         self._input.submitted.connect(self._submit)
@@ -486,18 +493,56 @@ class AssistantPanel(QWidget):
         layout.addWidget(self._status_label)
         layout.addWidget(self._composer)
 
-        self._add_reply(_WELCOME_TEXT)
+        self._show_welcome()
+        self._input.textChanged.connect(self._sync_starters)
         self.refresh_setup_state()
+
+    def set_launcher_theme(self, active: bool) -> None:
+        self.setStyleSheet(self._panel_style + ("""
+            QFrame#assistantSetupBanner {background:#112e36; border-color:#357379;}
+            QFrame#assistantReplyBubble {background:#162638; border-color:#30445d;}
+            QFrame#assistantUserBubble {background:#1d4149;}
+            QFrame#assistantComposer {background:#0b1421; border-color:#425b76;}
+            QToolButton#assistantComposerChoice:hover {background:#20374d;}
+        """ if active else ""))
+
+    def _show_welcome(self) -> None:
+        self._add_reply(_WELCOME_TEXT)
+        self._starters = QWidget()
+        layout = QVBoxLayout(self._starters)
+        layout.setContentsMargins(0, 0, 0, 0)
+        for question in ("How do I make a light curve?", "How do I find an asteroid?", "How do I stack images?"):
+            button = QPushButton(question)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(partial(self._draft_question, question))
+            layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignLeft)
+        self._transcript.add_widget(self._starters)
+
+    def _draft_question(self, question: str) -> None:
+        self._input.setPlainText(question)
+        self._input.moveCursor(QTextCursor.MoveOperation.End)
+        self._input.setFocus()
+
+    def _sync_starters(self) -> None:
+        self._starters.setVisible(
+            self._conversation is None and self._input.isEnabled() and self._input.document().isEmpty()
+        )
 
     def is_busy(self) -> bool:
         return self._worker is not None
 
     def refresh_setup_state(self) -> None:
         problem = assistant_setup_problem(self._settings_provider())
+        was_blocked = not self._input.isEnabled()
         self._setup_label.setText(problem or "")
         self._setup_banner.setVisible(problem is not None)
+        self._input.setEnabled(problem is None)
+        self._input.setPlaceholderText("Ask AI" if problem is None else "Finish setup in AI Settings")
+        self._sync_starters()
         self._refresh_choices()
         self._sync_controls()
+        if was_blocked and problem is None and self.isVisible():
+            self.focus_input()
 
     def _refresh_choices(self) -> None:
         settings = self._settings_provider()
@@ -602,13 +647,14 @@ class AssistantPanel(QWidget):
         problem = assistant_setup_problem(settings)
         if problem is not None:
             self.refresh_setup_state()
-            self._add_error(problem)
+            self.focus_input()
             return False
         try:
             conversation = self._prepare_conversation(settings)
         except Exception as exc:
             self._add_error(f"Could not start the assistant: {exc}")
             return False
+        self._starters.hide()
         self._add_user(text)
         worker = AssistantTurnWorker(conversation, text)
         worker.turn_finished.connect(self._handle_turn_finished)
@@ -638,7 +684,7 @@ class AssistantPanel(QWidget):
         self._pending_cards.clear()
         self._tool_lines.clear()
         self._transcript.clear()
-        self._add_reply(_WELCOME_TEXT)
+        self._show_welcome()
         self._set_status("")
         self.refresh_setup_state()
 
@@ -798,4 +844,5 @@ class AssistantPanel(QWidget):
         self._transcript.add_widget(_muted_label(text))
 
     def focus_input(self) -> None:
-        QTimer.singleShot(0, self._input.setFocus)
+        target = self._input if self._input.isEnabled() else self._setup_button
+        QTimer.singleShot(0, target.setFocus)

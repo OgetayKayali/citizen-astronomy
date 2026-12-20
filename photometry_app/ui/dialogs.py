@@ -145,6 +145,7 @@ from photometry_app.core.models import CatalogStar, FileScanResult, ObjectScanSu
 from photometry_app.core.plotting import AnnotatedImageDisplay, AnnotatedImageRenderSettings
 from photometry_app.core.sky_explorer import SKY_EXPLORER_LAYER_ORDER, sky_explorer_object_type_group_definitions
 from photometry_app.core.reference_pairs import PAIR_METHODS
+from photometry_app.core.tracking_sweep import ALGORITHMS, BACKENDS, sweep_algorithm, sweep_backend
 from photometry_app.core.settings import (
     AppSettings,
     DEFAULT_ASTROMETRY_TIMEOUT_SECONDS,
@@ -11102,6 +11103,9 @@ class AsteroidDiscoveryRunOptions:
     min_seed_displacement_px: float = 1.5
     motion_prior_bias: str = "balanced"
     retry_with_detailed_search: bool = False
+    enable_synthetic_sweep: bool = False
+    synthetic_sweep_algorithm: str = "deep"
+    synthetic_sweep_backend: str = "auto"
 
 
 class CalibrationPipelineDialog(QDialog):
@@ -11472,6 +11476,30 @@ class WorkflowCalibrationPipelineDialog(CalibrationPipelineDialog):
         )
 
 
+_SWEEP_HINTS = {
+    "deep": "Refines position and speed for faint, compact movers. Expect more candidates to review.",
+    "fast": "Searches the velocity grid without refinement. Useful for a first pass on large images.",
+    "v3": "Uses exposure times to match trails. Also efficient on small fields.",
+    "classic": "Original CPU sweep. Use this to save every velocity stack as FITS in Discovery Advanced.",
+}
+
+
+def _sweep_combos(algorithm, backend):
+    method = QComboBox()
+    for key, name in ALGORITHMS.items():
+        method.addItem(name, key)
+        method.setItemData(method.count() - 1, _SWEEP_HINTS[key], Qt.ItemDataRole.ToolTipRole)
+    method.setCurrentIndex(method.findData(sweep_algorithm(algorithm)))
+    device = QComboBox()
+    for key, name in BACKENDS.items():
+        device.addItem(name, key)
+    device.setCurrentIndex(device.findData(sweep_backend(backend)))
+    device.setToolTip("Automatic tries CUDA first and retries on the CPU if CUDA is unavailable.")
+    method.currentIndexChanged.connect(lambda: device.setEnabled(method.currentData() != "classic"))
+    device.setEnabled(method.currentData() != "classic")
+    return method, device
+
+
 class AsteroidDiscoveryOptionsDialog(QDialog):
     def __init__(
         self,
@@ -11481,11 +11509,13 @@ class AsteroidDiscoveryOptionsDialog(QDialog):
         frame_metadata: Mapping[str, ObservationMetadata],
         pixel_scale_arcsec_per_pixel: float | None,
         fallback_pixel_scale_arcsec_per_pixel: float | None = None,
+        residual_only: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Discover Pipeline")
-        self.resize(560, 420)
+        self._residual_only = residual_only
+        self.setWindowTitle("Discover Test" if residual_only else "Discover Pipeline")
+        self.resize(650, min(550 if residual_only else 710, self.screen().availableGeometry().height() - 90))
         self._default_options = defaults
         self._frame_paths = [Path(path) for path in frame_paths]
         self._frame_metadata = dict(frame_metadata)
@@ -11500,7 +11530,8 @@ class AsteroidDiscoveryOptionsDialog(QDialog):
         )
 
         description = QLabel(
-            "Choose how Discover should prepare and search the current subgroup. Fast scan uses smaller temporary working copies first, while detailed search keeps the full-resolution working path."
+            "Discover Test checks residual detection only." if residual_only else
+            "The preset controls image preparation and residual detection. Choose the tracking algorithm separately for the optional final sweep."
         )
         description.setWordWrap(True)
 
@@ -11590,7 +11621,23 @@ class AsteroidDiscoveryOptionsDialog(QDialog):
         form_layout.addRow("Single Batch", self._single_batch_only_input)
         form_layout.addRow(self._retry_with_detailed_search_input)
 
-        run_button = QPushButton("Run Discover", self)
+        self._sweep_group = QGroupBox("Final synthetic tracking sweep", self)
+        self._sweep_group.setHidden(residual_only)
+        self._sweep_group.setCheckable(True)
+        self._sweep_group.setChecked(defaults.enable_synthetic_sweep)
+        self._sweep_algorithm_input, self._sweep_backend_input = _sweep_combos(
+            defaults.synthetic_sweep_algorithm, defaults.synthetic_sweep_backend
+        )
+        self._sweep_hint = QLabel()
+        self._sweep_hint.setWordWrap(True)
+        self._sweep_algorithm_input.currentIndexChanged.connect(self._update_sweep_hint)
+        self._update_sweep_hint()
+        sweep_form = QFormLayout(self._sweep_group)
+        sweep_form.addRow("Algorithm", self._sweep_algorithm_input)
+        sweep_form.addRow("Acceleration", self._sweep_backend_input)
+        sweep_form.addRow(self._sweep_hint)
+
+        run_button = QPushButton("Run Discover Test" if residual_only else "Run Discover", self)
         run_button.clicked.connect(self.accept)
         cancel_button = QPushButton("Cancel", self)
         cancel_button.clicked.connect(self.reject)
@@ -11600,17 +11647,27 @@ class AsteroidDiscoveryOptionsDialog(QDialog):
         button_row.addWidget(cancel_button)
         button_row.addWidget(run_button)
 
+        body = QWidget()
+        content = QVBoxLayout(body)
+        content.addWidget(description)
+        content.addLayout(form_layout)
+        content.addWidget(self._sweep_group)
+        content.addWidget(self._motion_range_preview_label)
+        content.addWidget(self._preset_note)
+        content.addStretch(1)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(body)
         layout = QVBoxLayout()
-        layout.addWidget(description)
-        layout.addLayout(form_layout)
-        layout.addWidget(self._motion_range_preview_label)
-        layout.addWidget(self._preset_note)
-        layout.addStretch(1)
+        layout.addWidget(scroll)
         layout.addLayout(button_row)
         self.setLayout(layout)
 
         self._handle_preset_changed()
         self._update_motion_range_preview()
+
+    def _update_sweep_hint(self):
+        self._sweep_hint.setText(_SWEEP_HINTS[self._sweep_algorithm_input.currentData()])
 
     def build_options(self) -> AsteroidDiscoveryRunOptions:
         minimum = max(0.0, float(self._residual_min_snr_input.value()))
@@ -11632,6 +11689,9 @@ class AsteroidDiscoveryOptionsDialog(QDialog):
             min_seed_displacement_px=max(0.0, float(self._min_seed_displacement_input.value())),
             motion_prior_bias=str(self._motion_prior_bias_input.currentData() or "balanced"),
             retry_with_detailed_search=self._retry_with_detailed_search_input.isChecked(),
+            enable_synthetic_sweep=self._sweep_group.isChecked(),
+            synthetic_sweep_algorithm=self._sweep_algorithm_input.currentData(),
+            synthetic_sweep_backend=self._sweep_backend_input.currentData(),
         )
 
     def _handle_preset_changed(self) -> None:
@@ -11660,7 +11720,8 @@ class AsteroidDiscoveryOptionsDialog(QDialog):
             self._retry_with_detailed_search_input.setChecked(False)
             self._retry_with_detailed_search_input.setEnabled(False)
             self._preset_note.setText(
-                "Detailed search uses your saved Discovery Advanced defaults. Leave batching at Whole group and binning at Off for the most exhaustive residual search, and enable Final Synthetic Sweep in Discovery Advanced when you want the slow last-stage velocity-grid pass."
+                "Detailed search uses your saved Discovery Advanced defaults." if self._residual_only else
+                "Enable the final sweep to search for faint tracks after reviewing residuals. Set the velocity grid and threshold in Discovery Advanced."
             )
             return
         self._retry_with_detailed_search_input.setEnabled(True)
@@ -12869,6 +12930,9 @@ class SettingsDialog(QDialog):
         self._asteroid_discovery_review_deflection_rms_input.setValue(max(float(settings.asteroid_discovery_potential_deflection_rms_px), float(settings.asteroid_discovery_review_deflection_rms_px)))
         self._asteroid_discovery_enable_synthetic_sweep_input = QCheckBox("Run a final synthetic-track sweep on each discovery search window")
         self._asteroid_discovery_enable_synthetic_sweep_input.setChecked(settings.asteroid_discovery_enable_synthetic_sweep)
+        self._sweep_algorithm_input, self._sweep_backend_input = _sweep_combos(
+            settings.asteroid_discovery_synthetic_sweep_algorithm, settings.asteroid_discovery_synthetic_sweep_backend
+        )
         self._asteroid_discovery_synthetic_sweep_max_motion_px_per_hour_input = QDoubleSpinBox()
         self._asteroid_discovery_synthetic_sweep_max_motion_px_per_hour_input.setDecimals(1)
         self._asteroid_discovery_synthetic_sweep_max_motion_px_per_hour_input.setRange(0.1, 500.0)
@@ -12904,10 +12968,11 @@ class SettingsDialog(QDialog):
         self._asteroid_discovery_synthetic_sweep_min_stacked_snr_input.setDecimals(1)
         self._asteroid_discovery_synthetic_sweep_min_stacked_snr_input.setRange(0.5, 500.0)
         self._asteroid_discovery_synthetic_sweep_min_stacked_snr_input.setSingleStep(0.5)
-        self._asteroid_discovery_synthetic_sweep_min_stacked_snr_input.setSuffix(" SNR")
         self._asteroid_discovery_synthetic_sweep_min_stacked_snr_input.setValue(max(0.5, float(settings.asteroid_discovery_synthetic_sweep_min_stacked_snr)))
         self._asteroid_discovery_synthetic_sweep_save_stacks_input = QCheckBox("Save every sweep stack to the current data folder")
         self._asteroid_discovery_synthetic_sweep_save_stacks_input.setChecked(bool(settings.asteroid_discovery_synthetic_sweep_save_stacks))
+        self._sweep_algorithm_input.currentIndexChanged.connect(self._update_sweep_export)
+        self._update_sweep_export()
         self._scientific_light_curve_pdf_dpi_input = QSpinBox()
         self._scientific_light_curve_pdf_dpi_input.setRange(72, 1200)
         self._scientific_light_curve_pdf_dpi_input.setSingleStep(25)
@@ -13716,7 +13781,9 @@ class SettingsDialog(QDialog):
         asteroid_discovery_group = QGroupBox("Discovery Advanced")
         asteroid_discovery_group_layout = QVBoxLayout()
         asteroid_discovery_note = QLabel(
-            "Discover can batch a large subgroup into smaller overlapping search windows, optionally bin temporary working frames, filter residual detections by local SNR before tracklet linking, split linked tracklets by how well they follow a linear constant-velocity path, and optionally run a final synthetic-track sweep after normal linking on each discovery search window. That sweep now uses subpixel stack shifts, can stay 360 degrees or focus on the image-plane direction followed by known main-belt asteroids in the current field, exposes an explicit focus-width control for that main-belt mode, and can optionally save each tested stack under synthetic_track in the current data folder. Temporary cached working frames are deleted after the run and stale Discover cache folders are also cleaned on the next startup."
+            "Discover links residual detections in each search window. For fainter movers, enable a final synthetic tracking sweep. "
+            "Choose Deep for faint point sources, Fast for a first pass or v3 for trails. Automatic acceleration tries CUDA first and falls back to the CPU. "
+            "Classic runs on the CPU and can export every velocity stack as FITS."
         )
         asteroid_discovery_note.setWordWrap(True)
         asteroid_discovery_group_layout.addWidget(asteroid_discovery_note)
@@ -13869,7 +13936,17 @@ class SettingsDialog(QDialog):
             (
                 "Final Synthetic Sweep",
                 self._asteroid_discovery_enable_synthetic_sweep_input,
-                "Runs a final synthetic-tracking velocity-grid sweep after the normal Discover linking pass. In a whole-group run there is one search window; in batched runs each overlapping search window gets its own sweep before aggregation. Enabled can recover fainter movers that never linked cleanly frame-to-frame, but it is the slowest Discover option.",
+                "Runs a final synthetic-tracking velocity-grid sweep for faint movers after the normal Discover linking pass. A whole-group run searches once. Batched runs search each overlapping window before combining results.",
+            ),
+            (
+                "Sweep Algorithm",
+                self._sweep_algorithm_input,
+                "Deep refines faint tracks. Fast skips refinement. v3 models exposure trails. Classic supports FITS stack export.",
+            ),
+            (
+                "Sweep Acceleration",
+                self._sweep_backend_input,
+                "Automatic uses CUDA when available with CPU fallback. Classic always uses the CPU.",
             ),
             (
                 "Sweep Max Motion",
@@ -13897,14 +13974,14 @@ class SettingsDialog(QDialog):
                 "Half-width of the allowed angle window around the inferred main-belt image-plane direction. Lower values apply a tighter prior and test fewer vectors; higher values are broader and approach a full sweep.",
             ),
             (
-                "Sweep Min Stacked SNR",
+                "Minimum Sweep Score",
                 self._asteroid_discovery_synthetic_sweep_min_stacked_snr_input,
-                "Minimum stacked synthetic-track SNR required before a velocity-stack peak is turned back into a Discover tracklet. Higher values keep only stronger stacked detections; lower values are more sensitive but admit more false positives.",
+                "Minimum search score, or stacked SNR for Classic. Lower thresholds admit more false positives. Scores depend on the selected algorithm.",
             ),
             (
                 "Save Sweep Stacks",
                 self._asteroid_discovery_synthetic_sweep_save_stacks_input,
-                "Writes each tested synthetic-sweep velocity stack as a FITS file under synthetic_track beside the current data. This is useful for diagnosing missed movers, but dense sweeps can create many files.",
+                "Classic can save each velocity stack as a FITS file under synthetic_track beside the current data. Dense sweeps can create many files.",
             ),
         ]
         for label_text, field, tooltip in asteroid_discovery_tracklets_tooltips:
@@ -14797,6 +14874,8 @@ class SettingsDialog(QDialog):
             asteroid_discovery_potential_deflection_rms_px=self._asteroid_discovery_potential_deflection_rms_input.value(),
             asteroid_discovery_review_deflection_rms_px=max(self._asteroid_discovery_potential_deflection_rms_input.value(), self._asteroid_discovery_review_deflection_rms_input.value()),
             asteroid_discovery_enable_synthetic_sweep=self._asteroid_discovery_enable_synthetic_sweep_input.isChecked(),
+            asteroid_discovery_synthetic_sweep_algorithm=self._sweep_algorithm_input.currentData(),
+            asteroid_discovery_synthetic_sweep_backend=self._sweep_backend_input.currentData(),
             asteroid_discovery_synthetic_sweep_max_motion_px_per_hour=self._asteroid_discovery_synthetic_sweep_max_motion_px_per_hour_input.value(),
             asteroid_discovery_synthetic_sweep_motion_step_px_per_hour=min(
                 self._asteroid_discovery_synthetic_sweep_max_motion_px_per_hour_input.value(),
@@ -15134,6 +15213,8 @@ class SettingsDialog(QDialog):
         self._asteroid_discovery_potential_deflection_rms_input.setValue(max(0.1, float(defaults.asteroid_discovery_potential_deflection_rms_px)))
         self._asteroid_discovery_review_deflection_rms_input.setValue(max(float(defaults.asteroid_discovery_potential_deflection_rms_px), float(defaults.asteroid_discovery_review_deflection_rms_px)))
         self._asteroid_discovery_enable_synthetic_sweep_input.setChecked(defaults.asteroid_discovery_enable_synthetic_sweep)
+        self._set_combo_data(self._sweep_algorithm_input, defaults.asteroid_discovery_synthetic_sweep_algorithm)
+        self._set_combo_data(self._sweep_backend_input, defaults.asteroid_discovery_synthetic_sweep_backend)
         self._asteroid_discovery_synthetic_sweep_max_motion_px_per_hour_input.setValue(max(0.1, float(defaults.asteroid_discovery_synthetic_sweep_max_motion_px_per_hour)))
         self._asteroid_discovery_synthetic_sweep_motion_step_px_per_hour_input.setValue(max(0.1, float(defaults.asteroid_discovery_synthetic_sweep_motion_step_px_per_hour)))
         self._asteroid_discovery_synthetic_sweep_angle_step_deg_input.setValue(max(1.0, float(defaults.asteroid_discovery_synthetic_sweep_angle_step_deg)))
@@ -15271,6 +15352,11 @@ class SettingsDialog(QDialog):
         self._update_setup_derived_fields()
         self._update_settings_location_inputs()
         self._update_hr_plot_size_inputs()
+
+    def _update_sweep_export(self):
+        self._asteroid_discovery_synthetic_sweep_save_stacks_input.setEnabled(
+            self._sweep_algorithm_input.currentData() == "classic"
+        )
 
     def _set_combo_data(self, combo_box: QComboBox, value: object) -> None:
         index = combo_box.findData(value)

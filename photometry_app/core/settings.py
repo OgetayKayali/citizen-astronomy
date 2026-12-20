@@ -21,6 +21,7 @@ from photometry_app.assistant.providers import PROVIDER_IDS as AI_PROVIDER_IDS
 from photometry_app.assistant.providers import REASONING_EFFORT_DEFAULT as DEFAULT_AI_REASONING_EFFORT
 from photometry_app.assistant.providers import normalize_provider_id, normalize_reasoning_effort
 from photometry_app.core.target_markers import coerce_asteroid_visual_marker_style
+from photometry_app.core.tracking_sweep import sweep_algorithm, sweep_backend
 from photometry_app.core.scan_comps import DEFAULT_COMPS_PER_SET
 from photometry_app.core.models import (
 
@@ -371,6 +372,8 @@ class AppSettings:
     asteroid_discovery_review_deflection_rms_px: float = 1.8
 
     asteroid_discovery_enable_synthetic_sweep: bool = False
+    asteroid_discovery_synthetic_sweep_algorithm: str = "deep"
+    asteroid_discovery_synthetic_sweep_backend: str = "auto"
 
     asteroid_discovery_synthetic_sweep_max_motion_px_per_hour: float = 12.0
 
@@ -1885,6 +1888,13 @@ def _settings_from_payload(payload: dict[str, object], config_path: Path, use_la
         asteroid_discovery_review_deflection_rms_px=asteroid_discovery_review_deflection_rms_px,
 
         asteroid_discovery_enable_synthetic_sweep=asteroid_discovery_enable_synthetic_sweep,
+        asteroid_discovery_synthetic_sweep_algorithm=sweep_algorithm(
+            payload.get("asteroid_discovery_synthetic_sweep_algorithm",
+                        "classic" if asteroid_discovery_synthetic_sweep_save_stacks else "deep")
+        ),
+        asteroid_discovery_synthetic_sweep_backend=sweep_backend(
+            payload.get("asteroid_discovery_synthetic_sweep_backend", "auto")
+        ),
 
         asteroid_discovery_synthetic_sweep_max_motion_px_per_hour=asteroid_discovery_synthetic_sweep_max_motion_px_per_hour,
 
@@ -2629,6 +2639,8 @@ def _settings_payload(settings: AppSettings, config_base_path: Path) -> dict[str
         "asteroid_discovery_review_deflection_rms_px": min(20.0, max(float(settings.asteroid_discovery_potential_deflection_rms_px), float(settings.asteroid_discovery_review_deflection_rms_px))),
 
         "asteroid_discovery_enable_synthetic_sweep": bool(settings.asteroid_discovery_enable_synthetic_sweep),
+        "asteroid_discovery_synthetic_sweep_algorithm": sweep_algorithm(settings.asteroid_discovery_synthetic_sweep_algorithm),
+        "asteroid_discovery_synthetic_sweep_backend": sweep_backend(settings.asteroid_discovery_synthetic_sweep_backend),
 
         "asteroid_discovery_synthetic_sweep_max_motion_px_per_hour": min(500.0, max(0.1, float(settings.asteroid_discovery_synthetic_sweep_max_motion_px_per_hour))),
 

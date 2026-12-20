@@ -8,8 +8,8 @@ from pathlib import Path
 APP_DISPLAY_NAME = "Citizen Astronomy (CAst)"
 APP_WINDOW_TITLE_NAME = "Citizen Astronomy"
 APP_USER_MODEL_ID = "CitizenAstronomy.CAst"
-APP_VERSION = "0.1.1-alpha.26"
-APP_UPDATE_CHANNEL = "alpha"
+APP_VERSION = "0.1.2-beta.1"
+APP_UPDATE_CHANNEL = "beta"
 # Set this to the public "owner/repository" before publishing the first update.
 APP_UPDATE_GITHUB_REPOSITORY = "OgetayKayali/citizen-astronomy"
 APP_DISCORD_INVITE_URL = "https://discord.gg/w2XThVpXx6"

@@ -13,7 +13,7 @@
           "title": "Enter HR Diagram mode",
           "requires": "Start Citizen Astronomy (CAst).",
           "actions": [
-            "Find **HR Diagram** on the mode launcher and click its card (1). From an open workspace you can also choose **Mode → HR Diagram**."
+            "Find **HR Diagram** on the mode launcher and click its card. From an open workspace you can also choose **Mode → HR Diagram**."
           ],
           "check": "A reminder lists the image and catalog requirements. If you previously dismissed it, the workspace opens directly.",
           "image": "launch.webp",

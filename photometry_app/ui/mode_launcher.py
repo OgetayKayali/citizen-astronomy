@@ -7,24 +7,27 @@ from pathlib import Path
 from typing import Literal
 
 from PySide6.QtCore import (
-    Property,
     QEasingCurve,
+    QObject,
     QPointF,
-    QPropertyAnimation,
+    QRunnable,
     QRectF,
     QEvent,
     QSize,
+    QThreadPool,
     Qt,
     QTimer,
+    QVariantAnimation,
     Signal,
+    Slot,
 )
 from PySide6.QtGui import (
     QColor,
     QFont,
     QFontMetrics,
+    QImage,
     QImageReader,
     QLinearGradient,
-    QMovie,
     QPainter,
     QPainterPath,
     QPen,
@@ -37,24 +40,25 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QScrollArea,
+    QStackedWidget,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
-from photometry_app.app_metadata import APP_DISPLAY_NAME, APP_VERSION, application_root_path
+from photometry_app.app_metadata import application_root_path
+from photometry_app.ui.launcher_navigation import (
+    LauncherNavigation, ResearchActivity, _CONTENT_MAX_WIDTH, launcher_content_width, launcher_icon,
+)
 from photometry_app.core.models import AppMode
 
 ModeLauncherTier = Literal["science", "explore"]
 
 SCIENCE_WORKFLOW_LABEL = "Detect & Measure"
-VISUALIZATIONS_TOOLS_LABEL = "Explore, Visualize & Process"
-SIMULATIONS_LABEL = "Simulations"
+VISUALIZATIONS_TOOLS_LABEL = "Explore & Process"
+SIMULATIONS_LABEL = "Interactive Simulations"
 EXPLORE_LEARN_LABEL = VISUALIZATIONS_TOOLS_LABEL
-LAUNCHER_HEADER_SUBTITLE = "Measure light, detect moving objects, and explore the sky."
 
-_CONTENT_MAX_WIDTH = 1400
-_CONTENT_WIDTH_RATIO = 0.82
 _PAGE_MARGIN_TOP = 20
 _PAGE_MARGIN_BOTTOM = 20
 _HEADER_SECTION_GAP = 16
@@ -62,13 +66,13 @@ _SECTION_HEADING_GAP = 10
 _SECTION_VERTICAL_GAP = 20
 
 _CARD_GAP = 16
-_CARD_RADIUS = 6.0
+_CARD_RADIUS = 10.0
 _CARD_INSET = 1.0
 _HOVER_ANIMATION_MS = 180
 _INFO_PAD_X = 16
-_INFO_PAD_TOP = 13
-_INFO_PAD_BOTTOM = 14
-_TITLE_GAP = 6
+_INFO_PAD_TOP = 10
+_INFO_PAD_BOTTOM = 10
+_TITLE_GAP = 4
 _CHEVRON_SLOT = 18
 
 _SCIENCE_MIN_CARD = 240
@@ -77,36 +81,38 @@ _SCIENCE_ASPECT = 16.0 / 9.0
 _EXPLORE_ASPECT = 3.0 / 2.0
 _SCIENCE_IMAGE_MAX = 420
 _EXPLORE_IMAGE_MAX = 280
-_SCIENCE_IMAGE_MIN = 108
-_EXPLORE_IMAGE_MIN = 84
+_SCIENCE_IMAGE_MIN = 98
+_EXPLORE_IMAGE_MIN = 76
 
 _PREVIEW_MAX_EDGE = 1280
 _DEFAULT_THEME_ACCENT = "#3d8bfd"
 
-_COLOR_BG_TOP = QColor("#07090d")
-_COLOR_BG_MID = QColor("#0c1016")
-_COLOR_BG_BOTTOM = QColor("#05060a")
-_COLOR_CARD = QColor("#151920")
-_COLOR_CARD_HOVER = QColor("#1c222c")
+_COLOR_BG_TOP = QColor("#0e1725")
+_COLOR_BG_MID = QColor("#0b1220")
+_COLOR_BG_BOTTOM = QColor("#090e18")
+_COLOR_CARD = QColor("#0c1320")
 _COLOR_TEXT = QColor("#f3f5f8")
-_COLOR_TEXT_SECONDARY = QColor("#c4ced8")
+_COLOR_TEXT_SECONDARY = QColor("#b2bed1")
 _COLOR_TEXT_MUTED = QColor("#aeb8c4")
 _COLOR_HEADING = QColor("#e6ebf2")
-_COLOR_BORDER = QColor("#3a4150")
-_COLOR_HAIRLINE = QColor(255, 255, 255, 22)
-_COPPER = QColor("#c9956a")
-_COPPER_BRIGHT = QColor("#e0b184")
+_SCIENCE_ACCENT = "#ffb565"
+_EXPLORE_ACCENT = "#75c6ff"
+_SIMULATION_ACCENT = "#c1a2ff"
 
-
-def launcher_content_width(viewport_width: int) -> int:
-    """Use most of the window, leaving balanced side margins."""
-
-    host = max(0, int(viewport_width))
-    if host <= 0:
-        return 320
-    target = int(round(host * _CONTENT_WIDTH_RATIO))
-    side_margin = max(36, int(round(host * 0.075)))
-    return max(320, min(target, host - side_margin * 2))
+# These compositions have data or annotations near the edges. Fit the whole
+# poster and extend its background into any unused space around the artwork.
+_POSTER_BACKGROUNDS = {
+    AppMode.DIFFERENTIAL_PHOTOMETRY: "#101825",
+    AppMode.HR_DIAGRAM: "#0a1523",
+    AppMode.DISTANCE_MAP: "#081524",
+    AppMode.ASTROSTACK: "#060e1a",
+    AppMode.BINARY_LIGHT_LAB: "#0e0f1c",
+}
+# Include the upper-right object labels when cropping a wide or tall card.
+_POSTER_FOCUS = {
+    AppMode.ASTEROID_COMET_DETECTION: (0.56, 0.44),
+    AppMode.SKY_EXPLORER: (0.5, 0.40),
+}
 
 
 def simulation_grid_column_count(width: int, card_count: int) -> int:
@@ -140,17 +146,12 @@ def image_band_height(width: int, *, tier: ModeLauncherTier) -> int:
     return int(max(floor, min(cap, round(natural))))
 
 
-def launcher_accent(theme_accent: str) -> QColor:
-    """Copper accent, tinted by a custom theme color when one is set."""
-
+def launcher_accent(theme_accent: str, section: str = _SCIENCE_ACCENT) -> QColor:
+    """Preserve the section hue when blending in a custom theme."""
     theme = QColor(str(theme_accent).strip())
     if not theme.isValid() or theme.name().lower() == _DEFAULT_THEME_ACCENT:
-        return QColor(_COPPER)
-    return QColor(
-        int(_COPPER.red() * 0.72 + theme.red() * 0.28),
-        int(_COPPER.green() * 0.72 + theme.green() * 0.28),
-        int(_COPPER.blue() * 0.72 + theme.blue() * 0.28),
-    )
+        return QColor(section)
+    return _mix_color(QColor(section), theme, 0.28)
 
 
 def _build_background_star_field(count: int = 112) -> tuple[tuple[float, float, float, int], ...]:
@@ -190,7 +191,7 @@ SCIENCE_WORKFLOW_ENTRIES: tuple[ModeLauncherEntry, ...] = (
     ModeLauncherEntry(
         AppMode.DIFFERENTIAL_PHOTOMETRY,
         "Differential Photometry",
-        "Measure light curves of variables, exoplanets, and eclipsing binaries.",
+        "Measure stellar brightness and build light curves.",
         "science",
         image_names=("differential_photometry.jpg", "differential_photometry.png", "differential_photometry.webp"),
         gradient_top="#1a2744",
@@ -200,7 +201,7 @@ SCIENCE_WORKFLOW_ENTRIES: tuple[ModeLauncherEntry, ...] = (
     ModeLauncherEntry(
         AppMode.ASTEROID_COMET_DETECTION,
         "Asteroid / Comet Detection",
-        "Detect moving objects and inspect their trajectories in 3D.",
+        "Track moving objects across exposures.",
         "science",
         image_names=("asteroid.gif", "asteroid_comet_detection.png", "asteroid_comet_detection.jpg"),
         gradient_top="#1f2430",
@@ -210,7 +211,7 @@ SCIENCE_WORKFLOW_ENTRIES: tuple[ModeLauncherEntry, ...] = (
     ModeLauncherEntry(
         AppMode.TRANSIENT_FINDER,
         "Transient Finder",
-        "Search for new or fading transients, including supernovae.",
+        "Spot sources that appear or fade.",
         "science",
         image_names=("Transient.gif", "transient.gif", "transient_finder.png", "transient_finder.jpg"),
         gradient_top="#241a2e",
@@ -223,7 +224,7 @@ EXPLORE_LEARN_ENTRIES: tuple[ModeLauncherEntry, ...] = (
     ModeLauncherEntry(
         AppMode.SKY_VIEW,
         "Sky Atlas",
-        "Explore the sky and objects with an interactive all-sky map.",
+        "Navigate the all-sky map.",
         "explore",
         image_names=("sky_atlas.jpg", "sky_atlas.png", "sky_atlas.webp", "sky_view.png", "sky_view.jpg", "sky_view.webp"),
         gradient_top="#121f35",
@@ -233,7 +234,7 @@ EXPLORE_LEARN_ENTRIES: tuple[ModeLauncherEntry, ...] = (
     ModeLauncherEntry(
         AppMode.SKY_EXPLORER,
         "Sky Explorer",
-        "Identify objects and create customizable sky annotations.",
+        "Identify objects in your images.",
         "explore",
         image_names=("Sky_Explorer.png", "sky_explorer.png", "sky_explorer.jpg", "sky_explorer.webp"),
         gradient_top="#30182a",
@@ -243,7 +244,7 @@ EXPLORE_LEARN_ENTRIES: tuple[ModeLauncherEntry, ...] = (
     ModeLauncherEntry(
         AppMode.HR_DIAGRAM,
         "HR Diagram",
-        "Explore stellar color, luminosity, clusters, and evolution.",
+        "Compare stellar colors and brightness.",
         "explore",
         image_names=("hr_diagram.png", "hr_diagram.jpg", "hr_diagram.webp"),
         gradient_top="#172238",
@@ -253,7 +254,7 @@ EXPLORE_LEARN_ENTRIES: tuple[ModeLauncherEntry, ...] = (
     ModeLauncherEntry(
         AppMode.DISTANCE_MAP,
         "Distance Map",
-        "Map catalog stars in 3D using their measured distances.",
+        "Explore stellar positions in 3D.",
         "explore",
         image_names=("distance_map.png", "distance_map.jpg", "distance_map.webp"),
         gradient_top="#142238",
@@ -264,7 +265,7 @@ EXPLORE_LEARN_ENTRIES: tuple[ModeLauncherEntry, ...] = (
     ModeLauncherEntry(
         AppMode.ASTROSTACK,
         "Deep Stack",
-        "Stack, align, and export cumulative deep-sky animations from solved frames.",
+        "Align and combine exposures.",
         "explore",
         image_names=("astrostack.gif", "deep_stack.png", "deep_stack.jpg", "astrostack.png", "astrostack.jpg", "astrostack.webp"),
         gradient_top="#1a2438",
@@ -278,7 +279,7 @@ SIMULATION_ENTRIES: tuple[ModeLauncherEntry, ...] = (
     ModeLauncherEntry(
         AppMode.BLACK_HOLE,
         "Black Hole",
-        "Trace light around a spinning or nonspinning black hole.",
+        "Trace light around a black hole.",
         "explore",
         image_names=("black_hole.jpg", "black_hole.png", "black_hole.webp"),
         gradient_top="#2a160f",
@@ -288,7 +289,7 @@ SIMULATION_ENTRIES: tuple[ModeLauncherEntry, ...] = (
     ModeLauncherEntry(
         AppMode.GALAXY_MERGER,
         "Galaxy Merger",
-        "Collide two disk galaxies with gravity, gas, and new stars.",
+        "Simulate two colliding galaxies.",
         "explore",
         image_names=("galaxy_merger.jpg", "galaxy_merger.png", "galaxy_merger.webp"),
         gradient_top="#1c1830",
@@ -298,7 +299,7 @@ SIMULATION_ENTRIES: tuple[ModeLauncherEntry, ...] = (
     ModeLauncherEntry(
         AppMode.CLUSTER_FLOW,
         "Cluster Flow",
-        "Evolve gas filaments in a galaxy cluster or an expanding universe.",
+        "Model the flow of gas in clusters.",
         "explore",
         image_names=("cluster_flow.jpg", "cluster_flow.png", "cluster_flow.webp"),
         gradient_top="#0d2230",
@@ -308,7 +309,7 @@ SIMULATION_ENTRIES: tuple[ModeLauncherEntry, ...] = (
     ModeLauncherEntry(
         AppMode.BINARY_LIGHT_LAB,
         "Binary Light Lab",
-        "Explore eclipses, pulsations, spots and stellar outbursts.",
+        "Simulate eclipses and light curves.",
         "explore",
         image_names=("binary_light_lab.jpg", "binary_light_lab.png"),
         gradient_top="#162637",
@@ -318,7 +319,7 @@ SIMULATION_ENTRIES: tuple[ModeLauncherEntry, ...] = (
     ModeLauncherEntry(
         AppMode.AURORA_MAGNETOSPHERE,
         "Aurora & Magnetosphere Lab",
-        "Explore how CME pressure and IMF reshape Earth's magnetic shield.",
+        "See how solar wind affects Earth.",
         "explore",
         image_names=("aurora_magnetosphere.jpg",),
         gradient_top="#15364a",
@@ -353,16 +354,43 @@ def _bounded_image_size(size: QSize, max_edge: int) -> QSize:
     return bounded
 
 
-def _load_preview_master(path: Path, *, max_edge: int = _PREVIEW_MAX_EDGE) -> QPixmap:
-    reader = QImageReader(str(path))
-    reader.setAutoTransform(True)
-    scaled = _bounded_image_size(reader.size(), max_edge)
-    if scaled.isValid() and scaled != reader.size():
-        reader.setScaledSize(scaled)
-    image = reader.read()
-    if image.isNull():
-        return QPixmap()
-    return QPixmap.fromImage(image)
+class _PreviewSignals(QObject):
+    ready = Signal(object, object)
+
+    def __init__(self):
+        super().__init__()
+        self.cancelled = False
+
+    def publish(self, mode: AppMode, image: QImage) -> None:
+        if not self.cancelled:
+            try:
+                self.ready.emit(mode, image)
+            except RuntimeError:
+                # QApplication can destroy the signal source during the final read.
+                self.cancelled = True
+
+
+class _PreviewLoader(QRunnable):
+    """Read local images off the GUI thread. Never pass widgets or pixmaps to the pool."""
+
+    def __init__(self, signals: _PreviewSignals, paths: dict[AppMode, Path]):
+        super().__init__()
+        self.signals = signals
+        self.paths = paths
+
+    def run(self) -> None:
+        for mode, path in self.paths.items():
+            if self.signals.cancelled:
+                return
+            reader = QImageReader(str(path))
+            reader.setAutoTransform(True)
+            size = reader.size()
+            scaled = _bounded_image_size(size, _PREVIEW_MAX_EDGE)
+            if scaled.isValid() and scaled != size:
+                reader.setScaledSize(scaled)
+            image = reader.read()
+            if not image.isNull():
+                self.signals.publish(mode, image)
 
 
 def _cover_source_rect(source: QPixmap, target_w: int, target_h: int, focus: tuple[float, float]) -> QRectF:
@@ -482,39 +510,29 @@ def _px_font(base: QFont, pixel_size: int, weight: QFont.Weight) -> QFont:
     return font
 
 
-class _AccentBar(QWidget):
-    def __init__(self, color: QColor, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._color = QColor(color)
-        self.setFixedSize(3, 16)
-
-    def set_color(self, color: QColor) -> None:
-        self._color = QColor(color)
-        self.update()
-
-    def paintEvent(self, _event) -> None:  # noqa: N802
-        painter = QPainter(self)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(self._color)
-        painter.drawRoundedRect(QRectF(self.rect()), 1.0, 1.0)
-
-
 class _SectionHeading(QWidget):
-    def __init__(self, text: str, object_name: str, accent: QColor, parent: QWidget | None = None) -> None:
+    def __init__(self, text: str, object_name: str, icon: str, color: str, parent: QWidget) -> None:
         super().__init__(parent)
         self.setObjectName(object_name + "Row")
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
-        self._bar = _AccentBar(accent, self)
+        layout.setSpacing(9)
+        mark = QLabel()
+        mark.setPixmap(launcher_icon(icon, color).pixmap(21, 21))
         self._label = QLabel(text, self)
         self._label.setObjectName(object_name)
-        layout.addWidget(self._bar, 0, Qt.AlignmentFlag.AlignVCenter)
-        layout.addWidget(self._label, 0, Qt.AlignmentFlag.AlignVCenter)
-        layout.addStretch(1)
-
-    def set_accent(self, accent: QColor) -> None:
-        self._bar.set_color(accent)
+        layout.addWidget(mark)
+        layout.addWidget(self._label)
+        rule = QWidget(self)
+        rule.setFixedHeight(1)
+        start = QColor(color)
+        start.setAlphaF(0.38)
+        rule.setStyleSheet(
+            "background: qlineargradient(x1:0, y1:0, x2:1, y2:0, "
+            f"stop:0 {start.name(QColor.NameFormat.HexArgb)}, stop:1 transparent);"
+        )
+        layout.addSpacing(8)
+        layout.addWidget(rule, 1)
 
     def set_font(self, font: QFont) -> None:  # noqa: A003
         self._label.setFont(font)
@@ -531,34 +549,31 @@ class ModeLauncherCard(QPushButton):
     ) -> None:
         super().__init__(parent)
         self._entry = entry
-        self._accent = launcher_accent(accent_color)
+        self._section_color = (
+            _SCIENCE_ACCENT if entry.tier == "science"
+            else _SIMULATION_ACCENT if entry in SIMULATION_ENTRIES
+            else _EXPLORE_ACCENT
+        )
+        self._accent = launcher_accent(accent_color, self._section_color)
         self._hover_progress = 0.0
-        self._pressed = False
+        self._hover_animation = QVariantAnimation(self)
+        self._hover_animation.setDuration(_HOVER_ANIMATION_MS)
+        self._hover_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._hover_animation.valueChanged.connect(self._set_hover_progress)
         self._image_height = image_band_height(360 if entry.tier == "science" else 240, tier=entry.tier)
         self._footer_height = 76
         self._fast_cover = False
         self._cover = QPixmap()
-        self._cover_key: tuple[int, int, int, int] | None = None
-        self._animations_enabled = False
-        self._hover_animation = QPropertyAnimation(self, b"hoverProgress", self)
-        self._hover_animation.setDuration(_HOVER_ANIMATION_MS)
-        self._hover_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._cover_key: tuple[int, int, bool] | None = None
         self._refine_timer = QTimer(self)
         self._refine_timer.setSingleShot(True)
         self._refine_timer.setInterval(110)
         self._refine_timer.timeout.connect(self._refine_cover)
-        self._image_path = _resolve_mode_launcher_image(entry.image_names)
+        poster_name = Path(entry.image_names[0]).stem.lower() + ".png"
+        poster = application_root_path() / "assets" / "mode_launcher" / "cards" / poster_name
+        self._has_poster = poster.is_file()
+        self._image_path = poster if self._has_poster else _resolve_mode_launcher_image(entry.image_names)
         self._master = QPixmap()
-        self._movie: QMovie | None = None
-        if self._image_path is not None:
-            self._master = _load_preview_master(self._image_path)
-            if self._image_path.suffix.casefold() == ".gif":
-                movie = QMovie(str(self._image_path), parent=self)
-                movie.setCacheMode(QMovie.CacheMode.CacheNone)
-                if not self._master.isNull():
-                    movie.setScaledSize(self._master.size())
-                movie.frameChanged.connect(self._on_movie_frame)
-                self._movie = movie
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAutoDefault(False)
@@ -567,20 +582,7 @@ class ModeLauncherCard(QPushButton):
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.setStyleSheet("QPushButton { background: transparent; border: none; padding: 0px; margin: 0px; }")
         self.setAccessibleName(entry.title)
-        description = entry.detail or entry.subtitle
-        self.setAccessibleDescription(description)
-        if entry.detail:
-            self.setToolTip(entry.detail)
-        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
-
-    def get_hover_progress(self) -> float:
-        return self._hover_progress
-
-    def set_hover_progress(self, value: float) -> None:
-        self._hover_progress = max(0.0, min(1.0, float(value)))
-        self.update()
-
-    hoverProgress = Property(float, get_hover_progress, set_hover_progress)
+        self.setAccessibleDescription(entry.detail or entry.subtitle)
 
     @property
     def entry(self) -> ModeLauncherEntry:
@@ -593,18 +595,13 @@ class ModeLauncherCard(QPushButton):
         return self._footer_height
 
     def set_accent_color(self, accent_color: str) -> None:
-        self._accent = launcher_accent(accent_color)
+        self._accent = launcher_accent(accent_color, self._section_color)
         self.update()
 
-    def set_animations_enabled(self, enabled: bool) -> None:
-        self._animations_enabled = enabled
-        if self._movie is None:
-            return
-        if enabled:
-            if self._movie.state() != QMovie.MovieState.Running:
-                self._movie.start()
-        elif self._movie.state() == QMovie.MovieState.Running:
-            self._movie.stop()
+    def set_preview(self, image: QImage) -> None:
+        self._master = QPixmap.fromImage(image)
+        self._cover_key = None
+        self.update(self._image_rect().toAlignedRect())
 
     def set_band_heights(self, *, image_height: int, footer_height: int) -> None:
         image_height = max(1, int(image_height))
@@ -626,7 +623,7 @@ class ModeLauncherCard(QPushButton):
     def footer_height_for(self, width: int) -> int:
         text_width = max(48, int(width) - 2 * int(math.ceil(_CARD_INSET)) - 2 * _INFO_PAD_X)
         title_width = max(40, text_width - _CHEVRON_SLOT)
-        title_rect = QFontMetrics(self._title_font()).boundingRect(
+        title_rect = QFontMetrics(self._title_font(title_width)).boundingRect(
             0,
             0,
             title_width,
@@ -642,31 +639,18 @@ class ModeLauncherCard(QPushButton):
             int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap),
             self._entry.subtitle,
         )
-        return _INFO_PAD_TOP + title_rect.height() + _TITLE_GAP + body_rect.height() + _INFO_PAD_BOTTOM + 2
+        required = _INFO_PAD_TOP + title_rect.height() + _TITLE_GAP + body_rect.height() + _INFO_PAD_BOTTOM + 2
+        return max(required, 78 if self._entry.tier == "science" else 72)
 
-    def _title_font(self) -> QFont:
-        size = 18 if self._entry.tier == "science" else 16
-        return _px_font(self.font(), size, QFont.Weight.DemiBold)
+    def _title_font(self, width: int) -> QFont:
+        size = 20 if self._entry.tier == "science" else 17
+        font = _px_font(self.font(), size, QFont.Weight.DemiBold)
+        if QFontMetrics(font).horizontalAdvance(self._entry.title) > width:
+            font.setPixelSize(size - 1)
+        return font
 
     def _body_font(self) -> QFont:
-        return _px_font(self.font(), 13, QFont.Weight.Medium)
-
-    def _animate_hover(self, target: float) -> None:
-        self._hover_animation.stop()
-        self._hover_animation.setStartValue(self._hover_progress)
-        self._hover_animation.setEndValue(target)
-        self._hover_animation.start()
-
-    def _current_source(self) -> QPixmap:
-        if self._movie is not None and self._animations_enabled:
-            frame = self._movie.currentPixmap()
-            if not frame.isNull():
-                return frame
-        return self._master
-
-    def _on_movie_frame(self, _frame: int) -> None:
-        self._cover_key = None
-        self.update()
+        return _px_font(self.font(), 14, QFont.Weight.Normal)
 
     def _refine_cover(self) -> None:
         self._fast_cover = False
@@ -679,25 +663,47 @@ class ModeLauncherCard(QPushButton):
         return max(1, round(rect.width() * dpr)), max(1, round(rect.height() * dpr)), dpr
 
     def _ensure_cover(self) -> QPixmap:
-        source = self._current_source()
-        if source.isNull():
-            return QPixmap()
         target_w, target_h, dpr = self._image_pixel_size()
-        frame_id = self._movie.currentFrameNumber() if self._movie is not None and self._animations_enabled else 0
-        key = (frame_id, target_w, target_h, 1 if self._fast_cover else 0)
+        key = (target_w, target_h, self._fast_cover)
         if key == self._cover_key and not self._cover.isNull():
             return self._cover
+        source = self._master
+        if source.isNull():
+            return QPixmap()
         cover = QPixmap(target_w, target_h)
-        cover.fill(_COLOR_CARD)
+        backdrop = _POSTER_BACKGROUNDS.get(self._entry.mode) if self._has_poster else None
+        cover.fill(QColor(backdrop) if backdrop else _COLOR_CARD)
         painter = QPainter(cover)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, not self._fast_cover)
-        source_rect = _cover_source_rect(source, target_w, target_h, self._entry.crop_focus)
-        painter.drawPixmap(QRectF(0, 0, float(target_w), float(target_h)), source, source_rect)
+        target = QRectF(0, 0, target_w, target_h)
+        if backdrop:
+            # Smooth downsampling preserves fine error bars and individual stars.
+            source = source.scaled(
+                target_w, target_h, Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.FastTransformation if self._fast_cover else Qt.TransformationMode.SmoothTransformation,
+            )
+            target.setSize(source.size().toSizeF())
+            target.moveCenter(QPointF(target_w / 2, target_h / 2))
+            source_rect = QRectF(source.rect())
+        else:
+            focus = _POSTER_FOCUS.get(self._entry.mode, (0.5, 0.5)) if self._has_poster else self._entry.crop_focus
+            source_rect = _cover_source_rect(source, target_w, target_h, focus)
+        painter.drawPixmap(target, source, source_rect)
         painter.end()
         cover.setDevicePixelRatio(dpr)
         self._cover = cover
         self._cover_key = key
         return cover
+
+    def _set_hover_progress(self, progress: float) -> None:
+        self._hover_progress = progress
+        self.update()
+
+    def _animate_hover(self, target: float) -> None:
+        self._hover_animation.stop()
+        self._hover_animation.setStartValue(self._hover_progress)
+        self._hover_animation.setEndValue(target)
+        self._hover_animation.start()
 
     def enterEvent(self, event) -> None:  # noqa: N802
         self._animate_hover(1.0)
@@ -705,19 +711,7 @@ class ModeLauncherCard(QPushButton):
 
     def leaveEvent(self, event) -> None:  # noqa: N802
         self._animate_hover(0.0)
-        self._pressed = False
         super().leaveEvent(event)
-
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._pressed = True
-            self.update()
-        super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        self._pressed = False
-        self.update()
-        super().mouseReleaseEvent(event)
 
     def focusInEvent(self, event) -> None:  # noqa: N802
         self.update()
@@ -741,8 +735,7 @@ class ModeLauncherCard(QPushButton):
         return QRectF(content.left(), top, content.width(), max(0.0, content.bottom() - top))
 
     def _paint_chevron(self, painter: QPainter, origin: QPointF, color: QColor) -> None:
-        shift = 3.0 * self._hover_progress
-        x = origin.x() + shift
+        x = origin.x()
         y = origin.y()
         path = QPainterPath()
         path.moveTo(x, y - 4.0)
@@ -775,25 +768,33 @@ class ModeLauncherCard(QPushButton):
         cover = self._ensure_cover()
         if not cover.isNull():
             painter.drawPixmap(image_rect, cover, QRectF(0, 0, cover.width(), cover.height()))
-            fade = QLinearGradient(QPointF(image_rect.left(), image_rect.bottom() - 12.0), QPointF(image_rect.left(), image_rect.bottom()))
-            fade.setColorAt(0.0, QColor(_COLOR_CARD.red(), _COLOR_CARD.green(), _COLOR_CARD.blue(), 0))
-            fade.setColorAt(1.0, QColor(_COLOR_CARD.red(), _COLOR_CARD.green(), _COLOR_CARD.blue(), 46))
-            painter.fillRect(QRectF(image_rect.left(), image_rect.bottom() - 12.0, image_rect.width(), 12.0), fade)
         else:
             gradient = QLinearGradient(image_rect.topLeft(), image_rect.bottomRight())
             gradient.setColorAt(0.0, QColor(self._entry.gradient_top))
             gradient.setColorAt(1.0, QColor(self._entry.gradient_bottom))
             painter.fillRect(image_rect, gradient)
 
-        footer_color = _mix_color(_COLOR_CARD, _COLOR_CARD_HOVER, hover)
-        painter.fillRect(footer_rect, footer_color)
-        painter.setPen(QPen(_COLOR_HAIRLINE, 1.0))
-        painter.drawLine(QPointF(footer_rect.left(), footer_rect.top()), QPointF(footer_rect.right(), footer_rect.top()))
+        footer_color = _mix_color(_COLOR_CARD, self._accent, 0.075 + 0.07 * hover)
+        # The HR poster's color-index labels sit just above the bottom edge.
+        fade_fraction = 0.10 if self._has_poster and self._entry.mode == AppMode.HR_DIAGRAM else 0.22
+        fade_height = min(35.0, image_rect.height() * fade_fraction)
+        fade_rect = QRectF(image_rect.left(), footer_rect.top() - fade_height, image_rect.width(), fade_height)
+        fade = QLinearGradient(fade_rect.topLeft(), fade_rect.bottomLeft())
+        transparent = QColor(footer_color)
+        transparent.setAlpha(0)
+        fade.setColorAt(0, transparent)
+        fade.setColorAt(1, footer_color)
+        painter.fillRect(fade_rect, fade)
+        footer = QLinearGradient(footer_rect.topLeft(), footer_rect.bottomLeft())
+        footer.setColorAt(0, footer_color)
+        footer.setColorAt(1, _mix_color(_COLOR_CARD, self._accent, 0.045 + 0.045 * hover))
+        painter.fillRect(footer_rect, footer)
+        painter.fillRect(QRectF(footer_rect.left(), footer_rect.top() + 16, 3, footer_rect.height() - 32), self._accent)
 
         text_left = footer_rect.left() + _INFO_PAD_X
         text_width = max(40.0, footer_rect.width() - _INFO_PAD_X * 2)
         title_width = max(32.0, text_width - _CHEVRON_SLOT)
-        title_font = self._title_font()
+        title_font = self._title_font(int(title_width))
         body_font = self._body_font()
         title_metrics = QFontMetrics(title_font)
         title_bound = title_metrics.boundingRect(
@@ -804,7 +805,7 @@ class ModeLauncherCard(QPushButton):
             int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap),
             self._entry.title,
         )
-        title_rect = QRectF(text_left, footer_rect.top() + _INFO_PAD_TOP, title_width, title_bound.height())
+        title_rect = QRectF(text_left, footer_rect.top() + _INFO_PAD_TOP + 2, title_width, title_bound.height())
         body_top = title_rect.bottom() + _TITLE_GAP
         body_rect = QRectF(text_left, body_top, text_width, max(0.0, footer_rect.bottom() - _INFO_PAD_BOTTOM - body_top))
         painter.setPen(_COLOR_TEXT)
@@ -821,14 +822,13 @@ class ModeLauncherCard(QPushButton):
             int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap),
             self._entry.subtitle,
         )
-        chevron_color = _mix_color(QColor(_COPPER.red(), _COPPER.green(), _COPPER.blue(), 150), self._accent, max(hover, 1.0 if focused else 0.0))
         self._paint_chevron(
             painter,
-            QPointF(footer_rect.right() - _INFO_PAD_X - 6.0, title_rect.center().y()),
-            chevron_color,
+            QPointF(footer_rect.right() - _INFO_PAD_X - 6.0 + 3.0 * hover, title_rect.center().y()),
+            _mix_color(self._accent, _COLOR_TEXT, 0.4 * hover),
         )
 
-        if self._pressed:
+        if self.isDown():
             painter.fillPath(card_path, QColor(0, 0, 0, 28))
         painter.setClipping(False)
 
@@ -836,7 +836,7 @@ class ModeLauncherCard(QPushButton):
             border_color = self._accent
             border_width = 2.0
         else:
-            border_color = _mix_color(_COLOR_BORDER, self._accent, hover)
+            border_color = _mix_color(_COLOR_CARD, self._accent, 0.22 + 0.78 * hover)
             border_width = 1.0 + 0.35 * hover
         border_pen = QPen(border_color, border_width)
         border_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
@@ -929,6 +929,10 @@ class _LauncherCardGrid(QWidget):
 
 class ModeLauncherWidget(QWidget):
     mode_selected = Signal(AppMode)
+    research_requested = Signal()
+    settings_requested = Signal()
+    view_run_requested = Signal()
+    pause_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -937,10 +941,10 @@ class ModeLauncherWidget(QWidget):
         self._accent_color = _DEFAULT_THEME_ACCENT
         self._accent = launcher_accent(self._accent_color)
         self._cards_by_mode: dict[AppMode, ModeLauncherCard] = {}
+        self._previews: _PreviewSignals | None = None
         self._scroll_area: QScrollArea | None = None
         self._align_root: QWidget | None = None
         self._align_layout: QVBoxLayout | None = None
-        self._header: QWidget | None = None
         self._content_column: QWidget | None = None
         self._syncing_width = False
         self._background = QPixmap()
@@ -950,7 +954,32 @@ class ModeLauncherWidget(QWidget):
         outer_layout.setContentsMargins(0, 0, 0, 0)
         outer_layout.setSpacing(0)
 
-        scroll = QScrollArea(self)
+        self.navigation = LauncherNavigation()
+        self.navigation.home.clicked.connect(self.show_home)
+        self.navigation.research.clicked.connect(self.research_requested)
+        self.navigation.settings.clicked.connect(self.settings_requested)
+        outer_layout.addWidget(self.navigation)
+        self.pages = QStackedWidget()
+        self.pages.setObjectName("launcherPages")
+        outer_layout.addWidget(self.pages, 1)
+
+        self._home_page = QWidget()
+        self.pages.addWidget(self._home_page)
+        home_layout = QVBoxLayout(self._home_page)
+        home_layout.setContentsMargins(0, _HEADER_SECTION_GAP, 0, 0)
+        home_layout.setSpacing(0)
+        self.activity = ResearchActivity()
+        self.activity.open_network.clicked.connect(self.research_requested)
+        self.activity.pause.clicked.connect(self.pause_requested)
+        self.activity.view.clicked.connect(self.view_run_requested)
+        activity_row = QHBoxLayout()
+        activity_row.setSpacing(0)
+        activity_row.addStretch()
+        activity_row.addWidget(self.activity, 1)
+        activity_row.addStretch()
+        home_layout.addLayout(activity_row)
+
+        scroll = QScrollArea()
         self._scroll_area = scroll
         scroll.setObjectName("modeLauncherScroll")
         scroll.setWidgetResizable(True)
@@ -959,7 +988,7 @@ class ModeLauncherWidget(QWidget):
         scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         scroll.viewport().setAutoFillBackground(False)
         scroll.viewport().installEventFilter(self)
-        outer_layout.addWidget(scroll, 1)
+        home_layout.addWidget(scroll, 1)
 
         align_root = QWidget()
         self._align_root = align_root
@@ -981,44 +1010,17 @@ class ModeLauncherWidget(QWidget):
         column_layout.setContentsMargins(0, 0, 0, 0)
         column_layout.setSpacing(0)
 
-        header = QWidget(column)
-        self._header = header
-        header.setObjectName("modeLauncherHeader")
-        header_layout = QVBoxLayout(header)
-        header_layout.setContentsMargins(0, 0, 0, 0)
-        header_layout.setSpacing(4)
-        title_row = QHBoxLayout()
-        title_row.setContentsMargins(0, 0, 0, 0)
-        title_row.setSpacing(16)
-        title = QLabel(APP_DISPLAY_NAME, header)
-        title.setObjectName("modeLauncherHeaderTitle")
-        title.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
-        version = QLabel(APP_VERSION, header)
-        version.setObjectName("modeLauncherVersion")
-        version.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
-        title_row.addWidget(title, 0, Qt.AlignmentFlag.AlignBaseline)
-        title_row.addStretch(1)
-        title_row.addWidget(version, 0, Qt.AlignmentFlag.AlignBaseline)
-        subtitle = QLabel(LAUNCHER_HEADER_SUBTITLE, header)
-        subtitle.setObjectName("modeLauncherHeaderSubtitle")
-        subtitle.setWordWrap(True)
-        subtitle.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
-        header_layout.addLayout(title_row)
-        header_layout.addWidget(subtitle)
-
         science_cards = self._build_cards(SCIENCE_WORKFLOW_ENTRIES)
         explore_cards = self._build_cards(EXPLORE_LEARN_ENTRIES)
         simulation_cards = self._build_cards(SIMULATION_ENTRIES)
-        self._science_heading = _SectionHeading(SCIENCE_WORKFLOW_LABEL, "modeLauncherSectionScience", self._accent, column)
-        self._explore_heading = _SectionHeading(VISUALIZATIONS_TOOLS_LABEL, "modeLauncherSectionExplore", self._accent, column)
-        self._simulation_heading = _SectionHeading(SIMULATIONS_LABEL, "modeLauncherSectionSimulations", self._accent, column)
+        self._science_heading = _SectionHeading(SCIENCE_WORKFLOW_LABEL, "modeLauncherSectionScience", "scope", _SCIENCE_ACCENT, column)
+        self._explore_heading = _SectionHeading(VISUALIZATIONS_TOOLS_LABEL, "modeLauncherSectionExplore", "compass", _EXPLORE_ACCENT, column)
+        self._simulation_heading = _SectionHeading(SIMULATIONS_LABEL, "modeLauncherSectionSimulations", "orbit", _SIMULATION_ACCENT, column)
         self._science_row = _LauncherCardGrid(science_cards, tier="science", parent=column)
         self._explore_row = _LauncherCardGrid(explore_cards, tier="explore", parent=column)
         self._simulation_row = _LauncherCardGrid(simulation_cards, tier="explore", parent=column)
         self._headings = (self._science_heading, self._explore_heading, self._simulation_heading)
 
-        column_layout.addWidget(header)
-        column_layout.addSpacing(_HEADER_SECTION_GAP)
         column_layout.addWidget(self._science_heading)
         column_layout.addSpacing(_SECTION_HEADING_GAP)
         column_layout.addWidget(self._science_row)
@@ -1055,9 +1057,23 @@ class ModeLauncherWidget(QWidget):
         self._accent = launcher_accent(normalized)
         for card in self._cards_by_mode.values():
             card.set_accent_color(normalized)
-        for heading in self._headings:
-            heading.set_accent(self._accent)
         self._apply_chrome()
+
+    def show_home(self) -> None:
+        self.navigation.home.setChecked(True)
+        self.pages.setCurrentWidget(self._home_page)
+        if self.isVisible():
+            self._load_previews()
+
+    def show_research(self, panel: QWidget) -> None:
+        self._release_previews()
+        if self.pages.indexOf(panel) < 0:
+            self.pages.addWidget(panel)
+        self.pages.setCurrentWidget(panel)
+        self.navigation.research.setChecked(True)
+
+    def sync_activity(self, worker, *, signed_in: bool) -> None:
+        self.activity.sync(worker, signed_in=signed_in)
 
     def clear_card_focus(self) -> None:
         self.setFocus(Qt.FocusReason.OtherFocusReason)
@@ -1076,11 +1092,33 @@ class ModeLauncherWidget(QWidget):
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         QTimer.singleShot(0, self._sync_layout)
-        QTimer.singleShot(60, self._start_card_animations)
+        if self.pages.currentWidget() is self._home_page:
+            self._load_previews()
+
+    def _load_previews(self) -> None:
+        if self._previews is None:
+            self._previews = _PreviewSignals()
+            self._previews.ready.connect(self._preview_ready, Qt.ConnectionType.QueuedConnection)
+            paths = {
+                mode: card._image_path for mode, card in self._cards_by_mode.items()
+                if card._image_path and card._master.isNull()
+            }
+            if paths:
+                QThreadPool.globalInstance().start(_PreviewLoader(self._previews, paths))
+
+    @Slot(object, object)
+    def _preview_ready(self, mode, image) -> None:
+        if self._previews is not None and self.sender() is self._previews:
+            self._cards_by_mode[mode].set_preview(image)
 
     def hideEvent(self, event) -> None:  # noqa: N802
-        self._set_card_animations(False)
+        self._release_previews()
         super().hideEvent(event)
+
+    def _release_previews(self) -> None:
+        if self._previews is not None:
+            self._previews.cancelled = True
+            self._previews = None
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -1095,25 +1133,17 @@ class ModeLauncherWidget(QWidget):
         painter.end()
 
     def _host_size(self) -> tuple[int, int]:
-        viewport = self._scroll_area.viewport() if self._scroll_area is not None else None
-        viewport_width = viewport.width() if viewport is not None else 0
-        viewport_height = viewport.height() if viewport is not None else 0
-        # The scroll viewport can still be the old size when the window has already grown.
-        width = max(self.width(), viewport_width)
-        height = max(self.height(), viewport_height)
-        return max(1, width), max(0, height)
+        header_height = self.navigation.height() + _HEADER_SECTION_GAP + self.activity.height()
+        return self.width(), max(0, self.height() - header_height)
 
     def _chrome_height(self) -> int:
-        header_height = self._header.sizeHint().height() if self._header is not None else 48
         science_height = self._science_heading.sizeHint().height()
         explore_height = self._explore_heading.sizeHint().height()
         simulation_height = self._simulation_heading.sizeHint().height()
         return (
-            header_height
-            + science_height
+            science_height
             + explore_height
             + simulation_height
-            + _HEADER_SECTION_GAP
             + _SECTION_HEADING_GAP * 3
             + _SECTION_VERTICAL_GAP * 2
             + _PAGE_MARGIN_TOP
@@ -1152,24 +1182,13 @@ class ModeLauncherWidget(QWidget):
 
         overflow = occupied(science, explore) - viewport_height
         if overflow > 0:
-            science_floor = _SCIENCE_IMAGE_MIN
-            explore_floor = _EXPLORE_IMAGE_MIN
-            while overflow > 0 and explore > explore_floor:
-                explore -= 1
-                overflow -= 2
-            while overflow > 0 and science > max(science_floor, explore + 48):
-                science -= 1
-                overflow -= 1
-            while overflow > 0 and science > science_floor:
-                science -= 1
-                overflow -= 1
-            if science < explore + 48 and explore > explore_floor:
-                needed = explore + 48 - science
-                transfer = min(needed, (explore - explore_floor) * 2)
-                science += transfer
-                explore -= transfer // 2
+            # Share the available height between all three rows, keeping the
+            # science previews a little larger even when space is tight.
+            space = science + 2 * explore - overflow
+            explore = max(_EXPLORE_IMAGE_MIN, min(explore, (space - 34) // 3))
+            science = max(_SCIENCE_IMAGE_MIN, min(science, space - 2 * explore))
             return science, explore
-        extra = int(viewport_height * 0.82) - occupied(science, explore)
+        extra = viewport_height - occupied(science, explore)
         if extra <= 12:
             return science, explore
         science_cap = max(science, int(science_width / 1.60))
@@ -1187,13 +1206,14 @@ class ModeLauncherWidget(QWidget):
             or self._scroll_area is None
             or self._align_root is None
             or self._align_layout is None
-            or self._header is None
         ):
             return
         host_width, host_height = self._host_size()
         self._syncing_width = True
         try:
             column_width = launcher_content_width(host_width)
+            self.navigation.fit(host_width, max(0, (host_width - column_width) // 2))
+            self.activity.setMaximumWidth(column_width)
             if self._content_column.width() != column_width:
                 self._content_column.setFixedWidth(column_width)
             science_columns = launcher_grid_column_count(
@@ -1221,8 +1241,6 @@ class ModeLauncherWidget(QWidget):
                 simulation_footer=simulation_footer,
                 viewport_height=host_height,
             )
-            if host_height > 0:
-                self._align_root.setMinimumHeight(host_height)
             self._science_row.sync_to_width(column_width, image_height=science_image)
             self._explore_row.sync_to_width(column_width, image_height=explore_image)
             self._simulation_row.sync_to_width(
@@ -1231,31 +1249,19 @@ class ModeLauncherWidget(QWidget):
                 column_count=simulation_columns,
             )
             content_height = (
-                self._header.sizeHint().height()
-                + self._science_heading.sizeHint().height()
-                + self._explore_heading.sizeHint().height()
-                + self._simulation_heading.sizeHint().height()
-                + _HEADER_SECTION_GAP
-                + _SECTION_HEADING_GAP * 3
-                + _SECTION_VERTICAL_GAP * 2
+                self._chrome_height() - _PAGE_MARGIN_TOP - _PAGE_MARGIN_BOTTOM
                 + self._science_row.height()
                 + self._explore_row.height()
                 + self._simulation_row.height()
             )
             slack = max(_PAGE_MARGIN_TOP + _PAGE_MARGIN_BOTTOM, host_height - content_height)
-            top_margin = int(slack * 0.42)
+            top_margin = min(36, slack // 2)
             bottom_margin = slack - top_margin
             self._align_layout.setContentsMargins(0, top_margin, 0, bottom_margin)
+            # Reserve every wrapped row so smaller windows scroll instead of overlapping cards.
+            self._align_root.setMinimumHeight(content_height + top_margin + bottom_margin)
         finally:
             self._syncing_width = False
-
-    def _start_card_animations(self) -> None:
-        if self.isVisible():
-            self._set_card_animations(True)
-
-    def _set_card_animations(self, enabled: bool) -> None:
-        for card in self._cards_by_mode.values():
-            card.set_animations_enabled(enabled)
 
     def _ensure_background(self) -> QPixmap:
         width = max(1, self.width())
@@ -1279,27 +1285,12 @@ class ModeLauncherWidget(QWidget):
         self.mode_selected.emit(mode)
 
     def _apply_chrome(self) -> None:
-        title_font = _px_font(self.font(), 26, QFont.Weight.DemiBold)
-        subtitle_font = _px_font(self.font(), 13, QFont.Weight.Normal)
-        version_font = _px_font(self.font(), 13, QFont.Weight.Medium)
-        heading_font = _px_font(self.font(), 18, QFont.Weight.DemiBold)
-        title = self.findChild(QLabel, "modeLauncherHeaderTitle")
-        subtitle = self.findChild(QLabel, "modeLauncherHeaderSubtitle")
-        version = self.findChild(QLabel, "modeLauncherVersion")
-        if title is not None:
-            title.setFont(title_font)
-        if subtitle is not None:
-            subtitle.setFont(subtitle_font)
-        if version is not None:
-            version.setFont(version_font)
+        heading_font = _px_font(self.font(), 19, QFont.Weight.DemiBold)
         for heading in getattr(self, "_headings", ()):
             heading.set_font(heading_font)
         self.setStyleSheet(
             "QWidget#modeLauncher { background: transparent; }"
-            "QWidget#modeLauncherAlignRoot, QWidget#modeLauncherColumn, QWidget#modeLauncherHeader { background: transparent; }"
+            "QWidget#modeLauncherAlignRoot, QWidget#modeLauncherColumn, QStackedWidget#launcherPages { background: transparent; }"
             "QScrollArea#modeLauncherScroll, QScrollArea#modeLauncherScroll > QWidget > QWidget { background: transparent; border: none; }"
-            "QLabel#modeLauncherHeaderTitle { color: #f3f5f8; background: transparent; }"
-            "QLabel#modeLauncherHeaderSubtitle { color: #b7c2ce; background: transparent; }"
-            "QLabel#modeLauncherVersion { color: #b7c2ce; background: transparent; }"
             "QLabel#modeLauncherSectionScience, QLabel#modeLauncherSectionExplore, QLabel#modeLauncherSectionSimulations { color: #e6ebf2; background: transparent; }"
         )

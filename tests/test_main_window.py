@@ -45426,6 +45426,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         settings.asteroid_discovery_min_seed_displacement_px = 0.8
         settings.asteroid_discovery_motion_prior_bias = "near_earth"
         settings.asteroid_discovery_retry_with_detailed_search = True
+        settings.asteroid_discovery_synthetic_sweep_algorithm = "fast"
         self.window._settings = settings
 
         accepted_options = AsteroidDiscoveryRunOptions(
@@ -45439,6 +45440,9 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
             min_seed_displacement_px=1.2,
             motion_prior_bias="main_belt",
             retry_with_detailed_search=False,
+            enable_synthetic_sweep=True,
+            synthetic_sweep_algorithm="v3",
+            synthetic_sweep_backend="cpu",
         )
 
         dialog_instance = MagicMock()
@@ -45455,6 +45459,11 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         self.assertEqual(dialog_args.min_seed_displacement_px, 0.8)
         self.assertEqual(dialog_args.motion_prior_bias, "near_earth")
         self.assertTrue(dialog_args.retry_with_detailed_search)
+        self.assertEqual(dialog_args.synthetic_sweep_algorithm, "fast")
+        self.assertEqual(dialog_args.synthetic_sweep_backend, "auto")
+        self.assertTrue(self.window._settings.asteroid_discovery_enable_synthetic_sweep)
+        self.assertEqual(self.window._settings.asteroid_discovery_synthetic_sweep_algorithm, "v3")
+        self.assertEqual(self.window._settings.asteroid_discovery_synthetic_sweep_backend, "cpu")
         self.assertFalse(self.window._settings.asteroid_discovery_assume_aligned)
         self.assertEqual(self.window._settings.asteroid_discovery_frames_per_batch, 5)
         self.assertEqual(self.window._settings.asteroid_discovery_binning_factor, 3)
@@ -46438,6 +46447,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
             def __init__(self, *, assume_aligned: bool, **_kwargs) -> None:
 
                 self.assume_aligned = assume_aligned
+                self.sweep = (_kwargs["enable_synthetic_sweep"], _kwargs["synthetic_sweep_algorithm"], _kwargs["synthetic_sweep_backend"])
 
                 self.progress_updated = _FakeSignal()
 
@@ -46557,7 +46567,9 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
             patch("photometry_app.ui.main_window.AsteroidDiscoveryWorker", _FakeDiscoveryWorker),
 
-            patch.object(self.window, "_prompt_asteroid_discovery_options", return_value=AsteroidDiscoveryRunOptions(assume_aligned=True)),
+            patch.object(self.window, "_prompt_asteroid_discovery_options", return_value=AsteroidDiscoveryRunOptions(
+                assume_aligned=True, enable_synthetic_sweep=True, synthetic_sweep_algorithm="v3", synthetic_sweep_backend="cpu",
+            )),
 
         ):
 
@@ -46566,6 +46578,8 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
 
         self.assertTrue(_FakeDiscoveryWorker.instances[-1].assume_aligned)
+        self.assertEqual(_FakeDiscoveryWorker.instances[-1].sweep, (True, "v3", "cpu"))
+        self.assertEqual(self.window._asteroid_discovery_continuation.worker_kwargs["synthetic_sweep_algorithm"], "v3")
 
         self.assertTrue(_FakeDiscoveryWorker.instances[-1].started)
 
@@ -56211,6 +56225,197 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
 
 
+    @patch("photometry_app.ui.research_panel.member_vault", new=lambda: None)
+    def test_research_network_launcher_and_menu_share_private_panel(self) -> None:
+        self.assertIsNone(self.window._research_panel)
+        self.window._open_mode_launcher_screen()
+        self.window.show()
+        button = self.window._mode_launcher.findChild(QPushButton, "modeLauncherResearch")
+        button.click()
+        panel = self.window._research_panel
+        self.assertTrue(panel.isVisible())
+        self.assertIsNone(panel._connection._reply)
+        self.assertFalse(panel.isWindow())
+        self.assertTrue(button.isChecked())
+        self.assertEqual(panel.tabs.tabText(0), "Overview")
+        panel.password.setText("test-only")
+        panel.banner.toggle_window.click()
+        self.assertTrue(panel.isWindow())
+        self.assertTrue(self.window._mode_launcher.navigation.home.isChecked())
+        self.assertEqual(panel.password.text(), "test-only")
+        panel.banner.toggle_window.click()
+        self.assertFalse(panel.isWindow())
+        self.assertTrue(panel.isVisible())
+        panel.close()
+        self.window._tools_research_action.trigger()
+        self.assertIs(panel, self.window._research_panel)
+        self.assertTrue(panel.isVisible())
+        self.assertFalse(panel.password.text())
+        self.assertIsNone(panel._connection._reply)
+        panel.close()
+
+    def test_research_network_home_controls_share_the_active_worker(self) -> None:
+        self.window._open_mode_launcher_screen()
+        self.window.show()
+        launcher = self.window._mode_launcher
+        self.assertIsNone(self.window._research_panel)
+        self.assertTrue(launcher.activity.isVisible())
+        self.assertIn("Sign in", launcher.activity.open_network.text())
+        with patch("photometry_app.ui.research_panel.member_vault", return_value=None):
+            launcher.activity.open_network.click()
+        panel = self.window._research_panel
+        self.assertTrue(panel.isVisible())
+        self.assertIsNone(panel._connection._reply)
+        campaign = dict(title="Survey", state="open", joined=True, units=12,
+                        id="926dff36-d136-47ab-a81e-9f3b68f54948")
+        with patch.object(panel._connection, "request") as request:
+            panel.email.setText("observer@example.org")
+            panel.password.setText("test-only")
+            panel.submit.click()
+            panel._connection.response.emit("login", {"name": "Observer", "email": "observer@example.org"})
+            panel._connection.response.emit("catalog", {"campaigns": [campaign]})
+            launcher.navigation.home.click()
+            self.assertTrue(launcher.activity.isVisible())
+            self.assertIn("Open network", launcher.activity.open_network.text())
+            self.assertFalse(launcher.activity.pause.isVisible())
+            launcher.activity.open_network.click()
+            self.assertIs(self.window._research_panel, panel)
+            self.assertEqual(panel.overview.values[-1].text(), "1")
+            next(b for b in panel.overview.findChildren(QPushButton) if b.text().startswith("View campaign")).click()
+            self.assertIs(panel.tabs.currentWidget(), panel.browse_page)
+            self.assertEqual(panel.search.text(), "Survey")
+            run = panel.run
+            run.job = MagicMock()
+            run.active = True
+            run.campaign = campaign["id"]
+            run.stage, run.percent = "Detecting sources", 60
+            try:
+                run.changed.emit()
+                launcher.navigation.home.click()
+                self.assertTrue(launcher.activity.isVisible())
+                self.assertFalse(launcher.activity.open_network.isVisible())
+                self.assertEqual(launcher.activity.bar.value(), 60)
+                self.assertEqual(launcher.activity.campaign.text(), "Survey")
+                launcher.activity.pause.click()
+                run.job.pause.assert_called_once_with(True)
+                self.assertEqual(launcher.activity.pause.text(), "Resume")
+                launcher.activity.pause.click()
+                run.job.pause.assert_called_with(False)
+                launcher.activity.view.click()
+                self.assertIs(panel.tabs.currentWidget(), panel.worker_page)
+                panel.banner.toggle_window.click()
+                self.assertTrue(panel.isWindow())
+                panel.banner.toggle_window.click()
+                self.assertFalse(panel.isWindow())
+                self.assertIs(panel.tabs.currentWidget(), panel.worker_page)
+                self.assertTrue(run.active)
+                self.assertEqual(request.call_count, 2)
+            finally:
+                run.reset()
+                run.changed.emit()
+            QTest.keyClick(panel, Qt.Key.Key_Escape)
+            self.assertTrue(launcher.navigation.home.isChecked())
+            self.assertTrue(launcher.activity.isVisible())
+            self.assertTrue(launcher.activity.open_network.isVisible())
+            self.assertFalse(launcher.activity.bar.isVisible())
+            self.assertNotIn("Survey", launcher.activity.campaign.text())
+            self.assertEqual(panel.display_name.text(), "Observer")
+            launcher.activity.open_network.click()
+            panel.logout.click()
+            panel._connection.response.emit("logout", {"signed_out": True})
+            launcher.navigation.home.click()
+            self.assertTrue(launcher.activity.isVisible())
+            self.assertIn("Sign in", launcher.activity.open_network.text())
+            self.assertFalse(launcher.activity.state.isVisible())
+
+    def test_mode_launcher_tutorials_and_settings_actions(self) -> None:
+        self.window._open_mode_launcher_screen()
+        navigation = self.window._mode_launcher.navigation
+        with patch("photometry_app.ui.main_window.QDesktopServices.openUrl", return_value=True) as open_url:
+            navigation.tutorials.click()
+            self.assertTrue(open_url.call_args.args[0].toString().endswith("/citizen-astronomy-cast/tutorials/"))
+        with patch("photometry_app.ui.main_window.SettingsDialog") as dialog:
+            dialog.return_value.exec.return_value = False
+            navigation.settings.click()
+            dialog.return_value.exec.assert_called_once()
+        self.assertTrue(self.window._launcher_is_visible())
+        self.assertIsNone(self.window._research_panel)
+
+    @patch("photometry_app.ui.research_panel.member_vault", new=lambda: None)
+    def test_research_network_shortcut_keeps_session_until_close(self) -> None:
+        def shortcut(window):
+            window.activateWindow()
+            self._app.processEvents()
+            QTest.keyClick(window.focusWidget() or window, Qt.Key.Key_R,
+                           Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+            self._app.processEvents()
+
+        self.window._open_mode_launcher_screen()
+        self.window.show()
+        shortcut(self.window)
+        panel = self.window._research_panel
+        self.assertIsNotNone(panel)
+        with patch.object(panel._connection, "request") as request, patch.object(panel._connection, "shutdown") as shutdown:
+            panel.email.setText("test@example.org")
+            panel.password.setText("test-only")
+            panel.submit.click()
+            panel._connection.response.emit("login", {"name": "Test", "email": "test@example.org"})
+            panel._connection.response.emit("catalog", {"campaigns": []})
+            panel.tabs.setCurrentIndex(1)
+            shortcut(panel)
+            self.assertTrue(panel.isMinimized())
+            shortcut(self.window)
+            self.assertFalse(panel.isMinimized())
+            self.assertTrue(panel.isVisible())
+            self.assertEqual(panel.tabs.currentIndex(), 1)
+            self.assertEqual(panel.display_name.text(), "Test")
+            self.assertEqual(request.call_count, 2)
+            shutdown.assert_not_called()
+            panel.close()
+            shutdown.assert_called_once()
+            self.assertFalse(panel.display_name.text())
+
+    @patch("photometry_app.ui.research_panel.member_vault", new=lambda: None)
+    @patch("photometry_app.assistant.config.load_api_key", return_value=None)
+    def test_launcher_ai_assistant_opens_setup_then_reuses_the_tools_chat(self, load_key) -> None:
+        self.window._open_mode_launcher_screen()
+        self.window.show()
+        self.window._settings = replace(self.window._settings, ai_provider="anthropic", ai_models={})
+        nav = self.window._mode_launcher.navigation
+        self.assertLess(nav.layout().indexOf(nav.research), nav.layout().indexOf(nav.assistant))
+        self.assertLess(nav.layout().indexOf(nav.assistant), nav.layout().indexOf(nav.tutorials))
+        nav.assistant.click()
+        self._app.processEvents()
+        panel = self.window._assistant_panel
+        self.assertTrue(nav.home.isChecked())
+        self.assertTrue(nav.assistant.isChecked())
+        self.assertTrue(self.window._tools_assistant_action.isChecked())
+        self.assertIn("Home", panel._state_provider())
+        self.assertTrue(panel._setup_banner.isVisible())
+        self.assertIn("API key", panel._setup_label.text())
+        with patch("photometry_app.ui.main_window.SettingsDialog") as dialog:
+            dialog.return_value.exec.return_value = False
+            panel._setup_button.click()
+            dialog.return_value.show_assistant_tab.assert_called_once()
+        load_key.return_value = "sk-test"
+        self.window._settings.ai_models = {"anthropic": "claude-test"}
+        self._app.processEvents()
+        self.assertTrue(panel._input.isEnabled())
+        self.assertTrue(panel._setup_banner.isHidden())
+        panel._input.setPlainText("How do I stack images?")
+        self.window._assistant_dock.close()
+        self.assertFalse(nav.assistant.isChecked())
+        self.window._tools_assistant_action.trigger()
+        self.assertTrue(nav.assistant.isChecked())
+        self.assertIs(self.window._assistant_panel, panel)
+        self.assertEqual(panel._input.toPlainText(), "How do I stack images?")
+        nav.research.click()
+        self.assertTrue(nav.assistant.isChecked())
+        self.assertIn("Research Network", panel._state_provider())
+        nav.assistant.click()
+        self.assertTrue(self.window._assistant_dock.isHidden())
+        self.assertTrue(nav.research.isChecked())
+
     def test_tools_menu_toggles_the_ai_assistant_dock(self) -> None:
 
         self.assertIsNone(self.window._assistant_dock)
@@ -57011,6 +57216,9 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
             settings.frame_edge_margin_percent = 18.0
 
             settings.theme = "catppuccin"
+            settings.asteroid_discovery_enable_synthetic_sweep = True
+            settings.asteroid_discovery_synthetic_sweep_algorithm = "fast"
+            settings.asteroid_discovery_synthetic_sweep_backend = "cpu"
 
 
 
@@ -57172,7 +57380,10 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
             self.assertIsNone(updated_settings.bortle_scale)
 
-            self.assertEqual(updated_settings.theme, "dark")
+            self.assertEqual(updated_settings.theme, "gruvbox")
+            self.assertFalse(updated_settings.asteroid_discovery_enable_synthetic_sweep)
+            self.assertEqual(updated_settings.asteroid_discovery_synthetic_sweep_algorithm, "deep")
+            self.assertEqual(updated_settings.asteroid_discovery_synthetic_sweep_backend, "auto")
 
             self.assertEqual(updated_settings.comparison_fit_stop_match_index, 95.0)
 

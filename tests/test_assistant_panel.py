@@ -11,7 +11,7 @@ import unittest
 
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QKeyEvent
-from PySide6.QtWidgets import QApplication, QLabel
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from photometry_app.assistant.credentials import API_KEY_ENV_VAR, api_key_account, set_credential_store
 from photometry_app.assistant.messages import ChatMessage, ChatResponse, StopReason, ToolCall, ToolSpec
@@ -172,6 +172,39 @@ class AssistantPanelTest(unittest.TestCase):
         self.assertFalse(panel._setup_banner.isHidden())
         self.assertFalse(panel.send_message("hello"))
         self.assertEqual(self.providers, [])
+
+    def test_first_use_prompts_for_key_and_model_before_chatting(self) -> None:
+        self.store.secrets.clear()
+        self.settings.ai_models = {}
+        panel = self._make_panel()
+        self.assertIn("API key", panel._setup_label.text())
+        self.assertIn("model", panel._setup_label.text())
+        self.assertFalse(panel._input.isEnabled())
+        self.assertTrue(panel._starters.isHidden())
+        self.assertFalse(panel.send_message("Help"))
+        self.assertEqual(self.providers, [])
+
+        self.store.secrets[api_key_account("anthropic")] = "sk-test"
+        panel._choose_model("claude-test")
+        self.assertTrue(panel._setup_banner.isHidden())
+        self.assertTrue(panel._input.isEnabled())
+        self.assertFalse(panel._starters.isHidden())
+
+    def test_starter_questions_create_editable_drafts_without_sending(self) -> None:
+        panel = self._make_panel()
+        starter = panel._starters.findChildren(QPushButton)[0]
+        starter.click()
+        self.assertEqual(panel._input.toPlainText(), starter.text())
+        self.assertTrue(panel._starters.isHidden())
+        self.assertEqual(self.providers, [])
+        panel._input.insertPlainText(" I have FITS files.")
+        self.replies.append(_text("Open Differential Photometry."))
+        panel._submit()
+        self.assertTrue(_wait_until(lambda: not panel.is_busy()))
+        self.assertIn(starter.text() + " I have FITS files.", self._texts())
+        self.assertTrue(panel._starters.isHidden())
+        panel.new_chat()
+        self.assertFalse(panel._starters.isHidden())
 
     def test_question_gets_an_answer_in_the_transcript(self) -> None:
         panel = self._make_panel()

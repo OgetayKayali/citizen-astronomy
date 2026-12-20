@@ -1,0 +1,300 @@
+"""Scientific processing shared by the desktop worker and the operator CLI."""
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+from uuid import UUID
+
+from photometry_app.core.research_storage import RESULTS as OUTPUT
+if __package__:
+    from .ztf_work import ENGINE, RECOVERY, validate_report
+    from .nea_work import (NEA_ENGINE, NEA_FOLLOWUP, TESS_ENGINE, TESS_FOLLOWUP, expand_any, is_nea_followup,
+                           is_nea_manifest, validate_any_report, validate_nea_report)
+    from .tess_work import is_tess_followup, is_tess_manifest, validate_tess_report
+else:
+    from ztf_work import ENGINE, RECOVERY, validate_report
+    from nea_work import (NEA_ENGINE, NEA_FOLLOWUP, TESS_ENGINE, TESS_FOLLOWUP, expand_any, is_nea_followup,
+                          is_nea_manifest, validate_any_report, validate_nea_report)
+    from tess_work import is_tess_followup, is_tess_manifest, validate_tess_report
+
+
+def summary(result):
+    deep = result["metrics"]["deep"]
+    sample = []
+    for track in result["tracks"].values():
+        if track["screen"]["status"] == "unmatched":
+            first = track["observations"][0]
+            sample.append([float(v) for v in (first["ra"], first["dec"], track["speed"], track["rms"])])
+            if len(sample) == 10:
+                break
+    return dict(tracks=int(deep["tracks"]), unmatched=int(deep["status"].get("unmatched",0)),
+                coverage=int(result["coverage"]), shuffled=int(deep["shuffled"]), sample=sample)
+
+
+def scientific_report(result, hashes):
+    # Saved benchmark results can also contain standard and legacy detections.
+    result = dict(result, tracks={k:t for k,t in result["tracks"].items() if k.startswith("deep-")})
+    report = summary(result)
+    tracks = []
+    for key, track in result["tracks"].items():
+        screen = track["screen"]
+        points = [[int(obs["i"]), *[float(obs[k]) for k in ("ra","dec","x","y","snr")]]
+                  for obs in track["observations"]]
+        tracks.append(dict(id=key, status=screen["status"], name=screen.get("name") or "",
+                           speed=float(track["speed"]), rms=float(track["rms"]), points=points))
+    report["science"] = dict(version=1, hashes=list(hashes), tracks=tracks)
+    return validate_report(report, len(hashes), science=True)
+
+
+def decam_cutout(session,frame,path, *, before_write=None):
+    """Keep only one public multi-extension DECam exposure on disk at a time."""
+    import numpy as np
+    from astropy.io import fits
+    from astropy.nddata import Cutout2D
+    from astropy.wcs import WCS
+    raw=path.with_suffix(".fz")
+    digest=hashlib.sha256()
+    with session.get(frame["url"],stream=True,timeout=(15,150)) as response, raw.open("xb") as f:
+        for block in response.iter_content(262144):
+            if before_write:
+                before_write(f.tell(), len(block))
+            f.write(block)
+            digest.update(block)
+            if f.tell()>768_000_000:
+                raise ValueError("Oversize DECam product")
+    with fits.open(raw,memmap=False) as hdus:
+        hdr=hdus[0].header
+        if ("decam" not in hdr.get("INSTRUME","").lower() or
+                abs(float(hdr["MJD-OBS"])+2400000.5-frame["obsjd"])>2/86400 or
+                abs(float(hdr["EXPTIME"])-frame["exptime"])>1):
+            raise ValueError("Unexpected DECam exposure")
+        for hdu in hdus[1:]:
+            if not hdu.is_image or hdu.header.get("NAXIS")!=2:
+                continue
+            wcs=WCS(hdu.header).celestial
+            if wcs.pixel_n_dim!=2:
+                continue
+            p=frame["prediction"]
+            x,y=wcs.world_to_pixel_values(p["ra"],p["dec"])
+            if not (20<x<hdu.header["NAXIS1"]-20 and 20<y<hdu.header["NAXIS2"]-20):
+                continue
+            cut=Cutout2D(hdu.data.astype("f4"),(float(x),float(y)),(1500,1500),wcs=wcs,mode="partial")
+            scatter=np.nanmedian(np.abs(cut.data-np.nanmedian(cut.data)))
+            if not np.isfinite(scatter) or scatter<=0:
+                raise ValueError("Invalid DECam background")
+            out=cut.wcs.to_header(relax=True)
+            out.update(OBSJD=frame["obsjd"],MAGZP=26.)
+            image = cut.data/scatter
+            if before_write:
+                # Raw exposure and FITS cutout coexist until the cutout is saved.
+                # Allow extra space for the WCS header and FITS block padding.
+                before_write(raw.stat().st_size, image.nbytes + 65536)
+            fits.writeto(path,image,out)
+            break
+        else:
+            raise ValueError("Predicted position falls outside usable DECam detectors")
+    raw.unlink()
+    return digest.hexdigest()
+
+
+def recovery_report(result,hashes):
+    tracks={"deep-"+k.split("-")[1]:t for k,t in result["tracks"].items()}
+    counts={}
+    for t in tracks.values():
+        status=t["screen"]["status"]
+        counts[status]=counts.get(status,0)+1
+    data=dict(tracks=tracks,coverage=result["coverage"],
+              metrics=dict(deep=dict(tracks=len(tracks),status=counts,shuffled=0)))
+    report=scientific_report(data,hashes)
+    s=result["split"]
+    report["split"]=[s["east_arcsec"],s["north_arcsec"],s["selection_score"],
+                     s["validation_score"] if s["validation_score"] is not None else -1,
+                     sum(v is not None and v>2 for v in s["z"][1::2])]
+    return validate_report(report,len(hashes),science=True,recovery=True)
+
+
+def nea_report(result, hashes, *, followup=False):
+    tracks = result["tracks"]
+    unmatched = [
+        [float(t["ra_deg"]), float(t["dec_deg"]), float(t["speed_as_h"]), float(t["held_score"])]
+        for t in tracks if t["quality"] and t["status"] == "unmatched"
+    ]
+    report = dict(
+        tracks=len(tracks),
+        unmatched=len(unmatched),
+        coverage=int(result["coverage"]),
+        shuffled=int(result["quality_shuffled"]),
+        sample=unmatched[:10],
+        science=dict(
+            version=2,
+            engine=NEA_FOLLOWUP if followup else NEA_ENGINE,
+            backend=str(result["backend"]),
+            gpu_arch=str(result.get("gpu_arch") or ""),
+            hashes=list(hashes),
+            registration=result["registration"],
+            passes=result["passes"],
+            tracks=tracks,
+            raw_shuffled=int(result["raw_shuffled"]),
+        ),
+    )
+    if followup:
+        report["followup"] = result["followup"]
+    return validate_nea_report(report, len(hashes), followup=followup)
+
+
+def tess_report(result, *, followup=False):
+    cands = result["candidates"]
+    quality = [
+        [float(c["ra_deg"]), float(c["dec_deg"]), float(c["depth_ppm"]), float(c["red_snr"])]
+        for c in cands if c["quality"]
+    ]
+    report = dict(
+        tracks=len(cands),
+        unmatched=len(quality),
+        coverage=int(result["stars_measured"]),
+        shuffled=int(result["inverted_hits"]),
+        sample=quality[:10],
+        science=dict(
+            version=3,
+            engine=TESS_FOLLOWUP if followup else TESS_ENGINE,
+            tile_sha256=str(result["tile_sha256"]),
+            sector=int(result["sector"]),
+            camera=int(result["camera"]),
+            ccd=int(result["ccd"]),
+            n_cadences_total=int(result["n_cadences_total"]),
+            n_cadences_good=int(result["n_cadences_good"]),
+            span_days=float(result["span_days"]),
+            stars_catalog=int(result["stars_catalog"]),
+            stars_measured=int(result["stars_measured"]),
+            median_red_ppm=float(result["median_red_ppm"]),
+            jitter_rms_px=float(result["jitter_rms_px"]),
+            inverted_hits=int(result["inverted_hits"]),
+            candidates=cands,
+        ),
+    )
+    if followup:
+        report["followup"] = result["followup"]
+    return validate_tess_report(report, int(result["stars_catalog"]), followup=followup)
+
+
+def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None, gpu_pace=None):
+    import requests
+    from photometry_app.core import research_ztf as search, research_images as store
+
+    class Archive(requests.Session):
+        def get(self, url, **kwargs):
+            response = super().get(url, allow_redirects=False, **kwargs)
+            if response.status_code != 200:
+                response.close()
+                raise ValueError(f"Archive returned HTTP {response.status_code}")
+            return response
+
+    assignment = str(UUID(lease["id"]))
+    unit = lease["manifest"]
+    engine = lease.get("engine_version")
+    tess = engine in (TESS_ENGINE, TESS_FOLLOWUP) or is_tess_manifest(unit)
+    tess_fup = engine == TESS_FOLLOWUP or is_tess_followup(unit)
+    nea = (not tess) and (engine in (NEA_ENGINE, NEA_FOLLOWUP) or is_nea_manifest(unit))
+    nea_fup = (not tess) and (engine == NEA_FOLLOWUP or is_nea_followup(unit))
+    recovery = (not tess) and (not nea) and ("station" in unit)
+    resolved_engine = (
+        (TESS_FOLLOWUP if tess_fup else TESS_ENGINE) if tess else
+        (NEA_FOLLOWUP if nea_fup else NEA_ENGINE) if nea else
+        (RECOVERY if recovery else ENGINE)
+    )
+    batch = expand_any(unit, resolved_engine)
+    science = lease.get("science_version") in (1, 2, 3)
+    fingerprint = hashlib.sha256(json.dumps(unit,sort_keys=True).encode()).hexdigest()
+    destination = output / assignment
+    saved = destination / "submission.json"
+    expected_n = len(batch["stars"]) if tess else len(batch["frames"])
+    if saved.exists():
+        cache = json.loads(saved.read_text(encoding="utf8"))
+        if cache["fingerprint"] != fingerprint:
+            raise ValueError("Local assignment differs from server manifest")
+        return validate_any_report(cache["report"], expected_n, engine=resolved_engine, science=science)
+    output.mkdir(parents=True, exist_ok=True)
+    if storage:
+        storage.check_results(output)
+    destination.mkdir(parents=True,exist_ok=True)
+    print("Local evidence folder",destination)
+    paths, hashes = [], {}
+    with tempfile.TemporaryDirectory(prefix="cast-fields-", dir=scratch) as temp, Archive() as session:
+        session.headers["User-Agent"]="CAst-Asteroid-Comet-Discovery/2.0 (+https://github.com/OgetayKayali/citizen-astronomy/issues)"
+        used = 0
+
+        def check_write(offset, pending):
+            storage.check_write(temp, used + offset, pending)
+
+        guard = check_write if storage else None
+        if tess:
+            from photometry_app.core import tess_pipeline
+            from photometry_app.core.research_cpu import frame_workers
+            with requests.Session() as s3_session:
+                s3_session.headers["User-Agent"] = session.headers["User-Agent"]
+                if tess_fup:
+                    result = tess_pipeline.analyse_tess_followup(
+                        batch, destination, session=s3_session, before_write=guard,
+                        checkpoint=checkpoint, frame_workers=frame_workers if checkpoint else None,
+                    )
+                else:
+                    result = tess_pipeline.analyse_tess_tile(
+                        batch, destination, session=s3_session, before_write=guard,
+                        checkpoint=checkpoint, frame_workers=frame_workers if checkpoint else None,
+                    )
+            hashes["tile"] = result["tile_sha256"]
+            if storage:
+                storage.check_free(output)
+        else:
+            total = len(batch["frames"])
+            for i, frame in enumerate(batch["frames"]):
+                if checkpoint:
+                    checkpoint(f"Downloading image {i+1} of {total}", 4 + 44*i//total)
+                url = frame["url"]
+                path = Path(temp) / (f"frame_{i}.fits" if (recovery or nea) else url.rsplit("/",1)[1])
+                print("Fetching",path.name,flush=True)
+                if recovery and batch["observer"]=="W84":
+                    hashes[path.name]=decam_cutout(session,frame,path,before_write=guard)
+                else:
+                    hashes[path.name] = store.download(url,path,session,before_write=guard)
+                used += path.stat().st_size
+                paths.append(path)
+            if storage:
+                storage.check_free(output)
+            if nea:
+                from photometry_app.core import nea_pipeline
+                from photometry_app.core.research_cpu import frame_workers
+                if nea_fup:
+                    result = nea_pipeline.analyse_nea_followup(
+                        batch, paths, destination, checkpoint=checkpoint,
+                        frame_workers=frame_workers if checkpoint else None,
+                    )
+                else:
+                    from photometry_app.core.research_gpu import probe_gpu
+                    gpu_info = probe_gpu(self_test=False)
+                    if not gpu_info.available:
+                        raise RuntimeError("GpuUnavailable")
+                    result = nea_pipeline.analyse_nea(
+                        batch, paths, destination, backend="cuda", checkpoint=checkpoint,
+                        frame_workers=frame_workers if checkpoint else None,
+                        gpu_pace=gpu_pace, gpu_arch=gpu_info.arch,
+                    )
+            elif recovery:
+                from photometry_app.core import research_recovery as follow
+                if checkpoint:
+                    checkpoint("Checking motion in independent exposure sets",55)
+                result=follow.analyse(batch,paths,destination)
+            else:
+                from photometry_app.core.research_cpu import frame_workers
+                result = search.analyse(batch,destination,paths,benchmark=False,threshold=3.7,limit=1600,
+                                        checkpoint=checkpoint, frame_workers=frame_workers if checkpoint else None)
+    if checkpoint:
+        checkpoint("Saving local evidence", 96)
+    store.write_json(destination/"evidence.json",dict(engine=resolved_engine,manifest=unit,sha256=hashes,result=result))
+    report = (tess_report(result, followup=tess_fup) if tess else
+              nea_report(result, list(hashes.values()), followup=nea_fup) if nea else
+              recovery_report(result,list(hashes.values())) if recovery else
+              scientific_report(result, list(hashes.values())) if science
+              else validate_report(summary(result),len(paths)))
+    store.write_json(saved,dict(fingerprint=fingerprint,report=report))
+    return report

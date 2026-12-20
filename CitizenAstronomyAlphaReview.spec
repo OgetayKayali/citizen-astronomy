@@ -25,6 +25,8 @@ def data_tree(relative_path: str, destination: str):
     for source in source_root.rglob("*"):
         if source.is_file():
             rows.append((str(source), str(Path(destination) / source.relative_to(source_root).parent)))
+    if not rows:
+        raise FileNotFoundError(f"Required packaging directory is empty: {source_root}")
     return rows
 
 
@@ -37,13 +39,13 @@ datas = [
     data_file("textures/moon_lroc_color_16bit_srgb_8k.tif", "textures"),
     data_file("textures/moon_ldem_16.tif", "textures"),
 ]
+datas += [data_file(f"guides/{name}", "guides")
+          for name in (ROOT / "packaging/assistant_guides.txt").read_text().splitlines()]
 datas += [data_file(f"photometry_app/data/{name}", "photometry_app/data")
           for name in (ROOT / "packaging/public_app_data.txt").read_text().splitlines()]
 datas += data_tree("assets/moon_tiles", "assets/moon_tiles")
 datas += data_tree("photometry_app/native/galaxy_merger", "photometry_app/native/galaxy_merger")
-_mode_launcher_assets = ROOT / "assets" / "mode_launcher"
-if _mode_launcher_assets.is_dir():
-    datas += data_tree("assets/mode_launcher", "assets/mode_launcher")
+datas += data_tree("assets/mode_launcher", "assets/mode_launcher")
 datas += data_tree(
     "textures/milky_way_tiles_32k_padded_lzw_benchmark",
     "textures/milky_way_tiles_32k_padded_lzw_benchmark",
@@ -116,9 +118,23 @@ hiddenimports = [
     "imageio_ffmpeg",
     "matplotlib.backends.backend_qtagg",
     "keyring",
+    "astropy.timeseries",
+    "astropy.timeseries.periodograms.bls",
+    "astropy.timeseries.periodograms.bls._impl",
+    "research_server.ztf_work",
+    "research_server.nea_work",
+    "research_server.tess_work",
+    "research_server.batch_compute",
+    "research_server.panel_job",
+    "photometry_app.core.tess_pipeline",
+    "photometry_app.core.nea_pipeline",
+    "photometry_app.core.nea_tracking_v3",
+    "photometry_app.core.nea_tracking_v3_ptx",
+    "photometry_app.core.tracking_cuda_driver",
+    "photometry_app.core.research_gpu",
 ]
 
-for package_name in ("lz4", "zstandard", "pyqtgraph", "imageio_ffmpeg", "velopack", "rawpy"):
+for package_name in ("lz4", "zstandard", "pyqtgraph", "imageio_ffmpeg", "velopack", "rawpy", "batman"):
     pkg_datas, pkg_binaries, pkg_hiddenimports = collect_all(package_name)
     datas += pkg_datas
     binaries += pkg_binaries

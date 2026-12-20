@@ -12,12 +12,12 @@
           "title": "Open Black Hole",
           "requires": "Start the Windows version of Citizen Astronomy (CAst). The simulation supplies the gas and sky.",
           "actions": [
-            "Scroll down the mode picker to **Simulations**. Click the **Black Hole** card (1).",
+            "Scroll down the mode picker to **Interactive Simulations**. Click the **Black Hole** card.",
             "If you already have a workspace open, choose **Mode → Black Hole** from the top menu."
           ],
           "check": "Controls appear on the left and the simulated sky appears on the right. A **Preparing fluid history…** percentage may appear while CAst calculates the gas disk’s earlier motion.",
           "image": "open.webp",
-          "alt": "The Simulations row in the real CAst launcher, with the Black Hole card outlined and numbered.",
+          "alt": "The Interactive Simulations row, with the Black Hole card highlighted.",
           "links": [
             {
               "id": "pause",

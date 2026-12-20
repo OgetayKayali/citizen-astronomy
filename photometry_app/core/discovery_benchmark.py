@@ -271,6 +271,8 @@ def run_discovery_benchmark(
             potential_candidate_max_deflection_rms_px=float(settings.asteroid_discovery_potential_deflection_rms_px),
             review_candidate_max_deflection_rms_px=float(settings.asteroid_discovery_review_deflection_rms_px),
             enable_synthetic_sweep=bool(settings.asteroid_discovery_enable_synthetic_sweep),
+            synthetic_sweep_algorithm=settings.asteroid_discovery_synthetic_sweep_algorithm,
+            synthetic_sweep_backend=settings.asteroid_discovery_synthetic_sweep_backend,
             synthetic_sweep_max_motion_px_per_hour=float(settings.asteroid_discovery_synthetic_sweep_max_motion_px_per_hour),
             synthetic_sweep_motion_step_px_per_hour=float(settings.asteroid_discovery_synthetic_sweep_motion_step_px_per_hour),
             synthetic_sweep_angle_step_deg=float(settings.asteroid_discovery_synthetic_sweep_angle_step_deg),

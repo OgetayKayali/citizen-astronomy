@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
@@ -23,6 +23,9 @@ from photometry_app.core.image_io import read_header_and_shape, read_image_data
 from photometry_app.core.models import ObservationMetadata
 from photometry_app.core.solar_system import SolarSystemDetection, SolarSystemDetectionResult, SolarSystemVisibilityEstimateResult, predict_detection_coordinates
 from photometry_app.core.synthetic_tracking import measure_synthetic_tracking_peak
+from photometry_app.core.tracking_sweep import (
+    ALGORITHMS, DiscoveryCancelledError, TrackingNoiseError, run_tracking, sweep_algorithm, sweep_backend,
+)
 
 
 _DISCOVERY_MIN_FRAMES = 3
@@ -78,10 +81,6 @@ _DISCOVERY_CANDIDATE_METHOD_LABELS = {
 }
 
 
-class DiscoveryCancelledError(RuntimeError):
-    pass
-
-
 @dataclass(slots=True)
 class MovingObjectCandidateDetection:
     source_path: Path
@@ -112,6 +111,8 @@ class MovingObjectCandidate:
     summary_text: str
     max_deflection_px: float = 0.0
     discovery_method: str = _DISCOVERY_CANDIDATE_METHOD_RESIDUAL
+    sweep_algorithm: str | None = None
+    sweep_score: float | None = None
 
 
 @dataclass(slots=True)
@@ -139,6 +140,8 @@ class MovingObjectDiscoveryResult:
 
 
 def candidate_discovery_method_label(candidate: MovingObjectCandidate) -> str:
+    if getattr(candidate, "sweep_algorithm", None) in ALGORITHMS and candidate.sweep_score is not None:
+        return f"{ALGORITHMS[candidate.sweep_algorithm]} ({candidate.sweep_score:.2f})"
     return _DISCOVERY_CANDIDATE_METHOD_LABELS.get(candidate.discovery_method, "Discovery")
 
 
@@ -265,6 +268,10 @@ class _SyntheticSweepSettings:
     direction_focus_half_width_deg: float = _DISCOVERY_SYNTHETIC_SWEEP_MAIN_BELT_FOCUS_HALF_WIDTH_DEG
     save_stacks: bool = False
     output_directory: Path | None = None
+    algorithm: str = "classic"
+    backend: str = "auto"
+    # Shared by dataclasses.replace across overlapping search windows.
+    execution_notes: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -361,6 +368,8 @@ def discover_unmatched_moving_candidates(
     potential_candidate_max_deflection_rms_px: float = _DISCOVERY_POTENTIAL_MAX_DEFLECTION_RMS_PX,
     review_candidate_max_deflection_rms_px: float = _DISCOVERY_REVIEW_MAX_DEFLECTION_RMS_PX,
     enable_synthetic_sweep: bool = False,
+    synthetic_sweep_algorithm: str = "classic",
+    synthetic_sweep_backend: str = "auto",
     synthetic_sweep_max_motion_px_per_hour: float = _DISCOVERY_SYNTHETIC_SWEEP_MAX_MOTION_PX_PER_HOUR,
     synthetic_sweep_motion_step_px_per_hour: float = _DISCOVERY_SYNTHETIC_SWEEP_MOTION_STEP_PX_PER_HOUR,
     synthetic_sweep_angle_step_deg: float = _DISCOVERY_SYNTHETIC_SWEEP_ANGLE_STEP_DEG,
@@ -394,6 +403,8 @@ def discover_unmatched_moving_candidates(
     resolved_reference_path = frame_paths[0] if reference_path is None else reference_path
     synthetic_sweep_settings = _normalize_discovery_synthetic_sweep_settings(
         enable_synthetic_sweep=enable_synthetic_sweep,
+        algorithm=synthetic_sweep_algorithm,
+        backend=synthetic_sweep_backend,
         max_motion_px_per_hour=synthetic_sweep_max_motion_px_per_hour,
         motion_step_px_per_hour=synthetic_sweep_motion_step_px_per_hour,
         angle_step_deg=synthetic_sweep_angle_step_deg,
@@ -906,12 +917,19 @@ def _discovery_synthetic_sweep_summary(settings: _SyntheticSweepSettings | None,
         )
     else:
         direction_label = "covered all directions"
+    if settings.algorithm != "classic":
+        notes = " ".join(settings.execution_notes)
+        return (
+            f"Final synthetic sweep with {ALGORITHMS[settings.algorithm]} and a minimum search score "
+            f"of {settings.min_stacked_snr:.1f}. {notes} "
+            "Sweep scores appear beside the method. Frame positions and deflections use local peak measurements."
+        )
     save_label = " and saved each tested velocity stack to synthetic_track FITS output" if settings.save_stacks else ""
     return (
         "The optional final synthetic sweep "
         f"{stage_label} and {direction_label} up to {settings.max_motion_px_per_hour:.1f} px/h, "
         f"used {settings.motion_step_px_per_hour:.1f} px/h motion steps and {settings.angle_step_deg:.1f} deg angle steps, "
-        f"required stacked SNR >= {settings.min_stacked_snr:.1f}, and combined each velocity stack with {combine_label}{save_label}."
+        f"required stacked SNR >= {settings.min_stacked_snr:.1f}, and combined each velocity stack with {combine_label}{save_label}. Classic used CPU."
     )
 
 
@@ -1127,6 +1145,7 @@ def _search_moving_candidates(
                 edge_margin_px=edge_margin_px,
                 min_seed_displacement_px=min_seed_displacement_px,
                 sweep_settings=effective_synthetic_sweep_settings,
+                frame_metadata=frame_metadata,
                 max_parallel_workers=max_parallel_workers,
                 progress_callback=progress_callback,
                 cancel_callback=cancel_callback,
@@ -1366,6 +1385,7 @@ def _discover_candidates_with_synthetic_sweep(
     detection_fwhm: float,
     edge_margin_px: int,
     sweep_settings: _SyntheticSweepSettings,
+    frame_metadata: dict[str, ObservationMetadata] | None = None,
     max_parallel_workers: int,
     progress_callback: Callable[[str], None] | None,
     cancel_callback: Callable[[], bool] | None,
@@ -1375,10 +1395,6 @@ def _discover_candidates_with_synthetic_sweep(
         [(timestamp - frame_times[0]).total_seconds() / 3600.0 for timestamp in frame_times],
         dtype=float,
     )
-    positive_residual_frames = [
-        np.asarray(np.maximum(frame - background_model, 0.0), dtype=np.float32)
-        for frame in aligned_frames
-    ]
     angle_values = _synthetic_sweep_angle_values(
         sweep_settings,
         frame_times=frame_times,
@@ -1390,6 +1406,80 @@ def _discover_candidates_with_synthetic_sweep(
     if not vectors:
         return []
 
+    if sweep_settings.algorithm != "classic":
+        def report(note: str) -> None:
+            if note not in sweep_settings.execution_notes:
+                sweep_settings.execution_notes.append(note)
+            _emit_progress(progress_callback, note)
+
+        def checkpoint() -> None:
+            _raise_if_cancelled(cancel_callback, cancellation_message)
+
+        seconds = np.array([(stamp - frame_times[0]).total_seconds() for stamp in frame_times])
+        if len(seconds) < 3 or len(np.unique(seconds)) != len(seconds):
+            report("Skipped a sweep window. Tracking needs at least three frames with unique exposure midpoints.")
+            return []
+        if min(background_model.shape) < 8:
+            report("Skipped a sweep window. Tracking needs at least 8 pixels on each axis.")
+            return []
+        checkpoint()
+        label = ALGORITHMS[sweep_settings.algorithm]
+        _emit_progress(progress_callback, f"Searching {len(vectors):,} velocities with {label}.")
+        velocities = np.asarray(vectors, dtype=float)[:, 2:]/3600.
+        # Keep signed residuals. The positive-only Classic images would bias
+        # the PSF noise estimates and remove negative subtraction features.
+        residuals = np.empty((len(aligned_frames), *background_model.shape), np.float32)
+        for i, image in enumerate(aligned_frames):
+            checkpoint()
+            np.subtract(image, background_model, out=residuals[i])
+        metadata = frame_metadata or {}
+        exposures = [max(0., getattr(metadata.get(str(path.resolve())), "exposure_seconds", None) or 0.)
+                     for path in frame_paths]
+        width = float(np.clip(detection_fwhm, 1.5, 20.))
+        if width != detection_fwhm:
+            report(f"Using a supported tracking FWHM of {width:.1f} px.")
+        try:
+            tracks = run_tracking(
+                residuals, seconds, velocities, algorithm=sweep_settings.algorithm,
+                backend=sweep_settings.backend, threshold=sweep_settings.min_stacked_snr,
+                fwhm=width, exposures=exposures, limit=_DISCOVERY_MAX_CANDIDATES,
+                checkpoint=checkpoint, report=report,
+            )
+        except TrackingNoiseError as exc:
+            report(f"Skipped a sweep window. {exc}.")
+            return []
+        checkpoint()
+        # Tracking reports the midpoint of the time span. Discover projects
+        # from frame zero, which may be anywhere in an unsorted sequence.
+        origin = float(seconds[0] - (seconds.min() + seconds.max())/2)
+        height, width_px = background_model.shape
+        found = []
+        for track in tracks:
+            x = track.x + track.vx*origin
+            y = track.y + track.vy*origin
+            if not (edge_margin_px <= x < width_px-edge_margin_px and edge_margin_px <= y < height-edge_margin_px):
+                continue
+            if math.hypot(track.vx, track.vy)*np.ptp(seconds) < min_seed_displacement_px:
+                continue
+            seed = _ResidualDetection(0, 0, reference_path, frame_times[0], x, y, 0., track.score)
+            candidate = _build_synthetic_sweep_candidate(
+                seed, frame_paths=frame_paths, frame_times=frame_times, frame_pixel_wcs=frame_pixel_wcs,
+                residual_frames=residuals, frame_hours=frame_hours,
+                velocity_x=track.vx*3600, velocity_y=track.vy*3600,
+                pixel_scale_arcsec_per_pixel=pixel_scale_arcsec_per_pixel,
+                minimum_candidate_frames=minimum_candidate_frames,
+                min_seed_displacement_px=min_seed_displacement_px, cancel_callback=cancel_callback,
+                cancellation_message=cancellation_message,
+            )
+            if candidate is not None:
+                found.append(replace(candidate, sweep_algorithm=sweep_settings.algorithm, sweep_score=track.score))
+        _emit_progress(progress_callback, f"{label} found {len(tracks)} tracks and retained {len(found)} after frame checks.")
+        return found
+
+    positive_residual_frames = [
+        np.asarray(np.maximum(frame - background_model, 0.0), dtype=np.float32)
+        for frame in aligned_frames
+    ]
     sample_y_grid, sample_x_grid = _shift_sampling_grids(*positive_residual_frames[0].shape)
     sweep_worker_count = _resolved_synthetic_sweep_workers(len(vectors), max_parallel_workers)
     if sweep_worker_count > 1:
@@ -1568,7 +1658,7 @@ def _build_synthetic_sweep_candidate(
     frame_paths: list[Path],
     frame_times: list[datetime],
     frame_pixel_wcs: list[object],
-    residual_frames: list[np.ndarray],
+    residual_frames: list[np.ndarray] | np.ndarray,
     frame_hours: np.ndarray,
     velocity_x: float,
     velocity_y: float,
@@ -3269,35 +3359,12 @@ def _remap_candidate_frame_indices(candidates: list[MovingObjectCandidate], batc
     remapped_candidates: list[MovingObjectCandidate] = []
     for candidate in candidates:
         remapped_candidates.append(
-            MovingObjectCandidate(
-                candidate_id=candidate.candidate_id,
+            replace(
+                candidate,
                 frame_detections=tuple(
-                    MovingObjectCandidateDetection(
-                        source_path=detection.source_path,
-                        observation_time=detection.observation_time,
-                        frame_index=batch_frame_indices[detection.frame_index],
-                        x=detection.x,
-                        y=detection.y,
-                        peak_value=detection.peak_value,
-                        local_snr=detection.local_snr,
-                        ra_deg=detection.ra_deg,
-                        dec_deg=detection.dec_deg,
-                    )
+                    replace(detection, frame_index=batch_frame_indices[detection.frame_index])
                     for detection in candidate.frame_detections
                 ),
-                average_snr=candidate.average_snr,
-                peak_value=candidate.peak_value,
-                fit_rms_px=candidate.fit_rms_px,
-                motion_px_per_hour=candidate.motion_px_per_hour,
-                motion_arcsec_per_hour=candidate.motion_arcsec_per_hour,
-                displacement_px=candidate.displacement_px,
-                start_x=candidate.start_x,
-                start_y=candidate.start_y,
-                end_x=candidate.end_x,
-                end_y=candidate.end_y,
-                summary_text=candidate.summary_text,
-                max_deflection_px=candidate.max_deflection_px,
-                discovery_method=candidate.discovery_method,
             )
         )
     return remapped_candidates
@@ -3325,23 +3392,7 @@ def _compact_remap_candidate_frame_indices(candidates: list[MovingObjectCandidat
         if not remapped_detections:
             continue
         remapped_candidates.append(
-            MovingObjectCandidate(
-                candidate_id=candidate.candidate_id,
-                frame_detections=tuple(remapped_detections),
-                average_snr=candidate.average_snr,
-                peak_value=candidate.peak_value,
-                fit_rms_px=candidate.fit_rms_px,
-                motion_px_per_hour=candidate.motion_px_per_hour,
-                motion_arcsec_per_hour=candidate.motion_arcsec_per_hour,
-                displacement_px=candidate.displacement_px,
-                start_x=candidate.start_x,
-                start_y=candidate.start_y,
-                end_x=candidate.end_x,
-                end_y=candidate.end_y,
-                summary_text=candidate.summary_text,
-                max_deflection_px=candidate.max_deflection_px,
-                discovery_method=candidate.discovery_method,
-            )
+            replace(candidate, frame_detections=tuple(remapped_detections))
         )
     return remapped_candidates
 
@@ -3363,23 +3414,7 @@ def _rank_and_number_candidates(candidates: list[MovingObjectCandidate], *, cand
             + f" | Residual: {candidate.average_snr:.2f} | Deflection RMS: {candidate.fit_rms_px:.2f} px"
         )
         numbered.append(
-            MovingObjectCandidate(
-                candidate_id=f"{candidate_prefix}{index}",
-                frame_detections=candidate.frame_detections,
-                average_snr=candidate.average_snr,
-                peak_value=candidate.peak_value,
-                fit_rms_px=candidate.fit_rms_px,
-                motion_px_per_hour=candidate.motion_px_per_hour,
-                motion_arcsec_per_hour=candidate.motion_arcsec_per_hour,
-                displacement_px=candidate.displacement_px,
-                start_x=candidate.start_x,
-                start_y=candidate.start_y,
-                end_x=candidate.end_x,
-                end_y=candidate.end_y,
-                summary_text=summary_text,
-                max_deflection_px=candidate.max_deflection_px,
-                discovery_method=candidate.discovery_method,
-            )
+            replace(candidate, candidate_id=f"{candidate_prefix}{index}", summary_text=summary_text)
         )
     return numbered
 
@@ -3427,6 +3462,8 @@ def _normalize_discovery_synthetic_sweep_settings(
     save_stacks: bool,
     output_directory: Path | None,
     combine_mode: str,
+    algorithm: str = "classic",
+    backend: str = "auto",
 ) -> _SyntheticSweepSettings | None:
     if not enable_synthetic_sweep:
         return None
@@ -3444,7 +3481,9 @@ def _normalize_discovery_synthetic_sweep_settings(
         direction_focus_mode=normalized_direction_focus_mode,
         direction_focus_half_width_deg=normalized_direction_focus_half_width_deg,
         min_stacked_snr=normalized_min_stacked_snr,
-        save_stacks=bool(save_stacks),
+        algorithm=sweep_algorithm(algorithm),
+        backend=sweep_backend(backend),
+        save_stacks=bool(save_stacks) and sweep_algorithm(algorithm) == "classic",
         output_directory=None if output_directory is None else Path(output_directory),
         combine_mode=normalized_combine_mode,
     )

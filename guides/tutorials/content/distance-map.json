@@ -13,7 +13,7 @@
           "title": "Enter Distance Map",
           "requires": "Start Citizen Astronomy (CAst). Have your M46.xisf file available.",
           "actions": [
-            "In the launcher, scroll to **Explore, Visualize & Process**. Click **Distance Map** (1). If a different mode is open, you can choose **Mode → Distance Map** from the top menu."
+            "In the launcher, scroll to **Explore & Process**. Click **Distance Map**. If a different mode is open, you can choose **Mode → Distance Map** from the top menu."
           ],
           "check": "The workspace opens with **Open** at the left end of its toolbar. The empty panels are labeled **Field Image**, **3D Distance Map**, **Catalog Stars**, and **Work Log**.",
           "image": "launch.webp",

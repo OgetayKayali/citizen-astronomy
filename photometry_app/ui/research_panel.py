@@ -1,0 +1,1502 @@
+"""Member account and campaign controls for the private CAst network."""
+from __future__ import annotations
+
+import math
+import os
+import random
+from datetime import datetime
+from time import monotonic
+from uuid import UUID
+
+from PySide6.QtCore import QEvent, QPointF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPen, QRadialGradient
+from PySide6.QtWidgets import (
+    QBoxLayout, QButtonGroup, QCheckBox, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+    QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
+    QComboBox, QSpinBox, QProgressBar, QTabWidget, QInputDialog, QGridLayout,
+)
+
+from photometry_app.core.research_gpu import GpuCapability, cached_gpu_capability
+from photometry_app.ui.launcher_navigation import launcher_content_width
+from photometry_app.ui.research_community import (
+    _button, _label, _scroll, clear_rows, Community, campaign_card, compatible, personal_summary,
+)
+from photometry_app.ui.research_connection import ResearchConnection
+from photometry_app.ui.research_controls import LoadControls, WorkerTray
+from photometry_app.ui.research_login import member_vault
+from photometry_app.ui.research_overview import ResearchOverview
+from photometry_app.ui.research_language import observations, report_summary, stage_text
+from photometry_app.ui.research_run import WorkerRun, seconds_left
+from photometry_app.ui.research_job import ENGINE, SUPPORTED_ENGINES, WORKER_UNAVAILABLE
+
+
+_STYLE = """
+QDialog#researchNetwork, QWidget#networkBody {background: #101b2a;}
+QCheckBox {color: #d9e6f5; font-size: 13px;}
+QLabel {color: #eff5fb; font-size: 14px; background: transparent; border: none; padding: 0;}
+QLabel#subtle {color: #adbed1; font-size: 13px;}
+QLabel#heading {font-size: 19px; font-weight: 600;}
+QLabel#title {font-size: 26px; font-weight: 600; color: white;}
+QLabel#eyebrow {font-size: 11px; font-weight: 700; letter-spacing: 1.5px; color: #85e2d9;}
+QLabel#campaignTitle {font-size: 16px; font-weight: 600;}
+QLabel#positive {color: #88e8d0; font-size: 13px;}
+QLabel#negative {color: #ffb5a3; font-size: 13px;}
+QLabel#joined {color: #8cebd5; font-weight: 600; font-size: 12px;}
+QFrame#campaign {background: #1b2a3e; border: 1px solid #31455d; border-radius: 10px;}
+QLabel#number {font-size: 18px; font-weight: 600; color: #f3f8ff;}
+QLabel#hardware {font-size: 12px; font-weight: 600; background: #153e44; color: #8cebd5; border-radius: 6px; padding: 5px 9px;}
+QLabel#amber {font-size: 13px; color: #ffd294;}
+QFrame#highlight {background: #163843; border: 1px solid #62c4bb; border-radius: 10px;}
+QFrame#switch {background: #0a1422; border: 1px solid #2b405a; border-radius: 9px;}
+QPushButton {background: #1b2d42; color: #d9e6f5; font-size: 13px; font-weight: 600;
+ border: 1px solid #3a506a; border-radius: 6px; padding: 8px 14px; min-height: 17px;}
+QPushButton:hover {background: #263d57; border-color: #6089b1;}
+QPushButton#segment {background: transparent; border-color: transparent; color: #b1c3da;}
+QPushButton#segment:hover {color: white;}
+QPushButton#segment:checked {background: #264464; color: white;}
+QPushButton#primary {background: #80ded8; border-color: #80ded8; color: #0b2333;}
+QPushButton#primary:hover {background: #9aeee6;}
+QPushButton:focus, QPushButton#segment:focus, QPushButton#primary:focus {border-color: white;}
+QPushButton:disabled, QPushButton#primary:disabled {color: #8a9caf; background: #243449; border-color: #324357;}
+QLineEdit {background: #0b1523; color: #f2f7fd; border: 1px solid #3c5068; border-radius: 6px;
+ padding: 8px 10px; min-height: 20px; font-size: 14px; selection-background-color: #305d87;}
+QLineEdit:focus {border-color: #80ded8;}
+QScrollArea, QScrollArea > QWidget > QWidget {border: none; background: #101b2a;}
+QStackedWidget {background: transparent; border: none;}
+QTabWidget::pane {border: none; border-top: 1px solid #31455d; background: #101b2a;}
+QTabBar::tab {background: #101b2a; color: #adbed1; padding: 9px 14px; font-size: 14px;
+ font-weight: 600; border-bottom: 2px solid transparent;}
+QTabBar::tab:hover {background: #213c53; color: #ecffff; border-bottom-color: #528b9c;}
+QTabBar::tab:selected {color: #8cebd5; border-bottom-color: #80ded8;}
+QTabBar::tab:disabled {color: #75859a;}
+QComboBox, QSpinBox {background: #0b1523; color: #eff5fb; padding: 6px 9px;
+ border: 1px solid #3c5068; border-radius: 5px; font-size: 14px; min-height: 21px;}
+QComboBox:disabled, QSpinBox:disabled {color: #98aabc;}
+QComboBox QAbstractItemView {background: #16243a; color: #eff5fb; selection-background-color: #305d87;}
+QProgressBar {border: none; background: #32465c; border-radius: 4px; min-height: 8px; max-height: 8px;}
+QProgressBar::chunk {background: #80ded8; border-radius: 4px;}
+QPushButton#stop:enabled {color: #ffc1b6; border-color: #80504e; background: #432f38;}
+"""
+
+_ATTRIBUTION = ("Your full name is required for discovery credit. Only you and administrators can see it in CAst. "
+                "All members appear in rankings. Choose a public nickname or leave it blank for an anonymous handle.")
+
+
+def _valid_name(value, single):
+    return (bool(value) and value.isprintable() and "@" not in value and any(c.isalpha() for c in value)
+            and (single or len(value.split()) > 1))
+
+
+_MESSAGES = {
+    "reset_code": "The code is invalid or expired. Check your email address and code, or request a new code.",
+    "name_taken": "That name is unavailable. Choose another name.",
+    "community_name": "Start with a letter or number. Use letters, numbers, spaces, dots, dashes or underscores.",
+    "team_changed": "Membership changed. Refresh the team list.",
+    "connect": "Could not connect securely to research.ogetay.com. Check your internet connection and try again.",
+    "timeout": "The connection timed out. Sign in again to check your account before retrying.",
+    "lost": "Disconnected. Sign in again to check whether your last change was saved.",
+    "protocol": "The research service returned an unexpected response. Reconnect to continue.",
+    "credentials": "Sign-in failed. Check your email and password. Repeated failures temporarily lock sign-in.",
+    "expired": "Your session ended. Please sign in again.",
+    "pending": "Your application is awaiting admin approval. Sign in again after approval.",
+    "fields": "Check your email address and the information you entered.",
+    "limited": "Too many requests. Wait a moment and try again.",
+    "unavailable": "This campaign has changed. Refresh to see its current status.",
+    "device_limit": "The account has eight devices. Select an existing device.",
+    "duplicate": "That device name is already in use. Choose another name.",
+    "busy": "This device has unfinished work in another campaign.",
+    "lease": "The assignment expired or was already returned.",
+    "engine": "The worker needs a compatible CAst version.",
+    "report": "The server rejected this report.",
+    "service": "The service couldn’t confirm the request. Check your account before retrying.",
+}
+
+
+class _Banner(QWidget):
+    def __init__(self):
+        super().__init__()
+        row = QHBoxLayout(self)
+        row.setContentsMargins(30, 14, 24, 14)
+        layout = QVBoxLayout()
+        row.addLayout(layout, 1)
+        self.toggle_window = _button("Pop out window  ↗", None)
+        self.toggle_window.hide()
+        row.addWidget(self.toggle_window)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(3)
+        layout.addWidget(_label("CAst   /   BETA", "eyebrow", wrap=False))
+        layout.addWidget(_label("Research Network", "title", wrap=False))
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        sky = QLinearGradient(0, 0, self.width(), 0)
+        sky.setColorAt(0, "#172d48")
+        sky.setColorAt(1, "#203c60")
+        painter.fillRect(self.rect(), sky)
+        rng = random.Random(19)
+        painter.setPen(Qt.PenStyle.NoPen)
+        for _ in range(70):
+            painter.setBrush(QColor(213, 244, 255, rng.randrange(65, 205)))
+            painter.drawEllipse(QPointF(rng.uniform(295, self.width()), rng.uniform(0, self.height())), .85, .85)
+        if self.toggle_window.isVisible() and self.width() < 750:
+            painter.end()
+            return
+        painter.translate(self.width() - (322 if self.toggle_window.isVisible() else 117), self.height()/2)
+        painter.rotate(-20)
+        for radius, angle, color in [(62, .35, "#8aeada"), (109, 2.8, "#ffc691"), (164, 1.9, "#aacbff")]:
+            painter.setPen(QPen(QColor(154, 214, 255, 110), 1))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(QPointF(), radius, radius*.32)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(color))
+            painter.drawEllipse(QPointF(radius*math.cos(angle), radius*.32*math.sin(angle)), 3.6, 3.6)
+        globe = QRadialGradient(QPointF(-16, -20), 47)
+        globe.setColorAt(0, "#b2fff2")
+        globe.setColorAt(.32, "#449ba7")
+        globe.setColorAt(1, "#162943")
+        painter.setBrush(globe)
+        painter.drawEllipse(QPointF(), 25, 25)
+        painter.end()
+
+
+# Qt uses device-independent pixels. Keep forms and survey text readable even
+# when the enclosing launcher or the detached dialog fills a large display.
+_NETWORK_MAX_WIDTH = 1320
+_TWO_COLUMN_WIDTH = 1060
+
+
+class _CampaignList(QWidget):
+    def __init__(self):
+        super().__init__()
+        # Let the viewport shrink below the old two-column minimum before reflow.
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.grid = QGridLayout(self)
+        self.grid.setContentsMargins(0, 0, 6, 0)
+        self.grid.setSpacing(14)
+        self.grid.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.columns = 1
+
+    def set_cards(self, cards):
+        clear_rows(self.grid)
+        self._arrange(cards)
+
+    def _arrange(self, cards):
+        self.columns = 2 if self.width() >= _TWO_COLUMN_WIDTH and len(cards) > 1 else 1
+        self.grid.setColumnStretch(0, 1)
+        self.grid.setColumnStretch(1, int(self.columns == 2))
+        for index, card in enumerate(cards):
+            row, column = divmod(index, self.columns)
+            self.grid.addWidget(card, row, column, Qt.AlignmentFlag.AlignTop)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        wide = event.size().width() >= _TWO_COLUMN_WIDTH and self.grid.count() > 1
+        if wide != (self.columns == 2):
+            # Reflow the existing widgets, retaining focus and expanded details.
+            cards = [self.grid.takeAt(0).widget() for _ in range(self.grid.count())]
+            self._arrange(cards)
+
+
+class ResearchNetworkPanel(QDialog):
+    home_requested = Signal()
+    activity_changed = Signal()
+
+    def __init__(self, parent: QWidget | None = None, *, connection=None, vault=None, gpu=None):
+        super().__init__(parent)
+        self.setObjectName("researchNetwork")
+        self._owner = parent
+        self._floating_flags = None
+        self.overview = None
+        self.setWindowFlag(Qt.WindowType.WindowMinimizeButtonHint, True)
+        self.setWindowTitle("CAst · Research Network")
+        self.setStyleSheet(_STYLE)
+        self.setMinimumSize(510, 460)
+        self.resize(min(890,self.screen().availableGeometry().width()-50), min(815, self.screen().availableGeometry().height()-80))
+        self._persist = connection is None
+        if isinstance(gpu, GpuCapability):
+            self._gpu = gpu
+        elif gpu is True:
+            self._gpu = GpuCapability(True, name="NVIDIA CUDA GPU", compute_major=7, compute_minor=5, total_vram_mb=8192, free_vram_mb=6144, arch="sm_75")
+        elif gpu is False or connection is not None:
+            self._gpu = GpuCapability(False, reason="These tasks require a GPU worker. This version supports CPU tasks.")
+        else:
+            self._gpu = cached_gpu_capability()
+        self._vault = member_vault() if connection is None else vault
+        self._saved_email = ""
+        self._using_saved_email = False
+        self._save_after_login = None
+        self._used_saved = False
+        self._vault_warning = ""
+        self._autostart = ""
+        self._queued_worker = None
+        self._refresh_later = False
+        self._was_running = False
+        self._connection = connection if connection is not None else ResearchConnection(self)
+        self._connection.response.connect(self._received)
+        self._connection.disconnected.connect(self._disconnected)
+        self._private_name = ""
+        self._name_dialog = None
+        self._registering = False
+        self._campaigns: list[dict] = []
+        self._expanded = set()
+        self._snapshot = {}
+        self._updated_at = 0.
+        self._refresh_timer = QTimer(self,interval=60_000)
+        self._refresh_timer.timeout.connect(self._refresh_counts)
+        self._loaded = False
+        self._pending = ""
+        self._target = ""
+        self._closing = False
+        self._quit_after_stop = False
+        self.run = WorkerRun(self)
+        self.run.gpu_available = self._gpu.available
+        self.run.request.connect(lambda action, data: self._send(action, **data))
+        self.run.finished.connect(self._run_finished)
+        self._session_timer = QTimer(self, singleShot=True)
+        self._session_timer.timeout.connect(lambda: self._disconnected("expired"))
+
+        shell = QHBoxLayout(self)
+        shell.setContentsMargins(0, 0, 0, 0)
+        column = QWidget()
+        self._column = column
+        column.setMaximumWidth(_NETWORK_MAX_WIDTH)
+        column.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        shell.addWidget(column)
+        root = QVBoxLayout(column)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        self.banner = _Banner()
+        root.addWidget(self.banner)
+        self._pages = QStackedWidget()
+        root.addWidget(self._pages, 1)
+        self._pages.addWidget(self._account_page())
+        self._pages.addWidget(self._campaign_page())
+        self._pages.currentChanged.connect(lambda _: self.activity_changed.emit())
+        self.tray = WorkerTray(self)
+        self.notice = _label("")
+        self.notice.setAccessibleName("Network status")
+        self.notice.setContentsMargins(28, 4, 28, 18)
+        root.addWidget(self.notice)
+        self.finished.connect(self.shutdown)
+        self._set_mode(False)
+
+    def _account_page(self) -> QWidget:
+        body = QWidget()
+        outer = QVBoxLayout(body)
+        outer.setContentsMargins(26, 18, 26, 18)
+        form = QWidget()
+        self._account_form = form
+        form.setFixedWidth(424)
+        form.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
+        outer.addStretch(1)
+        outer.addWidget(form, 0, Qt.AlignmentFlag.AlignHCenter)
+        outer.addStretch(2)
+        layout = QVBoxLayout(form)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        switch = QFrame()
+        switch.setObjectName("switch")
+        tabs = QHBoxLayout(switch)
+        tabs.setContentsMargins(4, 4, 4, 4)
+        self.login_tab = _button("Sign in", lambda: self._set_mode(False), "segment")
+        self.register_tab = _button("Register", lambda: self._set_mode(True), "segment")
+        group = QButtonGroup(self)
+        for tab in (self.login_tab, self.register_tab):
+            tab.setCheckable(True)
+            group.addButton(tab)
+            tabs.addWidget(tab, 1)
+        layout.addWidget(switch)
+        self.hint = _label("")
+        layout.addWidget(self.hint)
+
+        def field(name: str, hint: str, maximum: int, secret: bool = False):
+            block = QWidget()
+            stack = QVBoxLayout(block)
+            stack.setContentsMargins(0, 0, 0, 0)
+            stack.setSpacing(5)
+            title = _label(name, "", wrap=False)
+            title.setFixedHeight(21)
+            edit = QLineEdit()
+            edit.setFixedHeight(40)
+            edit.setAccessibleName(name)
+            edit.setPlaceholderText(hint)
+            edit.setMaxLength(maximum)
+            if secret:
+                edit.setEchoMode(QLineEdit.EchoMode.Password)
+            title.setBuddy(edit)
+            stack.addWidget(title)
+            stack.addWidget(edit)
+            block.setFixedHeight(66)
+            return block, edit
+
+        self._full_block, self.full_name = field("Full name (required)", "Name for discovery credit", 120)
+        self._name_block, self.name = field("Nickname (optional)", "e.g. Starwatcher", 32)
+        self.single_name = QCheckBox("My full name consists of one name")
+        self._code_block, self.code = field("One-time reset code", "Paste the code from your administrator", 64, True)
+        email_block, self.email = field("Email address", "you@example.org", 254)
+        password_block, self.password = field("Password", "", 512, True)
+        self._confirm_block, self.confirm = field("Confirm password", "Repeat password", 512, True)
+        names = QHBoxLayout()
+        names.addWidget(self._full_block, 1)
+        names.addWidget(self._name_block, 1)
+        layout.addLayout(names)
+        layout.addWidget(self.single_name)
+        layout.addWidget(email_block)
+        layout.addWidget(self._code_block)
+        self._password_block = password_block
+        self._password_title = password_block.findChild(QLabel)
+        self.email.returnPressed.connect(self._email_entered)
+        self.code.returnPressed.connect(self.password.setFocus)
+        passwords = QHBoxLayout()
+        passwords.addWidget(password_block, 1)
+        passwords.addWidget(self._confirm_block, 1)
+        layout.addLayout(passwords)
+        self.remember = QCheckBox("Remember sign-in on this PC")
+        self.remember.setToolTip("Save in Windows Credential Manager. Only use this on a trusted Windows account.")
+        self.remember.setEnabled(self._vault is not None)
+        self.remember.clicked.connect(self._remember_clicked)
+        self.email.textChanged.connect(self._email_changed)
+        layout.addWidget(self.remember)
+        self.remember_note = _label("")
+        layout.addWidget(self.remember_note)
+        self.password.returnPressed.connect(self._password_entered)
+        self.confirm.returnPressed.connect(self._authenticate)
+        self.submit = _button("", self._authenticate, "primary")
+        self.submit.setMinimumHeight(24)
+        layout.addWidget(self.submit)
+        self.forgot = _button("Forgot password?", lambda: self._set_mode(False, "request"), "segment")
+        self.have_code = _button("I already have a code", lambda: self._set_mode(False, "redeem"))
+        self.new_code = _button("Request a new code", lambda: self._set_mode(False, "request"))
+        for button in (self.forgot, self.have_code, self.new_code):
+            layout.addWidget(button)
+        layout.addWidget(_label("New accounts need administrator approval. Once approved, sign in and "
+                                "choose Join & start in Campaigns to contribute."))
+        return _scroll(body)
+
+    def _campaign_page(self) -> QWidget:
+        body = QWidget()
+        body.setObjectName("networkBody")
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(24, 18, 24, 16)
+        layout.setSpacing(10)
+        profile = QHBoxLayout()
+        identity = QVBoxLayout()
+        identity.setSpacing(2)
+        self.display_name = _label("", "campaignTitle")
+        self.address = _label("")
+        identity.addWidget(self.display_name)
+        identity.addWidget(self.address)
+        profile.addLayout(identity, 1)
+        self.attribution = _button("Add full name", self._edit_attribution)
+        profile.addWidget(self.attribution)
+        self.refresh = _button("Refresh", lambda: self._send("catalog"))
+        profile.addWidget(self.refresh)
+        self.logout = _button("Sign out", self._sign_out)
+        self.logout.setToolTip("Sign out and forget this account on this PC")
+        profile.addWidget(self.logout)
+        layout.addLayout(profile)
+        self.stamp = _label("")
+        layout.addWidget(self.stamp)
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs, 1)
+        browse = QWidget()
+        self.browse_page = browse
+        self.tabs.addTab(browse, "Campaigns")
+        self.tabs.tabBar().setCursor(Qt.CursorShape.PointingHandCursor)
+        self.worker = WorkerPage(self.run, self._persist, gpu=self._gpu)
+        self.worker.register_and_start.connect(self._prepare_start)
+        self.worker.minimize.clicked.connect(self.showMinimized)
+        self.worker.add_device.clicked.connect(self._register_device)
+        self.worker.give_back.clicked.connect(self._return_lease)
+        self.run.changed.connect(self._running)
+        self.worker_page = _scroll(self.worker)
+        self.tabs.addTab(self.worker_page, "Worker")
+        self.history = QWidget()
+        self.history_list = QVBoxLayout(self.history)
+        self.history_list.setContentsMargins(0, 14, 6, 0)
+        self.history_list.setSpacing(10)
+        self.history_page = _scroll(self.history)
+        self.tabs.addTab(self.history_page, "My research")
+        self.community = Community(self.tabs,self._send)
+        self.tabs.currentChanged.connect(self._tab_changed)
+        layout = QVBoxLayout(browse)
+        layout.setContentsMargins(0, 14, 0, 0)
+        layout.setSpacing(12)
+        search_row = QHBoxLayout()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search campaigns")
+        self.search.setAccessibleName("Search campaigns")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._render)
+        self.joined_only = _button("Joined", self._render, "segment")
+        self.joined_only.setCheckable(True)
+        search_row.addWidget(self.search, 1)
+        self.compatible_only = _button("Compatible" if self._gpu.available else "CPU compatible", self._render, "segment")
+        self.compatible_only.setCheckable(True)
+        search_row.addWidget(self.compatible_only)
+        search_row.addWidget(self.joined_only)
+        layout.addLayout(search_row)
+        self.policy_hint = _button("", self.show_worker, "segment")
+        self.campaign_hint = _label("")
+        self.worker.load.changed.connect(self._load_hint)
+        self.worker.batch_limit.valueChanged.connect(self._load_hint)
+        self.worker.minutes.valueChanged.connect(self._load_hint)
+        self._load_hint()
+        instructions = QHBoxLayout()
+        instructions.addWidget(self.campaign_hint, 1)
+        instructions.addWidget(self.policy_hint)
+        layout.addLayout(instructions)
+        self.results = _CampaignList()
+        self.list_area = _scroll(self.results)
+        layout.addWidget(self.list_area, 1)
+        return body
+
+    @property
+    def signed_in(self) -> bool:
+        return self._pages.currentIndex() == 1
+
+    def enable_navigation(self):
+        """Add the main application's dashboard without duplicating the session."""
+        self.banner.toggle_window.setText("Return to Home window")
+        self.banner.toggle_window.show()
+        self.overview = ResearchOverview(self.worker)
+        self.overview.browse.connect(self._browse_campaigns)
+        self.overview.view_worker.connect(self.show_worker)
+        self.overview.view_history.connect(lambda: self.tabs.setCurrentWidget(self.history_page))
+        self.tabs.insertTab(0, _scroll(self.overview), "Overview")
+        self._fit_pages()
+        self.tabs.setCurrentIndex(0)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.overview is not None:
+            self._fit_pages()
+
+    def _fit_pages(self):
+        # The outer 24 px gutters are already inside the Research Network page.
+        width = min(self.width(), launcher_content_width(self.width()) + 48)
+        self._column.setMaximumWidth(width)
+        # Keep text and controls together on the detail tabs without moving the tab bar.
+        inset = max(0, (width - _NETWORK_MAX_WIDTH) // 2)
+        for page in (self.browse_page, self.community.board, self.community.team_page):
+            page.setContentsMargins(inset, 0, inset, 0)
+        for page in (self.worker_page, self.history_page):
+            page.setViewportMargins(inset, 0, inset, 0)
+
+    def _browse_campaigns(self, title):
+        self.joined_only.setChecked(False)
+        self.compatible_only.setChecked(False)
+        self.search.setText(title)
+        self._render()
+        self.tabs.setCurrentWidget(self.browse_page)
+
+    def show_worker(self):
+        self.tabs.setCurrentWidget(self.worker_page)
+
+    def embed(self, parent):
+        if self.isWindow():
+            self.tray.hide()
+            self._floating_flags = self.windowFlags()
+            self._floating_size = self.size()
+            self.setWindowState(Qt.WindowState.WindowNoState)
+            self.setParent(parent, Qt.WindowType.Widget)
+            self.worker.minimize.hide()
+            self.banner.toggle_window.setText("Pop out window  ↗")
+
+    def detach(self):
+        if not self.isWindow():
+            self.setParent(self._owner, self._floating_flags)
+            self.resize(self._floating_size)
+            self.worker.minimize.show()
+            self.banner.toggle_window.setText("Return to Home window")
+
+    def keyPressEvent(self, event):
+        if not self.isWindow() and event.key() == Qt.Key.Key_Escape:
+            self.home_requested.emit()
+            return
+        super().keyPressEvent(event)
+
+    def _load_hint(self):
+        self.campaign_hint.setText(
+            "Join & start registers this PC if needed and downloads telescope images. "
+            + self.worker.run_plan()
+        )
+        self.policy_hint.setText(f"{self.worker.load.mode} load   ·   Change worker settings")
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and self.isMinimized():
+            QTimer.singleShot(0, self._show_tray)
+        elif (event.type() == QEvent.Type.ActivationChange and self.isActiveWindow()
+              and getattr(self, "_loaded", False)):
+            # Let a returning modal dialog send its user action first.
+            QTimer.singleShot(0, self._refresh_counts)
+
+    def _show_tray(self):
+        if self.isMinimized() and self.isVisible() and self._pages.currentIndex() == 1:
+            if self.tray.present():
+                self.hide()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self.isMinimized():
+            self.tray.hide()
+            self._restore_saved_account()
+
+    def _restore_saved_account(self):
+        if (self._pages.currentIndex() != 0 or self._registering or self._recovery
+                or self._pending or self.email.text() or not self._vault):
+            return
+        try:
+            self._saved_email = self._vault.email()
+        except Exception:
+            self._saved_email = ""
+            self._message("Saved sign-in is unavailable. Enter your email and password.", error=True)
+            return
+        if self._saved_email:
+            self.email.setText(self._saved_email)
+            self.submit.setFocus()
+
+    def _email_changed(self):
+        if self._registering or self._recovery:
+            return
+        saved = bool(self._saved_email and self.email.text().strip().lower() == self._saved_email.lower())
+        if saved != self._using_saved_email:
+            self._using_saved_email = saved
+            self.password.clear()
+            self.remember.setChecked(saved)
+        self._password_block.setVisible(not saved)
+        self.submit.setText("Sign in with saved password" if saved else "Sign in")
+        self._remember_note()
+        self._fit_account_form()
+
+    def _remember_note(self):
+        if not self._vault:
+            text = "Secure sign-in storage is unavailable on this PC."
+        elif self._using_saved_email:
+            text = "Uncheck this box or sign out to forget your saved password."
+        else:
+            text = "Anyone using this Windows account can sign in if you save your password."
+        self.remember_note.setText(text)
+        self.remember_note.setMinimumHeight(self.remember_note.heightForWidth(424))
+
+    def _remember_clicked(self, checked):
+        if not checked and self._using_saved_email:
+            self._forget_saved(self._saved_email)
+            self._email_changed()
+            if self._vault_warning:
+                self.remember.setChecked(True)
+                self._message(self._vault_warning, error=True)
+                self._vault_warning = ""
+        self._remember_note()
+
+    def _forget_saved(self, email):
+        if not self._vault or not self._saved_email or self._saved_email.lower() != email.strip().lower():
+            return
+        try:
+            self._vault.forget(self._saved_email)
+            self._saved_email = ""
+        except Exception:
+            self._vault_warning = "Could not remove the saved sign-in. Check Windows Credential Manager."
+
+    def _sign_out(self):
+        self._forget_saved(self.address.text())
+        self._send("logout")
+
+    def restore_panel(self):
+        self.tray.hide()
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _message(self, text: str = "", *, error: bool = False) -> None:
+        self.notice.setObjectName("negative" if error else "positive")
+        self.notice.style().unpolish(self.notice)
+        self.notice.style().polish(self.notice)
+        self.notice.setText(text)
+        self.notice.setVisible(bool(text))
+
+    def _clear_secrets(self) -> None:
+        for edit in (self.password, self.confirm, self.code):
+            edit.clear()
+
+    def _set_mode(self, register: bool, recovery: str = "") -> None:
+        self._registering = register
+        self._recovery = recovery
+        self._clear_secrets()
+        self._message()
+        self.register_tab.setChecked(register)
+        self.login_tab.setChecked(not register)
+        if not register:
+            self.full_name.clear()
+            self.single_name.setChecked(False)
+            self.name.clear()
+        for block in (self._name_block, self._full_block, self.single_name):
+            block.setVisible(register)
+        request, redeem = recovery == "request", recovery == "redeem"
+        self.remember.setVisible(not register and not recovery)
+        self.remember_note.setVisible(not register and not recovery)
+        self._using_saved_email = False
+        self.remember.setChecked(False)
+        self._code_block.setVisible(redeem)
+        self._password_block.setVisible(not request)
+        self._confirm_block.setVisible(register or redeem)
+        self.forgot.setVisible(not register and not recovery)
+        self.have_code.setVisible(request)
+        self.new_code.setVisible(redeem)
+        if register:
+            hint, submit = _ATTRIBUTION + " An administrator reviews all applications.", "Submit application"
+        elif request:
+            hint = ("Enter the email on your approved account. An administrator will verify your identity "
+                    "and share a code privately. No automatic email is sent.")
+            submit = "Request reset code"
+        elif redeem:
+            hint = ("Codes expire 15 minutes after issue. Enter your code and a new password. "
+                    "Resetting signs you out on all devices.")
+            submit = "Reset password"
+        else:
+            hint, submit = "Sign in to browse campaigns or register to request access.", "Sign in"
+        self.hint.setText(hint)
+        self.hint.setMinimumHeight(self.hint.heightForWidth(424))
+        self._password_title.setText("New password" if redeem else "Password")
+        self.password.setAccessibleName(self._password_title.text())
+        self.password.setPlaceholderText("15–256 characters" if register or redeem else "Member password")
+        self.submit.setText(submit)
+        if not register and not recovery:
+            self._email_changed()
+        else:
+            self._fit_account_form()
+        (self.full_name if register else self.code if redeem and self.email.text() else self.email).setFocus()
+
+    def _fit_account_form(self):
+        # Respect wrapping and hidden fields when switching modes inside the scroll area.
+        form = self._account_form
+        form.layout().invalidate()
+        form.setFixedHeight(form.layout().totalHeightForWidth(form.width()))
+
+    def _email_entered(self):
+        if self._recovery == "request" or self._using_saved_email:
+            self._authenticate()
+        else:
+            (self.code if self._recovery else self.password).setFocus()
+
+    def _password_entered(self) -> None:
+        if self._registering or self._recovery:
+            self.confirm.setFocus()
+        else:
+            self._authenticate()
+
+    def _set_attribution(self, name):
+        self._private_name = name or ""
+        self.attribution.setText("Discovery credit" if name else "Add full name")
+        self.attribution.setToolTip("Edit your private full name for discovery credit")
+
+    def _edit_attribution(self):
+        dialog = QDialog(self)
+        self._name_dialog = dialog
+        dialog.setObjectName("researchNetwork")
+        dialog.setWindowTitle("Discovery credit")
+        dialog.setFixedWidth(410)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(22, 22, 22, 22)
+        layout.addWidget(_label("Full name for discovery credit", "heading"))
+        layout.addWidget(_label(_ATTRIBUTION))
+        edit = QLineEdit(self._private_name)
+        edit.setAccessibleName("Full name")
+        edit.setMaxLength(120)
+        layout.addWidget(edit)
+        single = QCheckBox("My full name consists of one name")
+        single.setChecked(len(self._private_name.split()) == 1)
+        layout.addWidget(single)
+        buttons = QHBoxLayout()
+        buttons.addWidget(_button("Cancel", dialog.reject))
+        save = _button("Save name", dialog.accept, "primary")
+        buttons.addWidget(save)
+        layout.addLayout(buttons)
+
+        def validate():
+            save.setEnabled(_valid_name(edit.text().strip(), single.isChecked()))
+
+        edit.textChanged.connect(validate)
+        single.toggled.connect(validate)
+        validate()
+        accepted = dialog.exec()
+        self._name_dialog = None
+        if accepted and self._pages.currentIndex() == 1 and save.isEnabled():
+            self._send("attribution", body={"full_name": edit.text().strip(), "single_name": single.isChecked()})
+        edit.clear()
+        dialog.deleteLater()
+
+    def _authenticate(self) -> None:
+        if self._pending:
+            return
+        email, password = self.email.text().strip(), self.password.text()
+        body = {"email": email, "password": password}
+        if email.count("@") != 1 or not all(email.split("@")) or any(c.isspace() for c in email):
+            self._message("Enter a valid email address.", error=True)
+            return
+        if self._recovery == "request":
+            self._send("request_reset", body={"email": email})
+            return
+        if self._registering:
+            full = self.full_name.text().strip()
+            if not _valid_name(full, self.single_name.isChecked()):
+                self._message("Enter your full name for discovery credit. If you have one name, tick the box.", error=True)
+                return
+            body.update(full_name=full, single_name=self.single_name.isChecked())
+            nickname = self.name.text().strip()
+            if nickname:
+                if (not 2 <= len(nickname) <= 32 or not nickname[0].isalnum()
+                        or any(not (c.isalnum() or c in " ._-") for c in nickname)):
+                    self._message("Choose a 2–32 character nickname. " + _MESSAGES["community_name"], error=True)
+                    return
+                if nickname.casefold() == full.casefold():
+                    self._message("Choose a different nickname or leave it blank to stay anonymous.", error=True)
+                    return
+                body.update(display_name=nickname, ranking_alias=True)
+        if self._recovery:
+            body.update(code=self.code.text().strip())
+            if not body["code"]:
+                self._message("Enter the code from your administrator.", error=True)
+                return
+        if self._registering or self._recovery:
+            if not 15 <= len(password) <= 256 or not password.strip():
+                self._message("Choose a password with 15 to 256 characters.", error=True)
+                return
+            if password != self.confirm.text():
+                self._message("The passwords don’t match.", error=True)
+                return
+        else:
+            self._save_after_login = None
+            self._used_saved = False
+            if not password and self.remember.isChecked() and self._using_saved_email:
+                try:
+                    password = self._vault.password(self._saved_email)
+                except Exception:
+                    password = ""
+                if not password:
+                    self._saved_email = ""
+                    self._email_changed()
+                    self.password.setFocus()
+                    self._message("Saved sign-in is unavailable. Enter your member password.", error=True)
+                    return
+                self._used_saved = True
+                body["password"] = password
+            elif not password:
+                self._message("Enter your member password.", error=True)
+                return
+            elif self.remember.isChecked() and self._vault:
+                self._save_after_login = password
+        self._clear_secrets()
+        self._send("register" if self._registering else "reset" if self._recovery else "login", body=body)
+
+    def _tab_changed(self, index):
+        # My research and Rankings display the same server-side credit ledger.
+        ledger = self.tabs.widget(index) in (self.history_page, self.community.board)
+        self._refresh_timer.setInterval(15_000 if ledger else 60_000)
+        if ledger:
+            self._refresh_counts()
+
+    def _refresh_counts(self):
+        if (self._loaded and self.isVisible() and not self.isMinimized()
+                and self.isActiveWindow() and not self.search.hasFocus()
+                and monotonic() - self._updated_at >= 3
+                and (not self._pending or self._pending in self.run.operations)):
+            self._send("catalog")
+
+    def _send(self, action: str, **fields) -> None:
+        if self._pending:
+            # One member request at a time. A finishing batch must never lose its submit
+            # or release because a member was refreshing the leaderboard.
+            if action in self.run.operations:
+                self._queued_worker = (action, fields)
+            elif action == "catalog":
+                self._refresh_later = True
+            else:
+                self._message("The network is busy. Try again in a moment.", error=True)
+            return
+        if self.run.active and action not in (*self.run.operations, "catalog", "community"):
+            return
+        self._pending = action
+        if action in self.run.operations:
+            self._message()
+            self._connection.request(action, **fields)
+            return
+        if not self.run.active:
+            self._pages.setEnabled(False)
+        self._message({
+            "device": "Registering device…", "return": "Returning unfinished batch…",
+            "request_reset": "Sending your request to the administrator…",
+            "reset": "Resetting your password…", "attribution": "Saving your private name…",
+            "register": "Submitting application… Unlock the research key if prompted.",
+            "login": "Signing in… Unlock the research key if prompted.",
+            "community": "Updating community settings…", "catalog": "Loading campaigns…", "join": "Joining campaign…",
+            "leave": "Leaving campaign…", "logout": "Signing out…",
+        }[action])
+        self._connection.request("release" if action == "return" else action, **fields)
+
+    def _received(self, action: str, data: dict) -> None:
+        self._handle_response(action, data)
+        if not self._pending and self._queued_worker:
+            next_action, fields = self._queued_worker
+            self._queued_worker = None
+            self._send(next_action, **fields)
+        if not self._pending and self._refresh_later:
+            self._refresh_later = False
+            self._send("catalog")
+        self.tray.sync()
+
+    def _handle_response(self, action: str, data: dict) -> None:
+        if action == "release" and self._pending == "return":
+            action = "return"
+        if action != self._pending:
+            return
+        self._pending = ""
+        password_to_save, self._save_after_login = self._save_after_login, None
+        used_saved, self._used_saved = self._used_saved, False
+        self._pages.setEnabled(True)
+        self._message()
+        if "error" in data and data["error"] == "expired":
+            self._disconnected("expired")
+            return
+        if action in self.run.operations:
+            error = _MESSAGES.get(data.get("error"), _MESSAGES["service"]) if "error" in data else ""
+            if action == "claim" and not error and self._session_timer.remainingTime() < 90 * 60 * 1000:
+                self._session_timer.start(90 * 60 * 1000)
+            self.run.receive(action, data, error)
+            return
+        if "error" in data:
+            self._autostart = ""
+            reason = data["error"]
+            if action == "login" and reason == "credentials" and used_saved:
+                self._forget_saved(self.email.text())
+                self._saved_email = ""
+                self._email_changed()
+                self.password.setFocus()
+                self._message(self._vault_warning or "Saved sign-in failed. Enter your password again.", error=True)
+                self._vault_warning = ""
+            elif reason == "pending":
+                self._message(_MESSAGES["pending"])
+            elif action == "logout":
+                self._disconnected(reason)
+            else:
+                self._message(_MESSAGES.get(reason, _MESSAGES["service"]), error=True)
+            return
+        try:
+            if action == "register":
+                if data.get("received") is not True:
+                    raise ValueError()
+                self._set_mode(False)
+                self.name.clear()
+                self.email.setText(self.email.text().strip())
+                self.password.setFocus()
+                self._message("Request received. New applications need admin approval before sign-in. "
+                              "Submitting again won’t change an existing application or account.")
+            elif action == "request_reset":
+                if data.get("received") is not True:
+                    raise ValueError()
+                self._set_mode(False, "redeem")
+                self._message("If the account is eligible, contact the administrator privately for the code. No email was sent.")
+            elif action == "reset":
+                if data.get("sign_in_required") is not True:
+                    raise ValueError()
+                self._forget_saved(self.email.text())
+                self._set_mode(False)
+                self.password.setFocus()
+                self._message(self._vault_warning or "Password reset. Sign in with your new password.",
+                              error=bool(self._vault_warning))
+                self._vault_warning = ""
+            elif action == "attribution":
+                self._set_attribution(data["full_name"])
+                if self.community.nickname == self._private_name:
+                    self.community.nickname = ""
+                self._message("Private name saved for discovery credit. Your nickname is unchanged.")
+            elif action == "login":
+                if password_to_save:
+                    try:
+                        self._vault.save(data["email"], password_to_save)
+                        self._saved_email = data["email"]
+                    except Exception:
+                        self._vault_warning = "Signed in, but Windows could not save your sign-in on this PC."
+                self._set_attribution(data.get("full_name"))
+                self.display_name.setText(data["name"])
+                self.address.setText(data["email"])
+                self._pages.setCurrentIndex(1)
+                self._session_timer.start(24 * 3600 * 1000)
+                self._send("catalog")
+            elif action == "catalog":
+                self._campaigns = [self._campaign(row) for row in data["campaigns"]]
+                if not self.run.active:
+                    self.worker.update_catalog(self._campaigns, data)
+                self._snapshot = data.get("community",{})
+                mine = next((p for p in self._snapshot.get("people", []) if p["mine"]), None)
+                if mine and not mine.get("anonymous"):
+                    self.display_name.setText(mine["name"])
+                # An older account's display name may predate nicknames.
+                # Never offer it as a public default for an anonymous member.
+                self.community.nickname = mine["name"] if mine and not mine.get("anonymous") else ""
+                self.community.update(self._snapshot)
+                self._history(data.get("history", []))
+                self._updated_at = monotonic()
+                totals = self._snapshot.get("totals")
+                credit = (f"{totals['earned']:,} RC earned   ·   {totals['pending']:,} RC pending   ·   "
+                          if totals else "")
+                self.stamp.setText(f"{credit}Updated {datetime.now():%H:%M:%S}")
+                self.stamp.setToolTip("Credits are awarded on approval. Refresh to check now. "
+                                      "My research and Rankings update every 15 seconds while active.")
+                self._refresh_timer.start()
+                self._loaded = True
+                self._render()
+                if self._autostart:
+                    self._start_selected(self._autostart)
+                if self._vault_warning:
+                    self._message(self._vault_warning, error=True)
+                    self._vault_warning = ""
+            elif action == "community":
+                if data.get("saved") is not True:
+                    raise ValueError()
+                self._send("catalog")
+            elif action == "device":
+                self.worker.new_device = str(UUID(data["id"]))
+                self.worker.remember(self.worker.new_device)
+                self._send("catalog")
+            elif action == "return":
+                self._send("catalog")
+            elif action in ("join", "leave"):
+                selected = next(c for c in self._campaigns if c["id"] == self._target)
+                if data["id"] != self._target or data["joined"] is not (action == "join"):
+                    raise ValueError()
+                selected["joined"] = data["joined"]
+                if selected["state"] == "paused" and action == "leave":
+                    self._campaigns.remove(selected)
+                self._message("Campaign joined." if action == "join" else "You left the campaign.")
+                self.worker.update_memberships(self._campaigns)
+                self._render()
+                if action == "join" and self.worker.engine_ready() and ENGINE:
+                    self._prepare_start(self._target)
+                elif "members" in selected:
+                    self._send("catalog")
+            elif action == "logout":
+                self.shutdown()
+                self._message(self._vault_warning or "Signed out.", error=bool(self._vault_warning))
+                self._vault_warning = ""
+        except (KeyError, TypeError, ValueError, StopIteration, AttributeError, OverflowError, OSError):
+            self._disconnected("protocol")
+
+    def _prepare_start(self, campaign):
+        if self.run.active and self.run.campaign == campaign:
+            self.show_worker()
+            return
+        if self.run.active or self._pending or not campaign:
+            return
+        if not ENGINE or not self.worker.engine_ready():
+            self._message(WORKER_UNAVAILABLE if not ENGINE else "Refresh the campaign list and try again.", error=True)
+            return
+        self.show_worker()
+        self.worker.campaign.setCurrentIndex(self.worker.campaign.findData(campaign))
+        if not self.worker.device.currentData() and self.worker.device.count() < 8:
+            self._autostart = campaign
+            self._send("device", body={"label": self.worker.load.device_label})
+        else:
+            self._start_selected(campaign)
+
+    def _start_selected(self, campaign):
+        self._autostart = ""
+        self.worker.campaign.setCurrentIndex(self.worker.campaign.findData(campaign))
+        if self.worker.campaign.currentData() and self.worker.device.currentData() and self.worker.start.isEnabled():
+            self.worker._start()
+        else:
+            self._message("Check the campaign and device in Worker before starting.", error=True)
+
+    def _running(self):
+        running = self.run.active
+        self.attribution.setEnabled(not running)
+        self.refresh.setEnabled(True)
+        self.logout.setEnabled(not running)
+        if running != self._was_running:
+            self._was_running = running
+            self._render()
+        self.tabs.setTabText(self.tabs.indexOf(self.worker_page), "Worker" if not running else "Worker Ⅱ" if self.run.held else "Worker •")
+        self.tray.sync()
+        if self.overview is not None:
+            self.overview.sync_worker()
+        self.activity_changed.emit()
+
+    def _run_finished(self, message):
+        if self._closing:
+            self._closing = False
+            self.reject()
+            self._finish_app_close()
+        else:
+            self.worker.invalidate()
+            self._send("catalog")
+
+    def _register_device(self):
+        label, accepted = QInputDialog.getText(self, "Register device", "Choose a private label for this PC")
+        if not accepted or self.run.active or self._pages.currentIndex() != 1:
+            return
+        label = label.strip()
+        if not label.isprintable() or not 1 <= len(label) <= 80:
+            self._message("Use 1 to 80 printable characters for the device name.", error=True)
+            return
+        self._send("device", body={"label": label})
+
+    def _return_lease(self):
+        lease = self.worker.selected_lease()
+        if lease and QMessageBox.question(
+                self, "Return batch", "Release this assignment? Stop any other worker using it first.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel) == QMessageBox.StandardButton.Yes:
+            if lease == self.worker.selected_lease() and not self.run.active:
+                self._send("return", id=lease["id"])
+
+    def _history(self, entries):
+        while self.history_list.count():
+            item = self.history_list.takeAt(0).widget()
+            if item:
+                item.hide()
+                item.deleteLater()
+        if self._snapshot:
+            self.history_list.addWidget(personal_summary(self._snapshot))
+        if entries:
+            accepted = sum(e["verdict"] == "accepted" for e in entries)
+            pending = sum(e["verdict"] == "pending" for e in entries)
+            self.history_list.addWidget(_label(
+                f"{len(entries)} recent submission{'s' if len(entries) != 1 else ''}   ·   "
+                f"{accepted} accepted   ·   {pending} pending review"))
+            self.history_list.addWidget(_label(
+                "Your latest 100 reports across all devices. You earn credit for an approved search, even "
+                "if it finds nothing. An object with no catalog match still needs more observations."))
+        elif not self._snapshot or not self._snapshot["totals"]["reports"]:
+            self.history_list.addWidget(_label("No submissions yet. Your reports will appear here after the server receives them."))
+        for item in entries:
+            card = QFrame()
+            card.setObjectName("campaign")
+            layout = QVBoxLayout(card)
+            layout.setContentsMargins(14, 12, 14, 12)
+            layout.setSpacing(4)
+            line = QHBoxLayout()
+            line.addWidget(_label(item["title"], "campaignTitle"), 1)
+            verdict = {"pending": "Pending checks", "accepted": "Accepted", "rejected": "Rejected"}[item["verdict"]]
+            line.addWidget(_label(verdict, "joined" if verdict == "Accepted" else "subtle", wrap=False))
+            layout.addLayout(line)
+            if "run_rc" in item:
+                points = item.get("earned",0)
+                if points:
+                    rate = f"+{points:,} RC earned"
+                elif item["verdict"]=="pending" and item["run_rc"]:
+                    rate = f"{item['run_rc']:,} RC pending"
+                else:
+                    rate = "Unscored pilot" if not item["run_rc"] else "No credits"
+                if item.get("team"):
+                    rate += "   ·   " + item["team"]
+                layout.addWidget(_label(rate,"joined" if points else "subtle"))
+            stamp = datetime.fromisoformat(item["received_at"].replace("Z", "+00:00")).astimezone()
+            date = _label(observations(item["batch_key"]), "bodyText")
+            date.setToolTip(item["batch_key"])
+            layout.addWidget(date)
+            layout.addWidget(_label(report_summary(item)))
+            layout.addWidget(_label(f"Submitted {stamp:%d %b %Y · %H:%M}   ·   {item['label']}"))
+            if item.get("analysis"):
+                label = {"provisional": "Waiting for another volunteer to check the same images",
+                         "reproduced": "Two volunteers found matching results",
+                         "disputed": "The two results differ and need review",
+                         "single": "One computer completed this search",
+                         "held": "Some checks need a closer look", "queued": "Waiting for the server to check this report",
+                         "failed": "The server could not finish checking this report"}.get(item["analysis"], "Waiting")
+                layout.addWidget(_label(label, "joined" if item["analysis"] == "reproduced" else "subtle"))
+            self.history_list.addWidget(card)
+        self.history_list.addStretch()
+
+    @staticmethod
+    def _campaign(row: dict) -> dict:
+        if (row["state"] not in ("open", "paused") or type(row["joined"]) is not bool
+                or type(row["units"]) is not int or row["units"] < 0 or not isinstance(row["title"], str)):
+            raise ValueError()
+        return dict(row, id=str(UUID(str(row["id"]))))
+
+    def _render(self) -> None:
+        if self.overview is not None:
+            self.overview.sync_catalog(self._campaigns, self._snapshot.get("totals") or {})
+        cards = []
+        count = sum(c["joined"] for c in self._campaigns)
+        self.joined_only.setText(f"Joined ({count})")
+        query = self.search.text().strip().casefold()
+        for campaign in self._campaigns:
+            if (self.joined_only.isChecked() and not campaign["joined"]) or query not in campaign["title"].casefold():
+                continue
+            if self.compatible_only.isChecked() and not compatible(campaign, gpu=self._gpu.available):
+                continue
+            cards.append(campaign_card(campaign, self._membership, self._expanded, self._prepare_start,
+                                       self.run.campaign if self.run.active else "",
+                                       gpu=self._gpu.available,
+                                       gpu_note=self._gpu.summary if self._gpu.available else self._gpu.reason))
+        if not cards and self._loaded:
+            if query or self.compatible_only.isChecked():
+                empty = "No matching campaigns. Try a different name or filter."
+            elif self.joined_only.isChecked():
+                empty = "You haven’t joined a campaign yet. Turn off the Joined filter to browse."
+            else:
+                empty = "No campaigns are open for you yet. Refresh when the operator opens a campaign."
+            cards.append(_label(empty))
+        self.results.set_cards(cards)
+
+    def _membership(self, campaign: dict) -> None:
+        if self.run.active or self._pending:
+            return
+        if campaign["joined"]:
+            box = QMessageBox(self)
+            box.setWindowTitle("Leave campaign")
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.setText(f"Leave {campaign['title']}?")
+            box.setInformativeText("This returns all unfinished work for this campaign, including assignments on other devices.")
+            box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
+            box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+            if box.exec() != QMessageBox.StandardButton.Yes or campaign not in self._campaigns:
+                return
+        self._target = campaign["id"]
+        self._send("leave" if campaign["joined"] else "join", id=self._target)
+
+    def _disconnected(self, reason: str) -> None:
+        working = self.run.active
+        if self.tray.isVisible():
+            self.restore_panel()
+        self.shutdown()
+        if self.isVisible() and not self._quit_after_stop:
+            self._restore_saved_account()
+        detail = " Worker stopped. Check Worker and My research after signing in again." if working else ""
+        self._message(_MESSAGES.get(reason, _MESSAGES["service"]) + detail, error=True)
+        self._finish_app_close()
+
+    def _finish_app_close(self):
+        if self._quit_after_stop:
+            self._quit_after_stop = False
+            QTimer.singleShot(0, self._owner.close)
+
+    def request_app_close(self):
+        self._quit_after_stop = True
+        self.reject()
+        if not self._closing:
+            if self.run.active:
+                self._quit_after_stop = False
+            else:
+                self._finish_app_close()
+
+    def reject(self):
+        if self.run.active:
+            if not self._closing and QMessageBox.question(
+                    self, "Stop worker and sign out?",
+                    "Closing stops processing and returns unfinished work. A report already sent may still be recorded.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel) == QMessageBox.StandardButton.Yes:
+                if self.run.active:
+                    self._closing = True
+                    self.run.stop()
+                else:
+                    super().reject()
+            return
+        super().reject()
+
+    def shutdown(self) -> None:
+        self.tray.hide()
+        self._save_after_login = None
+        self._used_saved = False
+        self._queued_worker = None
+        self._refresh_later = False
+        self._autostart = ""
+        if self._name_dialog is not None:
+            self._name_dialog.reject()
+        self._set_attribution(None)
+        self.community.nickname = ""
+        self._session_timer.stop()
+        self._refresh_timer.stop()
+        self._expanded.clear()
+        self._snapshot = {}
+        self.stamp.clear()
+        self.community.update({})
+        self.compatible_only.setChecked(False)
+        self._closing = False
+        self.run.reset()
+        self._running()
+        self.worker.clear()
+        self._history([])
+        self.tabs.setCurrentIndex(0)
+        self._connection.shutdown()
+        self._pending = self._target = ""
+        self._campaigns.clear()
+        self._loaded = False
+        self._pages.setEnabled(True)
+        self._pages.setCurrentIndex(0)
+        self.display_name.clear()
+        self.address.clear()
+        self.name.clear()
+        self.email.clear()
+        self.joined_only.setChecked(False)
+        self.search.clear()
+        self._render()
+        self._set_mode(False)
+
+
+class WorkerPage(QWidget):
+    register_and_start = Signal(str)
+
+    def __init__(self, run: WorkerRun, persist=False, *, gpu: GpuCapability | None = None):
+        super().__init__()
+        self.run = run
+        self._gpu = gpu or GpuCapability(False)
+        self._campaign_engines: dict[str, str] = {}
+        self.run.changed.connect(self.show_progress)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.columns = QBoxLayout(QBoxLayout.Direction.TopToBottom, self)
+        self.columns.setContentsMargins(0, 14, 6, 6)
+        self.columns.setSpacing(20)
+        layout = QVBoxLayout()
+        layout.setSpacing(11)
+        self.columns.addLayout(layout)
+        self.columns.setAlignment(layout, Qt.AlignmentFlag.AlignTop)
+        self.config = QWidget()
+        grid = QGridLayout(self.config)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(6)
+        self.campaign = QComboBox()
+        self.device = QComboBox()
+        self.add_device = _button("Add device", None)
+        self.device_caption = _label("Device", "", wrap=False)
+        for i, (name, combo) in enumerate((("Campaign", self.campaign), ("Device", self.device))):
+            combo.setAccessibleName(name)
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(8)
+            grid.addWidget(self.device_caption if i else _label(name, "", wrap=False), i, 0)
+            grid.addWidget(combo, i, 1, 1, 2 if not i else 1)
+        grid.addWidget(self.add_device, 1, 2)
+        grid.setColumnStretch(1, 1)
+        self.load = LoadControls(run, persist, gpu_summary=self._gpu.summary if self._gpu.available else "")
+        self.load.advanced.toggled.connect(self.show_progress)
+        self.batch_limit = self.load.batches
+        self.minutes = self.load.minutes
+        self.cores = self.load.cores
+        self.device.activated.connect(lambda _: self.remember(self.device.currentData()))
+        status = QFrame()
+        status.setObjectName("campaign")
+        box = QVBoxLayout(status)
+        box.setContentsMargins(14, 12, 14, 12)
+        box.setSpacing(8)
+        self.status = _label("", "campaignTitle")
+        self.active_campaign = _label("", "joined")
+        top = QHBoxLayout()
+        top.addWidget(self.status, 1)
+        self.minimize = _button("Minimize to tray", None, "segment")
+        self.minimize.setToolTip("Click the CAst tray icon to reopen. Right-click it for worker controls.")
+        top.addWidget(self.minimize)
+        box.addLayout(top)
+        box.addWidget(self.active_campaign)
+        self.detail = _label("")
+        self.bar = QProgressBar()
+        self.bar.setAccessibleName("Current batch progress")
+        self.bar.setRange(0, 100)
+        self.bar.setTextVisible(False)
+        self.timing = _label("")
+        for widget in (self.detail, self.bar, self.timing):
+            box.addWidget(widget)
+        layout.addWidget(self.config)
+        layout.addWidget(status)
+        controls = QHBoxLayout()
+        self.start = _button("Start", self._start, "primary")
+        self.pause = _button("Pause", self.run.pause)
+        self.stop = _button("Stop", lambda: self.run.stop(), "stop")
+        self.give_back = _button("Return batch", None)
+        for button in (self.start, self.pause, self.stop):
+            controls.addWidget(button, 1)
+        controls.addWidget(self.give_back)
+        layout.addLayout(controls)
+        layout.addWidget(_label("Images stay on this PC. CAst sends measurements, matches with known objects "
+                               "and a digital fingerprint of each image. Pause takes effect after the current step."))
+        self.columns.addWidget(self.load, 0, Qt.AlignmentFlag.AlignTop)
+        self.columns.addStretch()
+        self.campaign.currentIndexChanged.connect(self.show_progress)
+        self.device.currentIndexChanged.connect(self.show_progress)
+        self.batch_limit.valueChanged.connect(self.show_progress)
+        self.minutes.valueChanged.connect(self.show_progress)
+        self.clear()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        wide = event.size().width() >= _TWO_COLUMN_WIDTH
+        direction = QBoxLayout.Direction.LeftToRight if wide else QBoxLayout.Direction.TopToBottom
+        if self.columns.direction() == direction:
+            return
+        self.columns.setDirection(direction)
+        self.columns.setStretch(0, int(wide))
+        self.columns.setStretch(1, int(wide))
+        self.columns.setStretch(2, int(not wide))
+
+    def clear(self):
+        self.engine = self.new_device = ""
+        self.engines = []
+        self._campaign_engines = {}
+        self.leases = []
+        self.campaign.clear()
+        self.device.clear()
+        self.batch_limit.setValue(0)
+        self.minutes.setValue(0)
+        self.show_progress()
+
+    def engine_ready(self) -> bool:
+        if not ENGINE:
+            return False
+        if self.engines:
+            return bool(set(self.engines) & set(SUPPORTED_ENGINES))
+        return self.engine == ENGINE
+
+    def remember(self, device):
+        if device:
+            self.load.save("device/" + device, 1)
+
+    def invalidate(self):
+        self.engine = ""
+        self.engines = []
+        self.show_progress()
+
+    def update_catalog(self, campaigns, data):
+        self.engine = data.get("engine", "")
+        self.engines = list(data.get("engines") or ([self.engine] if self.engine else []))
+        self.leases = [lease for lease in data.get("leases", []) if seconds_left(lease["expires_at"]) > 0]
+        previous = self.new_device or self.device.currentData()
+        self.new_device = ""
+        self.device.clear()
+        for item in data.get("devices", []):
+            self.device.addItem(item["label"], str(UUID(item["id"])))
+        self.device.setPlaceholderText("Register this PC" if not self.device.count() else "Select this PC")
+        index = self.device.findData(previous)
+        if index < 0:
+            for i in range(self.device.count()):
+                if (self.device.itemText(i) == self.load.device_label
+                        or self.load.integer("device/" + self.device.itemData(i), 0)):
+                    index = i
+                    break
+        self.device.setCurrentIndex(index)
+        self.update_memberships(campaigns)
+
+    def update_memberships(self, campaigns):
+        previous = self.campaign.currentData()
+        self.campaign.clear()
+        joined = {c["id"] for c in campaigns if c["joined"]}
+        self.followups = {c["id"] for c in campaigns if c.get("archive_mode") in ("ztf", "both")}
+        self.leases = [lease for lease in self.leases if lease["campaign_id"] in joined]
+        self._campaign_engines = {c["id"]: c.get("engine_version") or ENGINE for c in campaigns}
+        for c in campaigns:
+            if c["joined"] and c["state"] == "open" and compatible(c, gpu=self._gpu.available):
+                self.campaign.addItem(c["title"], c["id"])
+        self.campaign.setPlaceholderText("Join an open campaign")
+        if self.campaign.count():
+            self.campaign.setCurrentIndex(max(0, self.campaign.findData(previous)))
+        self.show_progress()
+
+    def selected_lease(self):
+        return next((a for a in self.leases if a["device_id"] == self.device.currentData()), None)
+
+    def _start(self):
+        if not self.start.isEnabled() or self.run.active:
+            return
+        if not self.device.currentData():
+            self.register_and_start.emit(self.campaign.currentData())
+            return
+        self.remember(self.device.currentData())
+        cid = self.campaign.currentData()
+        self.run.start(cid, self.device.currentData(),
+                       self.batch_limit.value(), self.run.policy[0], self.minutes.value(),
+                       campaign_engine=self._campaign_engines.get(cid, ENGINE))
+
+    def run_plan(self):
+        batches, minutes = self.batch_limit.value(), self.minutes.value()
+        limits = []
+        if batches:
+            limits.append(f"{batches} batch" + ("es" if batches != 1 else ""))
+        if minutes:
+            limits.append(f"{minutes} minute" + ("s" if minutes != 1 else ""))
+        if not limits:
+            return "Continuous work   ·   Checks every 30 seconds when the queue is empty."
+        return "Stop after " + " or ".join(limits) + (", whichever comes first." if len(limits) == 2 else ".")
+
+    def show_progress(self):
+        run = self.run
+        lease = self.selected_lease()
+        ready = self.engine_ready()
+        self.config.setEnabled(not run.active)
+        self.config.setVisible(not run.active)
+        self.active_campaign.setVisible(run.active)
+        self.active_campaign.setText(self.campaign.currentText() if run.active else "")
+        for widget in (self.add_device, self.device, self.device_caption):
+            widget.setVisible(self.load.advanced.isChecked() or self.device.count() >= 8 or bool(lease))
+        self.give_back.setVisible(bool(lease and ready and not run.active))
+        self.pause.setText("Resume" if run.pausing else "Pause")
+        self.pause.setEnabled(bool(run.active and (run.job or run.next_claim) and not run.reason))
+        self.stop.setEnabled(run.active and not run.reason)
+        self.add_device.setEnabled(ready and self.device.count() < 8)
+        self.bar.setValue(run.percent)
+        self.bar.setVisible(bool(run.job or run.pending == "submit" or (not run.active and run.completed)))
+        self.timing.setVisible(run.active)
+        if run.active:
+            self.start.setEnabled(False)
+            prefix = "Paused  ·  " if run.held else "Pausing after this step · " if run.pausing else ""
+            self.status.setText(prefix + stage_text(run.stage))
+            count = f" of {run.limit}" if run.limit else ""
+            step = f"Batch {run.completed + 1}{count}   ·   {run.percent}%   ·   {run.completed} submitted"
+            if run.next_claim:
+                step = f"{run.completed} submitted   ·   No images being processed"
+            self.detail.setText(f"{step}\n{observations(run.batch)}" if run.batch else step)
+            self.detail.setToolTip(run.batch)
+            now = monotonic()
+            def clock(end):
+                minutes, seconds = divmod(max(0, int(end - now)), 60)
+                return f"{minutes}:{seconds:02d}"
+            if math.isfinite(run.deadline):
+                timing = "Run remaining " + clock(run.deadline)
+            elif run.limit:
+                timing = self.run_plan()
+            else:
+                timing = "Continuous"
+            if run.due:
+                timing += "    ·    Assignment remaining " + clock(run.due)
+            if run.last_batch:
+                timing += "    ·    Last batch " + run.last_batch
+            self.timing.setText(timing)
+            return
+
+        if not ENGINE:
+            detail = WORKER_UNAVAILABLE
+        elif not ready:
+            detail = "Refresh to load worker settings."
+        elif not self.campaign.currentData():
+            detail = "Join an open campaign in Campaigns to start."
+        elif not self.device.count():
+            detail = ""
+        elif not self.device.currentData():
+            detail = "Select a registered PC. The device limit is eight." if self.device.count() >= 8 else ""
+        elif lease and lease["campaign_id"] != self.campaign.currentData():
+            detail = "This device has a batch in another campaign. Select that campaign or return the batch."
+        else:
+            detail = ""
+        self.start.setEnabled(not detail)
+        self.status.setText(run.stage or ("Ready to start" if not detail else "Set up your worker"))
+        if self.start.isEnabled() and not self.device.currentData():
+            detail = "Start registers this PC automatically. Choose an existing device under Advanced."
+        if lease and ready:
+            expires = datetime.fromisoformat(lease["expires_at"].replace("Z", "+00:00")).astimezone()
+            detail = (detail or "Start to retry this assignment.") + f"   {observations(lease['batch_key'])} · due {expires:%H:%M}"
+        if run.stage:
+            count = f" of {run.limit}" if run.limit and run.limit > 1 else ""
+            unit = "batch" if (run.limit or run.completed) == 1 else "batches"
+            summary = f"{run.completed}{count} {unit} submitted."
+            if run.last_batch:
+                summary += f" Last batch took {run.last_batch}."
+            detail = " ".join(filter(None, (summary, detail)))
+        if self.start.isEnabled():
+            plan = self.run_plan()
+            if run.stage:
+                plan = "Next run   ·   " + plan
+            detail = "\n".join(filter(None, (detail.strip(), plan)))
+        self.detail.setToolTip(lease["batch_key"] if lease else "")
+        self.detail.setText(detail)

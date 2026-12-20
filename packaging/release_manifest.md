@@ -1,13 +1,22 @@
-# Citizen Astronomy Alpha Review — Release Manifest
+# Citizen Astronomy Beta — Release Manifest
 
-Private alpha-review packaging audit. Reviewers must not need Python, pip, Qt, astroquery, xisf, or any other runtime dependency beyond what this installer ships.
+Beta packaging audit. Reviewers must not need Python, pip, Qt, astroquery, xisf, or any other runtime dependency beyond what this installer ships.
 
 ## Canonical build output
 
 - **PyInstaller one-folder bundle:** `CitizenAstronomyAlphaReview/` produced by `CitizenAstronomyAlphaReview.spec`
-- **Velopack input:** the tested one-folder bundle; Velopack produces signed Setup, full recovery package, alpha feed, and binary delta
+- **Velopack input:** the tested one-folder bundle; Velopack produces signed Setup, full recovery package, beta feed, and binary delta
 - **Legacy input:** Inno Setup wraps the first Velopack Setup only for migration from pre-Velopack builds
-- **Unsigned macOS alpha:** `Citizen Astronomy.app` + zip from `CitizenAstronomyMacUnsigned.spec` / `packaging/build_macos_unsigned.sh` (no Apple signing/notarization; no Velopack)
+- **Unsigned macOS beta:** `Citizen Astronomy.app` + zip from `CitizenAstronomyMacUnsigned.spec` / `packaging/build_macos_unsigned.sh` (no Apple signing/notarization; no Velopack)
+
+For the first beta release, pass `-FirstChannelRelease` to the publisher.
+A new channel starts with a full package and has no prior beta delta.
+Existing alpha clients follow the alpha feed and need the beta installer to switch.
+The historical executable filename stays unchanged for installer compatibility.
+
+Run `scripts/check_packaged_research.py --exe <bundle-exe>` for the offline
+worker check. Verify real sign-in, manual application approval, a single
+batch and a report on the dedicated service before public distribution.
 
 ## Runtime Python dependencies
 
@@ -16,7 +25,9 @@ Private alpha-review packaging audit. Reviewers must not need Python, pip, Qt, a
 | `xisf` | `try/except ImportError` in `photometry_app/core/image_io.py` | `.xisf` science frames | `hiddenimports`, `packaging/hooks/hook-xisf.py`, `copy_metadata('xisf')` |
 | `lz4`, `lz4.block` | imported by `xisf.py` | XISF decompression | `collect_all('lz4')`, hook hiddenimports |
 | `zstandard` | imported by `xisf.py` | XISF decompression | `collect_all('zstandard')`, hook hiddenimports |
-| `astropy` | direct | FITS/WCS/time | PyInstaller transitive analysis |
+| `astropy` | direct | FITS/WCS/time/BLS periodograms | PyInstaller transitive + explicit `astropy.timeseries.periodograms.bls._impl` |
+| `batman-package` (`batman`) | direct in `transit_fit.py` & `tess_pipeline.py` | physical exoplanet transit modeling | `collect_all('batman')` |
+| `research_server` worker modules | frozen direct in `main.py`, `research_job.py`, `panel_job.py` | ZTF, NEA, and TESS Research Network workers | explicit `hiddenimports` (`ztf_work`, `nea_work`, `tess_work`, `batch_compute`, `panel_job`) + macOS build kit |
 | `Pillow` | direct | TIFF/PNG/JPEG via `image_io` | transitive |
 | `rawpy` | `try/except ImportError` in `photometry_app/core/image_io.py` | DSLR/mirrorless RAW via LibRaw | `hiddenimports`, `packaging/hooks/hook-rawpy.py`, `collect_all('rawpy')`, `copy_metadata('rawpy')` |
 | `PySide6` | direct | UI, Qt image plugins | PySide6 hook + `plugins/imageformats` |
@@ -54,13 +65,13 @@ Private alpha-review packaging audit. Reviewers must not need Python, pip, Qt, a
 | TIFF/PNG/JPEG | `image_io.py` + `PIL.Image` | `.tif`, `.tiff`, `.png`, `.jpg`, `.jpeg` | Qt + PIL paths |
 | Camera RAW | `image_io.py` + `rawpy` | `.dng`, `.cr2`, `.cr3`, `.nef`, `.arw`, `.orf`, `.rw2`, `.raf`, `.pef`, … | LibRaw demosaic where JPEG is accepted |
 | Qt tile decode | `qt_image_formats.py`, `qt_image_format_smoke.py` | TIFF-LZW, PNG, WebP tiles | embedded TIFF-LZW sample + fixture files |
-| GIF/MP4 export | `animation_export.py` | export only | not part of alpha startup smoke |
+| GIF/MP4 export | `animation_export.py` | export only | not part of beta startup smoke |
 
 ## Packaged data files (spec `datas`)
 
 ### Documentation and version
 
-- `README.md` ships with the application. Website guides stay in the source workspace. Public application data (including shipped Sky Atlas deep-sky imagery) is listed in `packaging/public_app_data.txt`.
+- `README.md` and the Markdown references listed in `packaging/assistant_guides.txt` ship with the application for local guide search. The tutorial website, images and datasets stay in the source workspace. Public application data (including shipped Sky Atlas deep-sky imagery) is listed in `packaging/public_app_data.txt`.
 
 ### Icons
 
@@ -140,10 +151,10 @@ File: `CitizenAstronomyAlphaReview.spec`
 | About dialog path | `--about-dialog-smoke` |
 | Frozen integration pytest | `tests/test_packaged_format_smoke.py` |
 
-## Known alpha-review risks
+## Known beta risks
 
 1. Large texture/moon tile pyramids must be present before building; manifests alone are not enough for full Sky View visuals.
 2. `spiceypy` is optional and not bundled; Moon ephemeris falls back to built-in paths.
-3. MP4 export depends on `imageio-ffmpeg`; GIF/PNG export is the safer alpha path.
+3. MP4 export depends on `imageio-ffmpeg`; GIF/PNG export is the safer beta path.
 4. First-use networked catalog features require internet access and may be slow on first query.
 5. Reviewer releases require timestamped Authenticode signing; `-AllowUnsigned` is for disposable local validation only.

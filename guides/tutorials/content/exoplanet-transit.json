@@ -1,0 +1,134 @@
+{
+  "title": "Measure a transit with HAT-P-32b",
+  "intro": "Use 349 exposures in Citizen Astronomy to measure how much light HAT-P-32b blocks as it passes in front of its star. Explore the fit and residuals in your browser.",
+  "dataset": "HAT-P-32b · 349 luminance exposures · 1 December 2026 UTC",
+  "outcome": "A transit light curve, an estimate of the light lost, and a check against the reference measurements.",
+  "groups": [
+    {
+      "title": "Open the observations",
+      "steps": [
+        {
+          "id": "mode",
+          "title": "Start with the star",
+          "requires": "When HAT-P-32b crosses the face of its star, the star appears a little dimmer. How much light does the planet block?",
+          "actions": [
+            "Launch Citizen Astronomy (CAst). If a workspace is open, choose **Mode → Choose Mode…**.",
+            "Under **Detect & Measure**, choose **Differential Photometry**. CAst will compare the star with nearby stars in each image.",
+            "Click **Open** at the upper left of the workspace."
+          ],
+          "image": "../photometry/mode.webp",
+          "imageLabel": "Choose mode",
+          "alt": "The Differential Photometry card outlined on the CAst mode launcher.",
+          "comparison": {
+            "image": "../photometry/open.webp",
+            "label": "Open",
+            "alt": "The Open button at the upper left of the photometry workspace."
+          },
+          "check": "The **Differential Photometry Workflow** window opens. You’ll use it to load just over six hours of observations from 1 December 2026.",
+          "links": [{"id": "choose-folder", "label": "Load the 349 frames"}]
+        },
+        {
+          "id": "choose-folder",
+          "title": "Load the Frames folder",
+          "requires": "Extract the HAT-P-32b ZIP. Keep an internet connection for catalog searches.",
+          "actions": [
+            "Click **Folder** and choose **HAT-P-32b → Frames**. Wait for the count to reach **349**.",
+            "Keep **Plate-solving**, **Filter Targets** and **Light Curves** on. The cutouts already have sky coordinates. Leave **Calibration** and **Star Alignment** off.",
+            "Check **Select Targets** under **Filter Targets**. Leave the period searches and **Create Measurements Table** off, then click **Generate**."
+          ],
+          "image": "workflow.webp",
+          "alt": "The workflow shows 349 loaded images, Select Targets checked, and Generate below the pipeline options.",
+          "check": "A list of candidate sources appears after the catalog search. If CAst finds no images, check that you selected **Frames** inside the extracted folder.",
+          "links": [{"id": "planet", "label": "Find HAT-P-32b"}]
+        },
+        {
+          "id": "planet",
+          "title": "Choose the planet",
+          "requires": "HAT-P-32 is the star. The lowercase **b** identifies the planet whose transit CAst will predict.",
+          "actions": [
+            "Type **HAT-P-32** into the **Sources** search field.",
+            "Select **HAT-P-32b** with the type **Exoplanet**. Click **Process Selected**.",
+            "Wait for the light curves to finish. Return to the workspace when processing is complete."
+          ],
+          "image": "targets.webp",
+          "alt": "The filtered HAT-P-32b row has type Exoplanet. Process Selected is in the lower right.",
+          "check": "CAst measures the light from the host star in each exposure. The planet itself is too close to the star to appear as a separate dot in these images.",
+          "links": [{"id": "view", "label": "Open the transit plot"}]
+        }
+      ]
+    },
+    {
+      "title": "Read the light curve",
+      "steps": [
+        {
+          "id": "view",
+          "title": "Open the Exoplanet view",
+          "requires": "Find **Source Results** below the plot.",
+          "actions": [
+            "Select **HAT-P-32b**. If you also see **HAT-P-32** marked **exoplanet host**, that row opens the same transit.",
+            "Check that the view beside **Filter** reads **Exoplanet**. Switch from **Variable Star** if needed. Leave the filter on **All** or choose **L**."
+          ],
+          "image": "source.webp",
+          "imageLabel": "Source Results",
+          "alt": "HAT-P-32b selected in the Source Results tab.",
+          "comparison": {
+            "image": "view.webp",
+            "label": "Exoplanet view",
+            "alt": "The view selector beside Filter shows Exoplanet. The X-axis selector below shows Time (UTC)."
+          },
+          "check": "Look for **HAT-P-32b** above two plots. If you see only a prediction, read the status below the plot and check that the run included [all 349 frames](#choose-folder).",
+          "links": [{"id": "dip", "label": "Measure the dip"}]
+        },
+        {
+          "id": "dip",
+          "title": "How deep is the dip?",
+          "requires": "In **Time (UTC)**, each dot is one exposure. A relative brightness of **1.00** means the star is at its usual brightness outside the transit.",
+          "actions": [
+            "Follow the solid **Measured fit** across the shaded interval. It starts near 1.00, falls to about 0.967, then returns to 1.00. The dashed curve is the catalog prediction.",
+            "Subtract the lowest fitted brightness from 1 and multiply by 100. Compare your estimate with **Light lost** below the graph.",
+            "Switch **X-axis** to **Orbital phase**. Zero marks the predicted midpoint. Switch back to **Time (UTC)** to read the clock times."
+          ],
+          "image": "utc.webp",
+          "imageLabel": "Time (UTC)",
+          "alt": "The solid fit dips to about 0.967 near 05:17 UTC. The predicted midpoint is 05:14 UTC. Residuals appear below the light curve.",
+          "comparison": {
+            "image": "phase.webp",
+            "label": "Orbital phase",
+            "alt": "The same transit plotted against orbital phase, with the predicted midpoint at zero."
+          },
+          "check": "The reference fit gives **3.28%** light lost. Individual points scatter well above and below the curve. Using the lowest dot alone would make the planet appear to block too much light.",
+          "links": [{"id": "residuals", "label": "Check one exposure"}]
+        },
+        {
+          "id": "residuals",
+          "title": "What is a residual?",
+          "requires": "A residual is the measured brightness minus the fitted brightness. Try it here with the 349 observations in **Reference.csv**.",
+          "actions": [
+            "Choose **Deepest fit** to find frame **166**. The upper plot shows the measurement and the orange fit. The lower plot shows their difference.",
+            "Move the slider or tap the plot to pick another exposure. Find a point below the curve and check the sign of its residual."
+          ],
+          "interactive": "transit",
+          "image": "utc.webp",
+          "alt": "Brightness falls near the middle of the run. Each residual below the curve is positive when the measurement lies above the fit and negative when it lies below.",
+          "check": "At 05:17:18 UTC, frame 166 gives **0.97809 − 0.96717 = +0.01092**. The measurement sits about 1.1 percentage points above the fit. A point below the fit gives a negative residual.",
+          "example": {"file": "HAT-P-32b-Reference.csv", "label": "Get the 349 reference measurements (CSV)"},
+          "links": [{"id": "report", "label": "Check the report"}, {"id": "dip", "label": "Read the transit plot"}]
+        },
+        {
+          "id": "report",
+          "title": "Check the timing and save your result",
+          "requires": "Return to the **Exoplanet** view in CAst and click **Report details**.",
+          "actions": [
+            "Compare **Observed − predicted** with the uncertainty beside **Measured midpoint**. The reference fit is 3.5 minutes late, within its timing uncertainty.",
+            "Read **Fit assessment**. In this run, nearby residuals tend to move together. The true timing uncertainty could be larger.",
+            "Close the details and click **Open report folder**. Open **Transit.pdf** for the plot and report, or **Measurements.csv** to compare your measurements with **Reference.csv** from the ZIP."
+          ],
+          "image": "report.webp",
+          "alt": "Report details show a midpoint 3.5 minutes later than predicted with a minus 4.0 to plus 6.1 minute uncertainty, 3.28% light lost and a caution about correlated measurements.",
+          "check": "You should see the dip near the middle of the run. The reference used the original full frames. The cutouts can lead to different comparison stars and omit the observing site, so use this example for practice and treat the timing as approximate.",
+          "links": [{"id": "residuals", "label": "Explore the reference data"}, {"id": "mode", "guide": "photometry", "label": "Measure a variable star"}]
+        }
+      ]
+    }
+  ]
+}

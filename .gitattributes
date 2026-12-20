@@ -1,2 +1,6 @@
 /guides export-ignore
 /guides/** export-ignore
+
+# The research Droplet executes these files directly on Linux.
+/research_server/*.sh text eol=lf
+/research_server/*.conf text eol=lf

@@ -177,6 +177,10 @@ def main() -> int:
     # before argument parsing or Qt startup so they do not open app windows.
     multiprocessing.freeze_support()
 
+    if sys.argv[1:] == ["--research-worker"]:
+        from research_server.panel_job import run_child
+        return run_child()
+
     try:
 
         if getattr(sys, "frozen", False) and not _is_packaging_smoke_invocation(sys.argv):
@@ -256,6 +260,10 @@ def main() -> int:
 
 
         app = QApplication.instance() or QApplication(qt_argv)
+
+        from PySide6.QtCore import QThreadPool
+        from photometry_app.ui.research_storage import cleanup_on_startup
+        QThreadPool.globalInstance().start(cleanup_on_startup)
 
         _configure_qt_application_style(app)
 

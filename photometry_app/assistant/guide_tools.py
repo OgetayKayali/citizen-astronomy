@@ -2,20 +2,29 @@
 
 from __future__ import annotations
 
-from photometry_app.assistant.guides import GuideLibrary
+from photometry_app.assistant.guides import Guide, GuideLibrary
 from photometry_app.assistant.program_map import mode_names_for_guide
 from photometry_app.assistant.tools import ActionPlan, ToolAccess, ToolContext, ToolDefinition, ToolFailure
 
 
 def guide_tools(library: GuideLibrary) -> tuple[ToolDefinition, ...]:
-    def guide_ids() -> list[str]:
-        return [guide.guide_id for guide in library.guides()]
+    def resolve_guide(value: str) -> Guide:
+        # The assistant may use the visible title or tutorial URL slug instead of the Markdown ID.
+        value = value.strip()
+        guide = library.guide(value) or library.guide(value.lower().replace("-", "_"))
+        if guide is not None:
+            return guide
+        guides = library.guides()
+        for guide in guides:
+            if guide.title.casefold() == value.casefold():
+                return guide
+        raise ToolFailure(f"There is no guide {value!r}. Guides: {', '.join(g.guide_id for g in guides)}.")
 
     def search(context: ToolContext, arguments: dict[str, object], _plan: ActionPlan | None) -> object:
         query = str(arguments["query"])
         guide_id = arguments.get("guide")
-        if guide_id is not None and library.guide(str(guide_id)) is None:
-            raise ToolFailure(f"There is no guide {guide_id!r}. Guides: {', '.join(guide_ids())}.")
+        if guide_id is not None:
+            guide_id = resolve_guide(str(guide_id)).guide_id
         hits = library.search(query, limit=int(arguments.get("max_results", 5)), guide_id=guide_id)
         if not hits:
             return {"results": [], "note": "No guide section matched. Try other words, or say the guides do not cover it."}
@@ -46,15 +55,13 @@ def guide_tools(library: GuideLibrary) -> tuple[ToolDefinition, ...]:
                     for guide in library.guides()
                 ]
             }
-        guide = library.guide(str(guide_id))
-        if guide is None:
-            raise ToolFailure(f"There is no guide {guide_id!r}. Guides: {', '.join(guide_ids())}.")
+        guide = resolve_guide(str(guide_id))
         return {
             "guide": guide.title,
             "sections": [{"section_id": section.section_id, "level": section.level, "heading": section.heading} for section in guide.sections],
         }
 
-    guide_property = {"type": "string", "maxLength": 64, "description": "Optional guide id, such as hr_diagram. Use list_guide_sections to see them."}
+    guide_property = {"type": "string", "maxLength": 64, "description": "Optional guide ID or title, such as research_network or AI Assistant. Use list_guide_sections to see them."}
     return (
         ToolDefinition(
             name="search_guides",

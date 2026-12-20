@@ -1,0 +1,100 @@
+{
+  "title": "AI Assistant",
+  "intro": "Connect a model and ask the assistant for help using CAst.",
+  "dataset": "Choose a model with tool calling. You may need a provider account and API key. Provider charges may apply. Research Network membership is separate.",
+  "groups": [
+    {
+      "title": "Connect a model",
+      "steps": [
+        {
+          "id": "setup",
+          "title": "Open the chat sidebar",
+          "requires": "Start on **Home** or **Research Network**.",
+          "actions": [
+            "Click **AI Assistant** between Research Network and Tutorials. From a science workspace, choose **Tools → AI Assistant** or press **Ctrl+Shift+A**.",
+            "If prompted for a key or model, click **Open AI Settings**. You can also use **Settings → AI Assistant**."
+          ],
+          "check": "The chat opens beside the current page. If you see the Ask AI box ready for input, skip ahead to [your first question](#chat).",
+          "image": "setup.webp",
+          "alt": "AI Assistant selected in the top bar with an Open AI Settings prompt in the sidebar.",
+          "links": [
+            {
+              "id": "connection",
+              "label": "Set up the connection"
+            },
+            {
+              "id": "chat",
+              "label": "I already have a model"
+            }
+          ]
+        },
+        {
+          "id": "connection",
+          "title": "Choose a provider and enter your key",
+          "requires": "Open **Settings → AI Assistant**.",
+          "actions": [
+            "Choose **Provider**. If it requires a key, enter your provider’s key in **API Key**. Keep keys and passwords out of chat. For a local OpenAI-compatible server, check **Server Address**. It may allow keyless access.",
+            "Click **Load Models** and select a model that supports tool calling, or type its exact identifier in **Model**.",
+            "Read **What is sent** before clicking **Save**. Your provider receives your messages and any file paths, headers and results the assistant retrieves. Image pixels stay on your PC."
+          ],
+          "check": "The chat input becomes available. If the model list fails to load, check the selected provider, server address and account access.",
+          "image": "connection.webp",
+          "alt": "Connection settings with Provider, Model, Load Models and a blank API Key field above the data sharing notice.",
+          "links": [
+            {
+              "id": "chat",
+              "label": "Ask a question"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Get help in CAst",
+      "steps": [
+        {
+          "id": "chat",
+          "title": "Try a starter question",
+          "requires": "Open a new chat with a model configured.",
+          "actions": [
+            "Choose **How do I find an asteroid?** or type a question in **Ask AI**.",
+            "Give the assistant a little context. You could ask “How can I use Research Network to process one batch?” or “How do I find an asteroid in my own images?”"
+          ],
+          "check": "Selecting a starter places an editable draft in the message box. You can change the question before sending.",
+          "image": "chat.webp",
+          "alt": "The CAst Assistant sidebar with starter questions for light curves, asteroid searches and image stacking.",
+          "links": [
+            {
+              "id": "draft",
+              "label": "Send the question"
+            }
+          ]
+        },
+        {
+          "id": "draft",
+          "title": "Send and follow up",
+          "requires": "Check the text at the bottom of the chat.",
+          "actions": [
+            "Press **Enter** to send. **Shift+Enter** inserts a line break. For help using CAst, the assistant searches its built-in guides.",
+            "Ask a follow-up about the step you are on. If the answer is too broad, name the tab and ask which control to use next.",
+            "Use **Stop** or **Esc** to interrupt an answer. Close and reopen the sidebar to continue in the same session. **New Chat** clears the conversation."
+          ],
+          "check": "Your question appears in the conversation. For a Research Network question, compare the instructions with the illustrated walkthrough below.",
+          "image": "draft.webp",
+          "alt": "An editable asteroid question in the chat input above the model and reasoning effort controls.",
+          "links": [
+            {
+              "id": "home",
+              "label": "Explore Research Network",
+              "guide": "research-network"
+            },
+            {
+              "id": "connection",
+              "label": "Review connection settings"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -13,7 +13,7 @@
           "title": "Enter Sky Explorer",
           "requires": "Start Citizen Astronomy (CAst).",
           "actions": [
-            "On the mode launcher, find **Explore, Visualize & Process** and click **Sky Explorer** (1). From another workspace, you can also use **Mode → Sky Explorer**."
+            "On the mode launcher, find **Explore & Process** and click **Sky Explorer**. From another workspace, you can also use **Mode → Sky Explorer**."
           ],
           "check": "The toolbar offers **Image** for a picture on your computer and **Survey** for a field downloaded from a public sky survey.",
           "image": "launch.webp",

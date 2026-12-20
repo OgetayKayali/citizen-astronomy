@@ -1,0 +1,193 @@
+{
+  "title": "Research Network",
+  "intro": "Run a single batch of telescope images on your computer and check the report for research credits.",
+  "dataset": "The beta includes the worker. Register in CAst and wait for administrator approval. The network supplies the images. Screenshots use an example account and campaign.",
+  "groups": [
+    {
+      "title": "Access the beta",
+      "steps": [
+        {
+          "id": "home",
+          "title": "Open Research Network",
+          "requires": "Start CAst. From a workspace, choose **Mode → Choose Mode…** to return to Home.",
+          "actions": [
+            "Choose **Research Network** in the top bar, or **Sign in** on the activity bar above the cards.",
+            "CAst connects directly to research.ogetay.com over HTTPS. You don’t need an AI key to join."
+          ],
+          "check": "The sign-in page has two tabs. New members can register. Approved members can sign in directly.",
+          "image": "home.webp",
+          "alt": "Home with Research Network in the top bar and Sign in above the mode cards.",
+          "links": [
+            {
+              "id": "register",
+              "label": "Request access"
+            },
+            {
+              "id": "sign-in",
+              "label": "I have an approved account"
+            },
+            {
+              "id": "overview",
+              "label": "I’m signed in"
+            }
+          ]
+        },
+        {
+          "id": "register",
+          "title": "Request membership",
+          "requires": "Open **Research Network** and select **Register**.",
+          "actions": [
+            "Enter your full name for discovery credit. Only you and administrators see it in CAst. Tick the single-name box if it applies.",
+            "Choose an optional public nickname for rankings. Leave it blank for an anonymous handle.",
+            "Enter your email address and a password of 15–256 characters. Confirm it and click **Submit application**."
+          ],
+          "check": "CAst returns to Sign in. Wait for an administrator to approve the application before signing in.",
+          "image": "register.webp",
+          "alt": "The Register form with separate full name and nickname fields and a Submit application button.",
+          "links": [
+            {
+              "id": "sign-in",
+              "label": "Sign in once approved"
+            }
+          ]
+        },
+        {
+          "id": "sign-in",
+          "title": "Sign in to the beta",
+          "requires": "Use your approved member account.",
+          "actions": [
+            "On **Sign in**, enter your email address and password.",
+            "On a trusted Windows account, you can select **Remember sign-in on this PC**. Click **Sign in**. Next time, click **Sign in with saved password**. Signing out clears the saved password.",
+            "If you forgot the password, select **Forgot password?** and request a code. Contact the administrator privately for it. Codes expire after 15 minutes and are not emailed automatically."
+          ],
+          "check": "Overview opens with your account name and contribution. If your application is pending, wait for approval.",
+          "image": "sign-in.webp",
+          "alt": "Sign in with fields for email and password, Remember sign-in on this PC and Forgot password.",
+          "links": [
+            {
+              "id": "overview",
+              "label": "Find the worker controls"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Run one batch",
+      "steps": [
+        {
+          "id": "overview",
+          "title": "Find your first campaign",
+          "requires": "Start on **Overview** after signing in.",
+          "actions": [
+            "Check the status under **Research on this computer**. An idle PC shows **No active campaign**.",
+            "Review **Available campaigns**. Before joining, choose **Worker settings** or the **Worker** tab to limit the first run."
+          ],
+          "check": "The Worker page shows the campaign selector and Computer load controls. Start can be disabled until you join.",
+          "image": "overview.webp",
+          "alt": "The idle Overview displays Worker settings, Your contribution and Browse campaigns.",
+          "links": [
+            {
+              "id": "limits",
+              "label": "Limit the run to one batch"
+            },
+            {
+              "id": "worker",
+              "label": "Manage a joined campaign"
+            }
+          ]
+        },
+        {
+          "id": "limits",
+          "title": "Choose a light workload",
+          "requires": "Open **Worker** before starting a campaign.",
+          "actions": [
+            "Under **Computer load**, select **Light**. Check the CPU count shown for your PC.",
+            "Open **Advanced**. Set **Max batches** to **1**. Check the download folder and free space. You can also set **Max minutes**.",
+            "Leave the idle boost unchecked for a steady load. Return to **Campaigns**."
+          ],
+          "check": "Max batches shows 1. With both limits set to Unlimited, CAst can keep requesting work until you stop it.",
+          "image": "limits.webp",
+          "alt": "Advanced Worker controls with Light selected, Max batches at 1 and Max minutes at Unlimited.",
+          "links": [
+            {
+              "id": "campaigns",
+              "label": "Choose an open CPU campaign"
+            }
+          ]
+        },
+        {
+          "id": "campaigns",
+          "title": "Join and start a search",
+          "requires": "Open **Campaigns** after [setting your limits](#limits).",
+          "actions": [
+            "Clear **Joined** to see new campaigns. Choose **CPU compatible** or **Compatible** on a supported GPU system. For this exercise, pick an **Open** CPU campaign with runs available.",
+            "Read the objective and credit rates. Choose **Details** to inspect progress. Campaigns and download sizes vary.",
+            "When ready to download telescope images and use this PC, click **Join & start**. CAst registers the PC if needed. For an existing membership, use **Start**."
+          ],
+          "check": "Worker shows the selected campaign and its progress. If no work is available, the continuous worker checks again every 30 seconds.",
+          "image": "campaigns.webp",
+          "alt": "An open CPU campaign with six available runs, credit rates, Details and Join & start.",
+          "links": [
+            {
+              "id": "worker",
+              "label": "Follow the worker"
+            }
+          ]
+        },
+        {
+          "id": "worker",
+          "title": "Follow, pause or stop work",
+          "requires": "Open **Worker** or use **View worker** on the current campaign.",
+          "actions": [
+            "Check the selected campaign. If it shows **Ready to start**, click **Start**. If processing is already underway, follow the stage and progress.",
+            "Use **Pause** to pause after the current step and **Resume** to continue. **Stop** returns unfinished work. To finish the one-batch exercise, let it submit.",
+            "Return to **Home** to monitor progress from the activity bar, or use **Pop out window** to keep Research Network beside a workspace."
+          ],
+          "check": "After submission, check My research. If Start is disabled, refresh the catalog and check that the campaign is open, joined and CPU compatible. Reinstall CAst if the worker is missing.",
+          "image": "worker.webp",
+          "alt": "Worker ready to start a joined ZTF campaign, with Start, Pause and Stop below its status.",
+          "links": [
+            {
+              "id": "results",
+              "label": "Check the report"
+            },
+            {
+              "id": "campaigns",
+              "label": "Check campaign availability"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Review your contribution",
+      "steps": [
+        {
+          "id": "results",
+          "title": "Read your first report",
+          "requires": "Open **My research** after a batch finishes.",
+          "actions": [
+            "Click **Refresh** and locate your campaign in the recent submissions. Compare **Pending checks**, **Accepted** or **Rejected** with the credit totals.",
+            "In this example the accepted search earned 100 research credits (RC) with no moving paths detected. Rates vary. Practice campaigns may award no points.",
+            "Use **Rankings** to see your standing and **Teams** to join a group. Pending RC do not count toward your rank."
+          ],
+          "check": "An accepted scored search earns its listed rate even if it finds nothing. A path without a catalog match needs more observations before a discovery can be confirmed.",
+          "image": "results.webp",
+          "alt": "My research showing an accepted example report with 100 RC earned and no moving paths.",
+          "links": [
+            {
+              "id": "campaigns",
+              "label": "Browse other campaigns"
+            },
+            {
+              "id": "setup",
+              "label": "Ask the assistant for help",
+              "guide": "ai-assistant"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

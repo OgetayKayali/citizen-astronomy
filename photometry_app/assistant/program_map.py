@@ -137,7 +137,7 @@ MENUS: tuple[tuple[str, str], ...] = (
     ("File", "Open File (Ctrl+O), Open Folder (Ctrl+Shift+O), export actions for the open mode, Clear All Cache, Check for Updates"),
     ("Mode", "Choose Mode... (the launcher cards) and one entry per mode"),
     ("Calibrate", "menu-bar button that opens the calibration pipeline for bias, dark, and flat frames"),
-    ("Tools", "AI Assistant (Ctrl+Shift+A), Create collage, Estimate magnitude limit..., Clear magnitude limit markers"),
+    ("Tools", "AI Assistant (Ctrl+Shift+A), Research Network (Ctrl+Shift+R), Create collage, Estimate magnitude limit..., Clear magnitude limit markers"),
     (
         "Settings",
         "Open Settings (tabs: General, Advanced, Differential Photometry, HR Diagram, Asteroid/Comet, Sky Explorer, Setup, AI Assistant), "
@@ -162,6 +162,11 @@ def program_map_text() -> str:
     for info in MODES:
         where = "" if info.on_launcher else " Mode menu only, not a launcher card."
         lines.append(f"- {info.name}: opens {info.opens}. {info.summary}{where}")
+    lines.append(
+        "Launcher top bar: Home (mode cards), Research Network, AI Assistant (chat sidebar), "
+        "Tutorials and Settings. Configure the chat provider, API key and model in Settings > AI Assistant. "
+        "Guide IDs for these features: research_network, ai_assistant, themes_layout_ui."
+    )
     lines.append("Menus:")
     lines.extend(f"- {name}: {items}" for name, items in MENUS)
     return "\n".join(lines)

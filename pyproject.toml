@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "citizen-photometry"
-version = "0.1.1a26"
+version = "0.1.2b1"
 description = "Desktop tool for citizen-science photometry from FITS image series."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -17,6 +17,7 @@ dependencies = [
     "imageio>=2.37",
     "imageio-ffmpeg>=0.6",
     "keyring>=25.0",
+    "pywin32-ctypes>=0.2.3; sys_platform == 'win32'",
     "matplotlib>=3.10",
     "mapbox-vector-tile>=2.2,<3",
     "numpy>=2.0",

@@ -16,7 +16,7 @@
           ],
           "check": "The workspace opens with an **Open** button in its upper left. The curve on the launcher card is an illustration. Your own graph appears after processing.",
           "image": "mode.webp",
-          "alt": "Mode launcher with a numbered outline around the Differential Photometry card.",
+          "alt": "Mode launcher with a highlight around the Differential Photometry card.",
           "links": [
             {
               "id": "open",

@@ -12,11 +12,11 @@
           "title": "Open Binary Light Lab",
           "requires": "Start Citizen Astronomy (CAst).",
           "actions": [
-            "Scroll to **Simulations** on the mode launcher. Click **Binary Light Lab** (1). If another workspace is open, choose **Mode → Binary Light Lab** from its top menu."
+            "Scroll to **Interactive Simulations** on the mode launcher. Click **Binary Light Lab**. If another workspace is open, choose **Mode → Binary Light Lab** from its top menu."
           ],
           "check": "The left panel shows a preset menu and **Play**. The star view and the **LIVE LIGHT CURVE** graph appear to the right. At the opening phase one star can cover part of the other.",
           "image": "launch.webp",
-          "alt": "The five simulation cards on the launcher, with Binary Light Lab outlined and numbered.",
+          "alt": "The five simulation cards on the launcher, with Binary Light Lab highlighted.",
           "links": [
             {
               "id": "preset",

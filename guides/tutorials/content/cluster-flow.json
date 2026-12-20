@@ -12,11 +12,11 @@
           "title": "Open Cluster Flow",
           "requires": "Start Citizen Astronomy (CAst). If another workspace is open, choose **Mode → Choose Mode…** to reach the mode picker.",
           "actions": [
-            "Scroll down to **Simulations**. Click the **Cluster Flow** card outlined in the screenshot."
+            "Scroll down to **Interactive Simulations**. Click the **Cluster Flow** card outlined in the screenshot."
           ],
           "check": "The workspace opens with **CLUSTER FLOW** above the controls. After the filament network is ready, a glowing gas distribution appears and the simulation time begins to advance.",
           "image": "launch.webp",
-          "alt": "The Simulations row of the CAst launcher with the Cluster Flow card outlined and numbered.",
+          "alt": "The Simulations row of the CAst launcher with the Cluster Flow card highlighted.",
           "links": [
             {
               "id": "pause",

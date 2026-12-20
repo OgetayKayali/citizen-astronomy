@@ -122,6 +122,7 @@ from photometry_app.core.distance_map_clusters import DistanceMapClusterSettings
 from photometry_app.core.distance_map_display import DistanceMapDisplayOptions, coerce_distance_map_display_options
 from photometry_app.core.calibration import CalibrationPipelineRequest, CalibrationPipelineResult
 from photometry_app.core.discovery import *
+from photometry_app.core.tracking_sweep import ALGORITHMS as SWEEP_ALGORITHMS, BACKENDS as SWEEP_BACKENDS
 from photometry_app.core.variable_discovery import (
     DISCOVER_DEFAULT_TIERS,
     DISCOVER_TIER_EXTREME,
@@ -294,6 +295,7 @@ from photometry_app.ui.galaxy_merger_view import GalaxyMergerPanel
 from photometry_app.ui.cluster_flow_view import ClusterFlowPanel
 from photometry_app.ui.binary_light_view import BinaryLightPanel
 from photometry_app.ui.magnetosphere_view import MagnetospherePanel
+from photometry_app.ui.launcher_navigation import LAUNCHER_ASSISTANT_STYLE
 from photometry_app.ui.mode_launcher import ModeLauncherWidget
 from photometry_app.ui.moving_object_label_dialog import MovingObjectQuickLabelDialog
 from photometry_app.ui.moon_system import DEFAULT_MOON_VISUAL_SETTINGS, MoonAsyncEphemerisSampler, MoonAtmosphereModel, MoonCache, MoonDrawState, MoonEarthshineModel, MoonEphemeris, MoonRendererGL, MoonState, MoonTileDiagnostics
@@ -29821,6 +29823,7 @@ class MainWindow(QMainWindow):
         self._assistant_dock: QDockWidget | None = None
 
         self._assistant_panel: AssistantPanel | None = None
+        self._research_panel = None
 
 
 
@@ -32025,6 +32028,12 @@ class MainWindow(QMainWindow):
         self._mode_launcher = ModeLauncherWidget(self)
 
         self._mode_launcher.mode_selected.connect(self._handle_mode_launcher_selection)
+        self._mode_launcher.research_requested.connect(self._show_research_page)
+        self._mode_launcher.navigation.assistant.clicked.connect(self._tools_assistant_action.trigger)
+        self._tools_assistant_action.toggled.connect(self._mode_launcher.navigation.assistant.setChecked)
+        self._mode_launcher.navigation.tutorials.clicked.connect(self._open_launcher_tutorials)
+        self._mode_launcher.settings_requested.connect(self._open_settings)
+        self._mode_launcher.view_run_requested.connect(self._view_research_run)
 
         self._central_shell = QStackedWidget()
         self._window_state_before_sky_view: Qt.WindowState | None = None
@@ -32624,6 +32633,7 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle(APP_DISPLAY_NAME)
 
+        self._mode_launcher.show_home()
         self._mode_launcher.clear_card_focus()
 
         self.menuBar().setVisible(False)
@@ -33122,7 +33132,7 @@ class MainWindow(QMainWindow):
 
         self._asteroid_synthetic_track_button = QPushButton("Synthetic Track")
 
-        self._asteroid_synthetic_track_button.setToolTip("Shift and stack the current group on the selected asteroid/comet to build a synthetic-tracking preview.")
+        self._asteroid_synthetic_track_button.setToolTip("Stack the current group along the selected object's track. For a blind search with v3, Fast or Deep, use Discover.")
 
         self._asteroid_synthetic_track_button.clicked.connect(self._start_asteroid_synthetic_tracking)
 
@@ -33152,7 +33162,7 @@ class MainWindow(QMainWindow):
 
         self._asteroid_discover_button = QPushButton("Discover")
 
-        self._asteroid_discover_button.setToolTip("Search the current solved frame group for unmatched moving candidates after excluding the current known-object predictions.")
+        self._asteroid_discover_button.setToolTip("Search the solved frames for unmatched moving objects. Enable the final synthetic tracking sweep to use v3, Fast or Deep.")
 
         self._asteroid_discover_button.clicked.connect(self._start_asteroid_discovery)
 
@@ -52978,6 +52988,65 @@ class MainWindow(QMainWindow):
 
         self._tools_clear_magnitude_limit_action.setEnabled(is_sky_explorer and self._sky_explorer_mag_limit_is_active())
 
+    def _open_launcher_tutorials(self) -> None:
+        url = "https://www.ogetay.com/citizen-astronomy-cast/tutorials/"
+        if not QDesktopServices.openUrl(QUrl(url)):
+            QMessageBox.warning(self, "Tutorials", f"Open the tutorials in your browser at {url}")
+
+    def _ensure_research_panel(self):
+        from photometry_app.ui.research_panel import ResearchNetworkPanel
+
+        if self._research_panel is None:
+            panel = ResearchNetworkPanel(self)
+            self._research_panel = panel
+            panel.enable_navigation()
+            self._research_shortcut = QShortcut(self._tools_research_action.shortcut(), panel)
+            self._research_shortcut.activated.connect(self._minimize_research_network)
+            panel.banner.toggle_window.clicked.connect(self._toggle_research_window)
+            panel.home_requested.connect(self._mode_launcher.show_home)
+            panel.activity_changed.connect(self._sync_research_activity)
+            self._mode_launcher.pause_requested.connect(panel.worker.pause.click)
+        return self._research_panel
+
+    def _sync_research_activity(self) -> None:
+        panel = self._research_panel
+        self._mode_launcher.sync_activity(panel.worker, signed_in=panel.signed_in)
+
+    def _show_research_page(self) -> None:
+        if not self._launcher_is_visible():
+            self._open_mode_launcher_screen()
+        panel = self._ensure_research_panel()
+        self._research_shortcut.setEnabled(False)
+        panel.embed(self._mode_launcher.pages)
+        self._mode_launcher.show_research(panel)
+        panel.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _view_research_run(self) -> None:
+        self._show_research_page()
+        self._research_panel.show_worker()
+
+    def _toggle_research_window(self) -> None:
+        if self._research_panel.isWindow():
+            self._show_research_page()
+        else:
+            self._open_research_network()
+
+    def _open_research_network(self) -> None:
+        # Tools and Ctrl+Shift+R must work without leaving a science workspace.
+        panel = self._ensure_research_panel()
+        if not panel.isWindow():
+            self._mode_launcher.show_home()
+            self._mode_launcher.pages.removeWidget(panel)
+            panel.detach()
+        self._research_shortcut.setEnabled(True)
+        panel.restore_panel()
+
+    def _minimize_research_network(self) -> None:
+        self._research_panel.showMinimized()
+        self.activateWindow()
+
     def _ensure_assistant_dock(self) -> QDockWidget:
         if self._assistant_dock is not None:
             return self._assistant_dock
@@ -53008,7 +53077,15 @@ class MainWindow(QMainWindow):
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
         self._assistant_panel = panel
         self._assistant_dock = dock
+        self._central_shell.currentChanged.connect(self._sync_assistant_theme)
+        self._sync_assistant_theme()
         return dock
+
+    def _sync_assistant_theme(self) -> None:
+        if self._assistant_dock is not None and self._assistant_panel is not None:
+            on_launcher = self._launcher_is_visible()
+            self._assistant_dock.setStyleSheet(LAUNCHER_ASSISTANT_STYLE if on_launcher else "")
+            self._assistant_panel.set_launcher_theme(on_launcher)
 
     def _toggle_assistant_dock(self, checked: bool = True) -> None:
         if not checked:
@@ -53026,6 +53103,9 @@ class MainWindow(QMainWindow):
         self._open_settings(focus_assistant=True)
 
     def _assistant_state_text(self) -> str:
+        if self._launcher_is_visible():
+            page = "Research Network" if self._mode_launcher.navigation.research.isChecked() else "Home"
+            return f"- Open page: {page}"
         mode_action = self._app_mode_action_group.checkedAction()
         mode_name = mode_action.text() if mode_action is not None else "Mode launcher"
         return f"- Open mode: {mode_name}"
@@ -58256,6 +58336,12 @@ class MainWindow(QMainWindow):
         self._tools_assistant_action.triggered.connect(self._toggle_assistant_dock)
 
         tools_menu.addAction(self._tools_assistant_action)
+        self._tools_research_action = QAction("Research Network", self)
+        self._tools_research_action.setShortcut("Ctrl+Shift+R")
+        self._tools_research_action.setToolTip("Open or restore Research Network. Use the same shortcut in the panel to minimize it.")
+        self._tools_research_action.triggered.connect(self._open_research_network)
+        self.addAction(self._tools_research_action)
+        tools_menu.addAction(self._tools_research_action)
 
         tools_menu.addSeparator()
 
@@ -63067,7 +63153,12 @@ class MainWindow(QMainWindow):
 
                 self._refresh_asteroid_image_view(reset_view=False)
 
-            self.statusBar().showMessage("Settings saved.")
+            if self._launcher_is_visible():
+                self.setWindowTitle(APP_DISPLAY_NAME)
+                self.menuBar().hide()
+                self.statusBar().hide()
+            else:
+                self.statusBar().showMessage("Settings saved.")
 
     def _current_app_mode(self) -> AppMode:
 
@@ -69225,7 +69316,9 @@ class MainWindow(QMainWindow):
 
         return None
 
-    def _prompt_asteroid_discovery_options(self, settings: AppSettings) -> AsteroidDiscoveryRunOptions | None:
+    def _prompt_asteroid_discovery_options(
+        self, settings: AppSettings, *, residual_only: bool = False
+    ) -> AsteroidDiscoveryRunOptions | None:
 
         current_detection_result = self._current_asteroid_detection_result
 
@@ -69262,6 +69355,9 @@ class MainWindow(QMainWindow):
                 motion_prior_bias=str(settings.asteroid_discovery_motion_prior_bias or "balanced"),
 
                 retry_with_detailed_search=bool(settings.asteroid_discovery_retry_with_detailed_search),
+                enable_synthetic_sweep=settings.asteroid_discovery_enable_synthetic_sweep,
+                synthetic_sweep_algorithm=settings.asteroid_discovery_synthetic_sweep_algorithm,
+                synthetic_sweep_backend=settings.asteroid_discovery_synthetic_sweep_backend,
 
             ),
 
@@ -69272,6 +69368,7 @@ class MainWindow(QMainWindow):
             pixel_scale_arcsec_per_pixel=solved_pixel_scale_arcsec_per_pixel,
 
             fallback_pixel_scale_arcsec_per_pixel=setup_pixel_scale_arcsec_per_pixel(settings),
+            residual_only=residual_only,
 
             parent=self,
 
@@ -69297,6 +69394,9 @@ class MainWindow(QMainWindow):
             asteroid_discovery_min_seed_displacement_px=max(0.0, float(options.min_seed_displacement_px)),
             asteroid_discovery_motion_prior_bias=str(options.motion_prior_bias or "balanced"),
             asteroid_discovery_retry_with_detailed_search=bool(options.retry_with_detailed_search),
+            asteroid_discovery_enable_synthetic_sweep=options.enable_synthetic_sweep,
+            asteroid_discovery_synthetic_sweep_algorithm=options.synthetic_sweep_algorithm,
+            asteroid_discovery_synthetic_sweep_backend=options.synthetic_sweep_backend,
         )
         self._save_settings_snapshot()
         return options
@@ -69768,7 +69868,9 @@ class MainWindow(QMainWindow):
 
         discovery_review_deflection_rms_px = max(discovery_potential_deflection_rms_px, float(discovery_settings.asteroid_discovery_review_deflection_rms_px))
 
-        discovery_enable_synthetic_sweep = bool(discovery_settings.asteroid_discovery_enable_synthetic_sweep)
+        discovery_enable_synthetic_sweep = getattr(discovery_run_options, "enable_synthetic_sweep", discovery_settings.asteroid_discovery_enable_synthetic_sweep)
+        sweep_algorithm = getattr(discovery_run_options, "synthetic_sweep_algorithm", discovery_settings.asteroid_discovery_synthetic_sweep_algorithm)
+        sweep_backend = getattr(discovery_run_options, "synthetic_sweep_backend", discovery_settings.asteroid_discovery_synthetic_sweep_backend)
 
         discovery_synthetic_sweep_max_motion_px_per_hour = max(0.1, float(discovery_settings.asteroid_discovery_synthetic_sweep_max_motion_px_per_hour))
 
@@ -69790,7 +69892,7 @@ class MainWindow(QMainWindow):
 
         discovery_synthetic_sweep_min_stacked_snr = max(0.5, float(discovery_settings.asteroid_discovery_synthetic_sweep_min_stacked_snr))
 
-        discovery_synthetic_sweep_save_stacks = bool(discovery_settings.asteroid_discovery_synthetic_sweep_save_stacks)
+        discovery_synthetic_sweep_save_stacks = sweep_algorithm == "classic" and discovery_settings.asteroid_discovery_synthetic_sweep_save_stacks
 
         reference_path = self._current_asteroid_source_image or frame_paths[0]
 
@@ -69890,9 +69992,10 @@ class MainWindow(QMainWindow):
         if discovery_enable_synthetic_sweep:
             sweep_focus_label = "main-belt focus" if discovery_synthetic_sweep_direction_focus == "main_belt" else "all directions"
 
+            device_label = "CPU only" if sweep_algorithm == "classic" else SWEEP_BACKENDS[sweep_backend]
             discovery_option_notes.append(
 
-                "final synthetic sweep "
+                f"final synthetic sweep ({SWEEP_ALGORITHMS[sweep_algorithm]}, {device_label}) "
 
                 f"up to {discovery_synthetic_sweep_max_motion_px_per_hour:.1f} px/h, "
 
@@ -69902,7 +70005,7 @@ class MainWindow(QMainWindow):
 
                 f"{sweep_focus_label}, "
 
-                f"stacked SNR >= {discovery_synthetic_sweep_min_stacked_snr:.1f}"
+                f"minimum score {discovery_synthetic_sweep_min_stacked_snr:.1f}"
 
             )
 
@@ -69997,6 +70100,8 @@ class MainWindow(QMainWindow):
             "potential_candidate_max_deflection_rms_px": discovery_potential_deflection_rms_px,
             "review_candidate_max_deflection_rms_px": discovery_review_deflection_rms_px,
             "enable_synthetic_sweep": discovery_enable_synthetic_sweep,
+            "synthetic_sweep_algorithm": sweep_algorithm,
+            "synthetic_sweep_backend": sweep_backend,
             "synthetic_sweep_max_motion_px_per_hour": discovery_synthetic_sweep_max_motion_px_per_hour,
             "synthetic_sweep_motion_step_px_per_hour": discovery_synthetic_sweep_motion_step_px_per_hour,
             "synthetic_sweep_angle_step_deg": discovery_synthetic_sweep_angle_step_deg,
@@ -70047,7 +70152,7 @@ class MainWindow(QMainWindow):
 
         discovery_settings = self._settings if self._settings is not None else AppSettings.from_root(Path(self._root_path_input.text()).expanduser())
 
-        discovery_run_options = self._prompt_asteroid_discovery_options(discovery_settings)
+        discovery_run_options = self._prompt_asteroid_discovery_options(discovery_settings, residual_only=True)
 
         if discovery_run_options is None:
 
@@ -70210,6 +70315,9 @@ class MainWindow(QMainWindow):
         )
 
     def _handle_asteroid_discovery_sweep_confirmation_requested(self, result: MovingObjectDiscoveryResult) -> None:
+        continuation = self._asteroid_discovery_continuation
+        options = continuation.worker_kwargs if continuation is not None else {}
+        method = SWEEP_ALGORITHMS.get(options.get("synthetic_sweep_algorithm"), "the selected method")
 
         self._update_asteroid_discovery_dialog(
             result,
@@ -70219,7 +70327,7 @@ class MainWindow(QMainWindow):
         response = QMessageBox.question(
             self,
             "Continue Discover Sweep?",
-            "Residual batches are complete and the current Discover results are already visible. Continue into the slower final synthetic sweep?",
+            f"Residual results are ready. Continue the synthetic tracking sweep with {method}?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -81508,6 +81616,11 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
 
+        if self._research_panel is not None and self._research_panel.run.active:
+            event.ignore()
+            self._research_panel.request_app_close()
+            return
+
         self._transit_plot.shutdown()
         self._magnetosphere_panel.shutdown()
 
@@ -81544,6 +81657,12 @@ class MainWindow(QMainWindow):
         if self._assistant_panel is not None:
 
             self._assistant_panel.shutdown()
+
+        if self._research_panel is not None:
+            if self._research_panel.isWindow():
+                self._research_panel.close()
+            else:
+                self._research_panel.shutdown()
 
         self._force_stop_background_workers()
 

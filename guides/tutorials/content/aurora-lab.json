@@ -12,11 +12,11 @@
           "title": "Open Aurora & Magnetosphere Lab",
           "requires": "Start Citizen Astronomy (CAst). If you are already in another workspace, **Mode → Choose Mode…** takes you back to the launcher.",
           "actions": [
-            "Scroll down to **Simulations**. Click **Aurora & Magnetosphere Lab** (1), the card showing Earth’s magnetic field."
+            "Scroll down to **Interactive Simulations**. Click **Aurora & Magnetosphere Lab**, the card at the far right."
           ],
           "check": "A moving view of Earth appears. The controls run down the right side. The time slider and a graph sit below Earth.",
           "image": "launch.webp",
-          "alt": "The launcher’s Simulations row with the Aurora & Magnetosphere Lab card outlined and numbered 1.",
+          "alt": "The launcher’s Simulations row with the Aurora & Magnetosphere Lab card highlighted.",
           "links": [
             {
               "id": "first-view",

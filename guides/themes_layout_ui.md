@@ -8,12 +8,23 @@ Citizen Astronomy (CAst) is organized around a mode launcher and a shared applic
 
 ### Mode launcher
 
-On startup (or when you return to the home screen), CAst shows a **mode launcher** with two groups:
+On **Home**, choose a card from one of three groups. Each card includes a short explanation and highlights when you point at it.
 
 - **Detect & Measure** — Differential Photometry, Asteroid / Comet Detection, Transient Finder
-- **Explore, Visualize & Process** — Sky Atlas, Sky Explorer, HR Diagram, Distance Map, Deep Stack
+- **Explore & Process** — Sky Atlas, Sky Explorer, HR Diagram, Distance Map, Deep Stack
+- **Interactive Simulations** — Black Hole, Galaxy Merger, Cluster Flow, Binary Light Lab, Aurora & Magnetosphere Lab
 
 Each card opens that mode’s workspace. **Observation Deck** is available from the mode menu but is not shown as a launcher card.
+
+### Home and top bar
+
+Choose **Mode** → **Choose Mode...** to return to Home from a workspace. On narrow windows some buttons show only icons.
+
+- **Home** shows the mode cards. The activity bar above them stays visible as you scroll, even when signed out.
+- [Research Network](research_network.md) opens the beta. Register or sign in, set limits in **Worker**, then use **Campaigns** to join a search.
+- [AI Assistant](ai_assistant.md) opens a chat beside the current page. Use **Open AI Settings** to choose your provider and model and enter a key if required.
+- **Tutorials** opens the illustrated lessons and example datasets in your browser.
+- **Settings** opens CAst preferences.
 
 ### Main window layout
 

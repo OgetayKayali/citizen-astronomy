@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Connect a model and ask the assistant for help using CAst.">
+<title>AI Assistant | Citizen Astronomy</title>
+<link rel="stylesheet" href="tutorial.css?v=observations-3"><script defer src="tutorial.js?v=observations-3"></script></head>
+<body><a class="skip" href="#main">Skip to tutorial</a>
+<header class="masthead"><div class="wrap mast-inner">
+<a class="brand" href="https://www.ogetay.com/citizen-astronomy-cast/"><b>CAst</b><span>Citizen Astronomy</span></a>
+<a class="home-link" href="index.html">All tutorials</a>
+</div></header>
+
+<main id="main" class="wrap guide" tabindex="-1">
+<nav class="crumbs" aria-label="Breadcrumb"><a href="index.html">Tutorials</a><span>/</span><span>AI Assistant</span></nav>
+<header class="guide-head"><h1>AI Assistant</h1><p class="preset-note">Choose a model with tool calling. You may need a provider account and API key. Provider charges may apply. Research Network membership is separate.</p></header>
+<div class="reader"><aside class="rail"><details class="step-menu" open><summary id="tasks">All steps in this guide</summary>
+<nav aria-label="Step index"><section class="step-group"><h3>Connect a model</h3><ol><li><a href="#setup">Open the chat sidebar</a></li><li><a href="#connection">Choose a provider and enter your key</a></li></ol></section><section class="step-group"><h3>Get help in CAst</h3><ol><li><a href="#chat">Try a starter question</a></li><li><a href="#draft">Send and follow up</a></li></ol></section><a class="reference" href="research-network.html">Explore Research Network ↗</a></nav></details></aside>
+<div class="lessons"><article class="lesson" id="setup" aria-labelledby="title-setup">
+
+<p class="overline">Connect a model <span aria-hidden="true">/</span> Step 01</p>
+<h2 tabindex="-1" id="title-setup">Open the chat sidebar</h2>
+<p class="before"><strong>Start here</strong> Start on <strong>Home</strong> or <strong>Research Network</strong>.</p>
+<ol class="actions"><li>Click <strong>AI Assistant</strong> between Research Network and Tutorials. From a science workspace, choose <strong>Tools → AI Assistant</strong> or press <strong>Ctrl+Shift+A</strong>.</li><li>If prompted for a key or model, click <strong>Open AI Settings</strong>. You can also use <strong>Settings → AI Assistant</strong>.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/ai-assistant/setup.webp" aria-label="Enlarge Screenshot for Open the chat sidebar">
+<img src="images/ai-assistant/setup.webp" loading="lazy" alt="AI Assistant selected in the top bar with an Open AI Settings prompt in the sidebar.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>The chat opens beside the current page. If you see the Ask AI box ready for input, skip ahead to <a href="#chat">your first question</a>.</p></div>
+<nav class="next" aria-label="Continue from Open the chat sidebar"><a class="choice" href="#connection">Set up the connection <span aria-hidden="true">→</span></a><a class="choice" href="#chat">I already have a model <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="connection" aria-labelledby="title-connection">
+
+<p class="overline">Connect a model <span aria-hidden="true">/</span> Step 02</p>
+<h2 tabindex="-1" id="title-connection">Choose a provider and enter your key</h2>
+<p class="before"><strong>Start here</strong> Open <strong>Settings → AI Assistant</strong>.</p>
+<ol class="actions"><li>Choose <strong>Provider</strong>. If it requires a key, enter your provider’s key in <strong>API Key</strong>. Keep keys and passwords out of chat. For a local OpenAI-compatible server, check <strong>Server Address</strong>. It may allow keyless access.</li><li>Click <strong>Load Models</strong> and select a model that supports tool calling, or type its exact identifier in <strong>Model</strong>.</li><li>Read <strong>What is sent</strong> before clicking <strong>Save</strong>. Your provider receives your messages and any file paths, headers and results the assistant retrieves. Image pixels stay on your PC.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/ai-assistant/connection.webp" aria-label="Enlarge Screenshot for Choose a provider and enter your key">
+<img src="images/ai-assistant/connection.webp" loading="lazy" alt="Connection settings with Provider, Model, Load Models and a blank API Key field above the data sharing notice.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>The chat input becomes available. If the model list fails to load, check the selected provider, server address and account access.</p></div>
+<nav class="next" aria-label="Continue from Choose a provider and enter your key"><a class="choice" href="#chat">Ask a question <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="chat" aria-labelledby="title-chat">
+
+<p class="overline">Get help in CAst <span aria-hidden="true">/</span> Step 03</p>
+<h2 tabindex="-1" id="title-chat">Try a starter question</h2>
+<p class="before"><strong>Start here</strong> Open a new chat with a model configured.</p>
+<ol class="actions"><li>Choose <strong>How do I find an asteroid?</strong> or type a question in <strong>Ask AI</strong>.</li><li>Give the assistant a little context. You could ask “How can I use Research Network to process one batch?” or “How do I find an asteroid in my own images?”</li></ol>
+<figure class="capture"><a class="enlarge" href="images/ai-assistant/chat.webp" aria-label="Enlarge Screenshot for Try a starter question">
+<img src="images/ai-assistant/chat.webp" loading="lazy" alt="The CAst Assistant sidebar with starter questions for light curves, asteroid searches and image stacking.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>Selecting a starter places an editable draft in the message box. You can change the question before sending.</p></div>
+<nav class="next" aria-label="Continue from Try a starter question"><a class="choice" href="#draft">Send the question <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="draft" aria-labelledby="title-draft">
+
+<p class="overline">Get help in CAst <span aria-hidden="true">/</span> Step 04</p>
+<h2 tabindex="-1" id="title-draft">Send and follow up</h2>
+<p class="before"><strong>Start here</strong> Check the text at the bottom of the chat.</p>
+<ol class="actions"><li>Press <strong>Enter</strong> to send. <strong>Shift+Enter</strong> inserts a line break. For help using CAst, the assistant searches its built-in guides.</li><li>Ask a follow-up about the step you are on. If the answer is too broad, name the tab and ask which control to use next.</li><li>Use <strong>Stop</strong> or <strong>Esc</strong> to interrupt an answer. Close and reopen the sidebar to continue in the same session. <strong>New Chat</strong> clears the conversation.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/ai-assistant/draft.webp" aria-label="Enlarge Screenshot for Send and follow up">
+<img src="images/ai-assistant/draft.webp" loading="lazy" alt="An editable asteroid question in the chat input above the model and reasoning effort controls.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>Your question appears in the conversation. For a Research Network question, compare the instructions with the illustrated walkthrough below.</p></div>
+<nav class="next" aria-label="Continue from Send and follow up"><a class="choice" href="research-network.html#home">Explore Research Network <span aria-hidden="true">→</span></a><a class="choice" href="#connection">Review connection settings <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article></div></div>
+</main><dialog aria-labelledby="viewer-title"><div class="viewer-head"><strong id="viewer-title">Screenshot</strong>
+<div><button class="scale" type="button" aria-pressed="false">Actual size</button>
+<button class="close-viewer" type="button" autofocus>Close</button></div></div>
+<div class="viewer-image"><img alt=""></div></dialog>
+<footer><div class="wrap foot-inner"><a href="index.html">All tutorials</a><a href="https://www.ogetay.com/citizen-astronomy-cast/">Citizen Astronomy on ogetay.com ↗</a></div></footer>
+</body></html>

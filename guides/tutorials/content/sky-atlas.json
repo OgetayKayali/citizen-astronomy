@@ -13,10 +13,10 @@
           "title": "Open Sky Atlas",
           "requires": "Start CAst. If you are in another workspace, use **Mode → Choose Mode…** to return to the launcher.",
           "actions": [
-            "Under **Explore, Visualize & Process**, click the **Sky Atlas** card (1)."
+            "Under **Explore & Process**, click the **Sky Atlas** card."
           ],
           "check": "The sky replaces the launcher. Stars are drawn as points, while circles mark cataloged objects. You can explore immediately, without opening an image folder.",
-          "image": "launch.webp",
+          "image": "../home/sky-atlas.webp",
           "alt": "Sky Atlas outlined in the launcher row alongside Sky Explorer and HR Diagram.",
           "links": [
             {

@@ -4598,6 +4598,8 @@ class AsteroidDiscoveryWorker(QThread):
         review_candidate_max_deflection_rms_px: float = 1.8,
 
         enable_synthetic_sweep: bool = False,
+        synthetic_sweep_algorithm: str = "deep",
+        synthetic_sweep_backend: str = "auto",
 
         synthetic_sweep_max_motion_px_per_hour: float = 12.0,
 
@@ -4674,6 +4676,8 @@ class AsteroidDiscoveryWorker(QThread):
         self._review_candidate_max_deflection_rms_px = max(self._potential_candidate_max_deflection_rms_px, float(review_candidate_max_deflection_rms_px))
 
         self._enable_synthetic_sweep = bool(enable_synthetic_sweep)
+        self._synthetic_sweep_algorithm = synthetic_sweep_algorithm
+        self._synthetic_sweep_backend = synthetic_sweep_backend
 
         self._synthetic_sweep_max_motion_px_per_hour = max(0.1, float(synthetic_sweep_max_motion_px_per_hour))
 
@@ -4804,6 +4808,8 @@ class AsteroidDiscoveryWorker(QThread):
             review_candidate_max_deflection_rms_px=self._review_candidate_max_deflection_rms_px,
 
             enable_synthetic_sweep=enable_synthetic_sweep,
+            synthetic_sweep_algorithm=self._synthetic_sweep_algorithm,
+            synthetic_sweep_backend=self._synthetic_sweep_backend,
 
             synthetic_sweep_max_motion_px_per_hour=self._synthetic_sweep_max_motion_px_per_hour,
 

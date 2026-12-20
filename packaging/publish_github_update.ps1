@@ -9,6 +9,8 @@ param(
 
     [switch]$FirstVelopackRelease,
 
+    [switch]$FirstChannelRelease,
+
     [switch]$IncludeLegacyBootstrap,
 
     [string]$SignTemplate = $env:CITIZEN_ASTRONOMY_SIGN_TEMPLATE,
@@ -414,6 +416,10 @@ try {
         "--output", $packagedSmokeOutput
     ) -Description "Running packaged startup, format, and About smoke"
 
+    Invoke-NativeCommand -FilePath $pythonPath -ArgumentList @(
+        "scripts\check_packaged_research.py", "--exe", $bundleExe
+    ) -Description "Checking the installed Research Network worker offline"
+
     Invoke-NativeCommand -FilePath $bundleExe -ArgumentList @(
         "--packaged-format-smoke",
         "--packaged-format-smoke-fixtures", $fixturesPath,
@@ -432,7 +438,7 @@ try {
     [IO.File]::WriteAllText($releaseNotesPath, $effectiveNotes + [Environment]::NewLine, $utf8NoBom)
 
     $githubUrl = "https://github.com/$Repository"
-    if (-not $FirstVelopackRelease) {
+    if (-not ($FirstVelopackRelease -or $FirstChannelRelease)) {
         $downloadArguments = @(
             "download", "github",
             "--outputDir", $velopackOutputDirectory,
@@ -488,7 +494,7 @@ try {
             throw "Release asset '$($releaseAsset.Name)' is at or above GitHub's 2 GiB per-file limit."
         }
     }
-    if ((-not $FirstVelopackRelease) -and ($null -eq $currentDeltaPackage)) {
+    if ((-not ($FirstVelopackRelease -or $FirstChannelRelease)) -and ($null -eq $currentDeltaPackage)) {
         throw "Velopack did not produce a delta package from the previous $channel release."
     }
     if ($null -ne $currentDeltaPackage) {

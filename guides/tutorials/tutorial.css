@@ -214,13 +214,16 @@ button { padding: .5rem .65rem; background: #263544; border: 1px solid #8a9aa9; 
 .chooser {padding-block:1.75rem 2.3rem}
 .chooser h2 {font-size:clamp(1.55rem,2.7vw,2.15rem)}
 .course-grid {grid-template-columns:repeat(3,minmax(0,1fr));margin:1rem 0 0}
-#choose .course-grid {grid-template-columns:repeat(2,minmax(0,1fr))}
+@media (min-width:37.01rem) {
+  #home .course-grid {grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+#home .art-ai-assistant {object-fit:contain;background:#101b2a}
 .guide-tile {overflow:hidden;border-radius:7px;border:1px solid var(--line);background:#fffef9;display:flex;flex-direction:column}
 .guide-tile:focus-within,.guide-tile:hover {border-color:var(--teal)}
 .course-card {padding:0;border:0;flex:1}
 .course-card:focus-visible {outline-offset:-4px}
 .card-art {width:100%;height:clamp(120px,12vw,170px);display:block;background:#101a24;object-fit:cover}
-.art-hr-diagram,.art-binary-lab,.art-photometry {object-fit:contain;background:#0e1821}
+.art-hr-diagram,.art-binary-lab,.art-photometry,.art-exoplanet-transit {object-fit:contain;background:#0e1821}
 .card-copy {display:flex;flex-direction:column;flex:1;padding:1rem 1.2rem}
 .course-card h3 {font-size:clamp(1.2rem,1.8vw,1.6rem);margin:.4rem 0 .6rem}
 .course-card p:not(.overline) {font-size:.92rem;margin-bottom:.9rem}
@@ -252,11 +255,21 @@ button { padding: .5rem .65rem; background: #263544; border: 1px solid #8a9aa9; 
   .field {justify-self:stretch;max-width:none}
   .field video {height:105px;aspect-ratio:auto;object-fit:cover}
   .hero nav {column-gap:.7rem}
-  .course-grid,#choose .course-grid {grid-template-columns:1fr}
+  .course-grid {grid-template-columns:1fr}
   .card-art {height:145px}
   .library li {align-items:flex-start;flex-direction:column}
 }
 @media print {.rail {display:none!important}}
+
+.transit {background:var(--night);color:#f4fafc;padding:1rem;border-radius:7px;font-size:.85rem;font-variant-numeric:tabular-nums}
+.transit canvas {display:block;width:100%;height:clamp(280px,32vw,350px);cursor:crosshair;touch-action:pan-y}
+.transit output {display:flex;flex-wrap:wrap;justify-content:space-between;gap:.4rem 1rem}
+.transit b {color:#8ae3d7}
+.transit .model {color:#ffbd78}
+.transit input {display:block;accent-color:#8ae3d7;width:100%;margin:0;height:2rem;cursor:pointer}
+.transit button {background:none;border:1px solid #678091;color:inherit;font:inherit;border-radius:4px;padding:.25rem .7rem;cursor:pointer}
+.transit button:hover {background:#243e50}
+.transit figcaption {display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.4rem}
 
 @media(max-width:37rem) {
   .hero-inner {padding-block:.8rem}

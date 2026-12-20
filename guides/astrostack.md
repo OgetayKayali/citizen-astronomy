@@ -29,7 +29,7 @@ Deep-sky imaging is often judged by the final integrated result, but the path to
 
 ### Step 1: Open the Mode and a Folder
 
-Open **Deep Stack** from the mode picker (the card is in **Explore, Visualize & Process**: "Stack, align, and export cumulative deep-sky animations from solved frames.") or from **Mode > Deep Stack**.
+On Home, choose **Deep Stack** under **Explore & Process**, or use **Mode** → **Deep Stack** from another workspace.
 
 Click **Open** in the toolbar, or choose **File > Open Folder** (`Ctrl+Shift+O`). The folder dialog is titled **Select Deep Stack image folder**.
 

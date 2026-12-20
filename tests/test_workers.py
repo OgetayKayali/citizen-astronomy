@@ -401,14 +401,14 @@ class ImageDisplayPreloadWorkerTest(unittest.TestCase):
             settings=settings,
             assume_aligned=True,
             enable_synthetic_sweep=True,
+            synthetic_sweep_algorithm="fast",
+            synthetic_sweep_backend="auto",
         )
         requested: list[MovingObjectDiscoveryResult] = []
         completed: list[MovingObjectDiscoveryResult] = []
         worker.sweep_confirmation_requested.connect(
             lambda result: (requested.append(result), worker.provide_sweep_confirmation(True))
         )
-        worker.discovery_batch_ready.connect(batches.append)
-
         worker.discovery_completed.connect(completed.append)
 
         with (
@@ -423,6 +423,8 @@ class ImageDisplayPreloadWorkerTest(unittest.TestCase):
         self.assertEqual(discover_mock.call_count, 2)
         self.assertFalse(discover_mock.call_args_list[0].kwargs["enable_synthetic_sweep"])
         self.assertTrue(discover_mock.call_args_list[1].kwargs["enable_synthetic_sweep"])
+        self.assertEqual(discover_mock.call_args_list[1].kwargs["synthetic_sweep_algorithm"], "fast")
+        self.assertEqual(discover_mock.call_args_list[1].kwargs["synthetic_sweep_backend"], "auto")
         self.assertEqual(requested, [residual_result])
         self.assertEqual(completed, [final_result])
 

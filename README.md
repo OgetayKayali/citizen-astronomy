@@ -2,22 +2,26 @@
 
 **There’s science in your images.** Measure an exoplanet transit, time a stellar eclipse, or track a comet with Citizen Astronomy. Use your own exposures or try the [example datasets](https://www.ogetay.com/citizen-astronomy-cast/tutorials/#datasets).
 
-**[↓ Windows](https://github.com/OgetayKayali/citizen-astronomy/releases/latest/download/CitizenAstronomy.CAst-alpha-Setup.exe)** · **[↓ macOS](https://github.com/OgetayKayali/citizen-astronomy/releases/latest/download/CitizenAstronomy-macos-arm64-unsigned.zip)** · **[Tutorials](https://www.ogetay.com/citizen-astronomy-cast/tutorials/)** · **[Join Discord](https://discord.gg/w2XThVpXx6)**
+**[↓ Windows](https://github.com/OgetayKayali/citizen-astronomy/releases/latest/download/CitizenAstronomy.CAst-beta-Setup.exe)** · **[↓ macOS](https://github.com/OgetayKayali/citizen-astronomy/releases/latest/download/CitizenAstronomy-macos-arm64-unsigned.zip)** · **[Tutorials](https://www.ogetay.com/citizen-astronomy-cast/tutorials/)** · **[Join Discord](https://discord.gg/w2XThVpXx6)**
 
-Free desktop app · Alpha · About 2 GB · Windows 10/11 (64-bit) or macOS (Apple silicon)
+Free desktop app · Beta · About 2 GB · Windows 10/11 (64-bit) or macOS (Apple silicon)
 
 <details>
 <summary><strong>Installation and updates</strong></summary>
 
-**Windows** — Open `CitizenAstronomy.CAst-alpha-Setup.exe`. CAst starts after installation. For updates, choose **File → Check for Updates**.
+**Windows** — Open `CitizenAstronomy.CAst-beta-Setup.exe`. Install the beta once to switch from the alpha channel. CAst starts after installation. For updates, choose **File → Check for Updates**.
 
 **macOS** — Unzip the download and drag `Citizen Astronomy.app` into Applications. This build requires an M1 or newer Apple chip. To update, replace the app with the latest copy.
 
-The Mac alpha is unsigned. If you trust the download and macOS blocks the first launch, choose **Done**, then **System Settings → Privacy & Security → Open Anyway**. On older versions, right-click the app and choose **Open**, then **Open** again.
+Both beta downloads are unsigned. If you trust the download and macOS blocks the first launch, choose **Done**, then **System Settings → Privacy & Security → Open Anyway**. On older versions, right-click the app and choose **Open**, then **Open** again.
 
 [All releases](https://github.com/OgetayKayali/citizen-astronomy/releases) · [Version history](version.md) · [macOS build notes](packaging/MACOS_UNSIGNED.md)
 
 </details>
+
+## Contribute to the Research Network
+
+Open **Research Network** on Home, register and wait for approval. Choose a campaign and set how much processing power to share. CAst can search public TESS data for signs of exoplanet transits on the CPU and look for moving objects in ZTF or DECam images. Available campaigns depend on the queue and your hardware. [Read the participation guide](guides/research_network.md).
 
 ## Find exoplanet transits and measure them automatically
 
@@ -146,7 +150,10 @@ Start with **FITS or XISF** frames. For precision photometry, use calibrated, si
 </details>
 
 <details>
-<summary><strong>Mode references and exports</strong></summary>
+<summary><strong>Home, mode references and exports</strong></summary>
+
+- [Research Network](guides/research_network.md) explains how to register, run one batch and check the result.
+- [AI Assistant](guides/ai_assistant.md) walks through model setup and asking for help inside CAst.
 
 - [Differential Photometry](guides/differential_photometry.md) covers comparison stars, periods, light curves, CSV and JSON exports, and AAVSO reports.
 - [Asteroid / Comet Detection](guides/asteroid_comet_detection.md) covers catalog predictions, Discover, synthetic tracking and trajectory plots. [Comet Photometry](guides/comet_photometry.md) walks through measuring the coma of 3I/ATLAS.

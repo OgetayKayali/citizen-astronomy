@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Pack everything needed to build the unsigned macOS CAst app into one Drive-ready zip.
 
@@ -35,6 +35,12 @@ $ZipPath = Join-Path $OutputDir "$KitName.zip"
 
 $RequiredPaths = @(
     "photometry_app",
+    "research_server\batch_compute.py",
+    "research_server\panel_job.py",
+    "research_server\ztf_work.py",
+    "research_server\nea_work.py",
+    "research_server\tess_work.py",
+    "research_server\tess_fits.py",
     "packaging\hooks",
     "packaging\runtime_hooks",
     "packaging\build_macos_unsigned.sh",
@@ -44,6 +50,7 @@ $RequiredPaths = @(
     "packaging\MACOS_UNSIGNED_NOTICE.txt",
     "packaging\fixtures",
     "packaging\public_app_data.txt",
+    "packaging\assistant_guides.txt",
     "assets\citizen_astronomy.ico",
     "assets\mode_launcher",
     "assets\moon_tiles",
@@ -60,6 +67,8 @@ $RequiredPaths = @(
     "version.md"
 )
 
+$RequiredPaths += Get-Content -LiteralPath (Join-Path $RepoRoot "packaging\assistant_guides.txt") |
+    ForEach-Object { "guides\$_" }
 $RequiredPaths += Get-Content -LiteralPath (Join-Path $RepoRoot "packaging\public_app_data.txt") |
     ForEach-Object { "photometry_app\data\$_" }
 
