@@ -65,8 +65,11 @@ This is the final unavoidable full application download for existing users.
 
 Keep the `beta` Velopack ID for beta, release candidate and stable versions.
 GitHub Actions also creates `releases.alpha.json` on each published release.
-It points only to the current full package. An old installation can skip the
-entire beta history without applying a delta built for a different base.
+The compatibility feed prepends `packaging/alpha_migration_notes.md` to the
+latest release notes. Keep this summary in headings and bullet lists so both
+Markdown and HTML can be generated. The feed points only to the current full
+package. An old installation can skip the entire beta history without applying
+a delta built for a different base.
 The app checks at startup and asks the user before downloading. Once the
 update is applied, the same installation follows `releases.beta.json`.
 

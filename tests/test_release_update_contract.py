@@ -131,7 +131,16 @@ class ReleaseUpdateContractTest(unittest.TestCase):
                         FileName=f"{APP_USER_MODEL_ID}-{version}-beta-full.nupkg",
                         Size=1930000000, SHA256="ab" * 32, NotesMarkdown="Release notes")
             feed = {"Assets": [dict(full, Version="0.1.2-beta.2"), dict(full, Type="Delta"), full]}
-            self.assertEqual(migration_feed(feed, version), {"Assets": [full]})
+            result = migration_feed(feed, version)
+            migrated, = result["Assets"]
+            for field in ("PackageId", "FileName", "Size", "SHA256", "Version", "Type"):
+                self.assertEqual(migrated[field], full[field])
+            for section in ("Research Network", "TESS Wave 1", "AI Assistant", "Asteroid / Comet Detection"):
+                self.assertIn(section, migrated["NotesMarkdown"])
+                self.assertIn(section, migrated["NotesHTML"])
+            self.assertTrue(migrated["NotesMarkdown"].endswith("Release notes"))
+            self.assertEqual(full["NotesMarkdown"], "Release notes")
+            self.assertEqual(migration_feed(result, version), result)
             for bad in ([], [full, full], [dict(full, SHA256="")], [dict(full, FileName="other")]):
                 with self.assertRaises(ValueError):
                     migration_feed({"Assets": bad}, version)
