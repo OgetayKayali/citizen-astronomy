@@ -8,7 +8,8 @@ from pathlib import Path
 APP_DISPLAY_NAME = "Citizen Astronomy (CAst)"
 APP_WINDOW_TITLE_NAME = "Citizen Astronomy"
 APP_USER_MODEL_ID = "CitizenAstronomy.CAst"
-APP_VERSION = "0.1.2-beta.2"
+APP_VERSION = "0.1.2-beta.3"
+# Permanent Velopack feed ID, independent of the version’s prerelease label.
 APP_UPDATE_CHANNEL = "beta"
 # Set this to the public "owner/repository" before publishing the first update.
 APP_UPDATE_GITHUB_REPOSITORY = "OgetayKayali/citizen-astronomy"

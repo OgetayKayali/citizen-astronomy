@@ -9,7 +9,7 @@ Free desktop app · Beta · About 2 GB · Windows 10/11 (64-bit) or macOS (Apple
 <details>
 <summary><strong>Installation and updates</strong></summary>
 
-**Windows** — Open `CitizenAstronomy.CAst-beta-Setup.exe`. Install the beta once to switch from the alpha channel. CAst starts after installation. For updates, choose **File → Check for Updates**.
+**Windows** — Open `CitizenAstronomy.CAst-beta-Setup.exe`. CAst checks for updates at startup. Existing Windows users, including alpha users with the built-in updater, can choose **File → Check for Updates** to upgrade in place.
 
 **macOS** — Unzip the download and drag `Citizen Astronomy.app` into Applications. This build requires an M1 or newer Apple chip. To update, replace the app with the latest copy.
 

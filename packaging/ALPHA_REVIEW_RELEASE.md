@@ -1,8 +1,8 @@
-# Citizen Astronomy — Alpha Update Release Guide
+# Citizen Astronomy — Windows Update Release Guide
 
 Citizen Astronomy uses PyInstaller one-folder builds packaged and updated by
 Velopack 1.2. Every release publishes a full package for recovery and, after the
-first Velopack release, a binary delta from the previous alpha. GitHub Releases
+first Velopack release, a binary delta from the previous release. GitHub Releases
 remains the public update source.
 
 ## Prerequisites
@@ -61,9 +61,18 @@ both application directories.
 
 This is the final unavoidable full application download for existing users.
 
+## One Windows feed
+
+Keep the `beta` Velopack ID for beta, release candidate and stable versions.
+GitHub Actions also creates `releases.alpha.json` on each published release.
+It points only to the current full package. An old installation can skip the
+entire beta history without applying a delta built for a different base.
+The app checks at startup and asks the user before downloading. Once the
+update is applied, the same installation follows `releases.beta.json`.
+
 ## Subsequent delta releases
 
-For each later alpha, bump/commit/push the version and run:
+For each later release, bump/commit/push the version and run:
 
 ```powershell
 .\packaging\publish_github_update.ps1 `
@@ -71,11 +80,11 @@ For each later alpha, bump/commit/push the version and run:
   -Notes "Describe the reviewer-visible fixes."
 ```
 
-The script uses `vpk download github` to retrieve the previous alpha package,
+The script uses `vpk download github` to retrieve the previous full package,
 then packages with:
 
 ```text
---channel alpha
+--channel beta
 --runtime win-x64
 --delta BestSize
 --packId CitizenAstronomy.CAst
@@ -86,7 +95,7 @@ It publishes these assets through `vpk upload github`:
 - the one-click Velopack Setup executable;
 - the complete versioned `*-full.nupkg`;
 - the versioned `*-delta.nupkg`;
-- `releases.alpha.json` and Velopack's release metadata.
+- `releases.beta.json` and Velopack's release metadata.
 
 Keep each full/delta pair. Velopack chooses the delta chain only when the
 installed base package matches. It automatically downloads the full package
@@ -109,10 +118,10 @@ Do not use it for reviewer releases.
 ## Runtime update behavior
 
 **File > Check for Updates** creates a Velopack `GithubSource` for the public
-repository with prereleases enabled and the explicit `alpha` channel.
+repository with prereleases enabled and the permanent `beta` channel ID.
 Velopack:
 
-1. compares the installed managed version with `releases.alpha.json`;
+1. compares the installed managed version with `releases.beta.json`;
 2. selects a compatible delta chain or the full fallback;
 3. downloads into its managed package directory;
 4. verifies package hashes while reconstructing the target full package; and
@@ -178,7 +187,7 @@ Successful output is written to
 - [ ] `velopack==1.2.0` and `vpk` 1.2.0 match.
 - [ ] Authenticode signing is configured and timestamped.
 - [ ] PyInstaller, source tests, packaged startup, FITS/XISF, and About smokes pass.
-- [ ] GitHub release is an alpha prerelease with Setup, full, delta, and feed assets.
+- [ ] GitHub release contains Setup, the full package, the delta and both feed filenames pointing to the same full package.
 - [ ] Code-only delta is at most 10% of the full package.
 - [ ] A stale/missing-base installation falls back to the full package.
 - [ ] Corrupt and interrupted downloads leave the installed version working.

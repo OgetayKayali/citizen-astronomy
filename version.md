@@ -2,9 +2,16 @@
 
 Version history for Citizen Astronomy (CAst), newest first. Installer releases and delta updates are published on the [Releases](https://github.com/OgetayKayali/citizen-astronomy/releases) page.
 
-Current app version: **0.1.2-beta.2**
+Current app version: **0.1.2-beta.3**
 
 This log also tracks finished fixes and features staged for the next published update. Group notes by mode (or App/Display). Prefer one short bullet per change—not intermediate debugging steps.
+
+## 0.1.2-beta.3
+
+### Windows updates
+
+- Windows alpha installations with the built-in updater now receive the same releases as beta installations. Accept the update at startup or choose **File → Check for Updates**. The first update from alpha downloads the full package (about 1.93 GB). CAst can use smaller updates after that.
+- The up-to-date message now shows the installed version without a channel label.
 
 ## 0.1.2-beta.2
 

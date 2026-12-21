@@ -1,0 +1,37 @@
+name: Windows alpha compatibility
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  migration:
+    if: startsWith(github.event.release.tag_name, 'v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Point old Windows clients at the current full package
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" -p releases.beta.json -D "$RUNNER_TEMP"
+          python3 scripts/alpha_update_feed.py "$RUNNER_TEMP" "${TAG#v}"
+          alias_path="$RUNNER_TEMP/releases.alpha.json"
+          gh release view "$TAG" --json assets > "$RUNNER_TEMP/assets.json"
+          jq -e --slurpfile feed "$alias_path" '
+            $feed[0].Assets[0] as $full |
+            any(.assets[]; .name == $full.FileName and .state == "uploaded"
+              and .size == $full.Size and .digest == ("sha256:" + ($full.SHA256 | ascii_downcase)))
+          ' "$RUNNER_TEMP/assets.json"
+          if jq -e 'any(.assets[]; .name == "releases.alpha.json")' "$RUNNER_TEMP/assets.json"; then
+            gh release download "$TAG" -p releases.alpha.json -O - | cmp - "$alias_path"
+          else
+            gh release upload "$TAG" "$alias_path"
+          fi

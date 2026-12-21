@@ -192,16 +192,10 @@ if ([string]::IsNullOrWhiteSpace($manifestAssetName) -or
     [IO.Path]::GetFileName($manifestAssetName) -ne $manifestAssetName) {
     throw "APP_UPDATE_MANIFEST_ASSET_NAME must be a plain file name."
 }
-if ($channel -eq "stable") {
-    if (-not [string]::IsNullOrWhiteSpace($prerelease)) {
-        throw "Stable channel version '$Version' must not contain a prerelease identifier."
-    }
-} else {
-    $firstPrereleaseIdentifier = @($prerelease -split "\.")[0]
-    if ([string]::IsNullOrWhiteSpace($prerelease) -or
-        (-not $firstPrereleaseIdentifier.Equals($channel, [StringComparison]::OrdinalIgnoreCase))) {
-        throw "Version '$Version' must start its prerelease identifier with channel '$channel'."
-    }
+# The feed ID belongs to installed copies of CAst. Version suffixes can
+# change from beta to rc or disappear without moving the update feed.
+if ($channel -cne "beta") {
+    throw "Keep APP_UPDATE_CHANNEL at 'beta' for compatibility with installed copies."
 }
 if ([string]::IsNullOrWhiteSpace($configuredRepository)) {
     throw "Set APP_UPDATE_GITHUB_REPOSITORY to the public '$Repository' repository before publishing."
@@ -526,7 +520,7 @@ try {
             "--releaseName", "Citizen Astronomy $Version",
             "--targetCommitish", $commit
         )
-        if ($channel -ne "stable") {
+        if (-not [string]::IsNullOrWhiteSpace($prerelease)) {
             $uploadArguments += @("--pre", "true")
         }
         Invoke-NativeCommand -FilePath $vpkPath -ArgumentList $uploadArguments -Description "Publishing the Velopack GitHub release"
@@ -619,7 +613,7 @@ try {
         "--json", "url",
         "--jq", ".url"
     ) -Description "Reading the published release URL")
-    Write-Host "Published prerelease: $(([string]$releaseUrlLines[0]).Trim())"
+    Write-Host "Published release: $(([string]$releaseUrlLines[0]).Trim())"
 } finally {
     Pop-Location
 }

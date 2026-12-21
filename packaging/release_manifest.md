@@ -9,9 +9,10 @@ Beta packaging audit. Reviewers must not need Python, pip, Qt, astroquery, xisf,
 - **Legacy input:** Inno Setup wraps the first Velopack Setup only for migration from pre-Velopack builds
 - **Unsigned macOS beta:** `Citizen Astronomy.app` + zip from `CitizenAstronomyMacUnsigned.spec` / `packaging/build_macos_unsigned.sh` (no Apple signing/notarization; no Velopack)
 
-For the first beta release, pass `-FirstChannelRelease` to the publisher.
-A new channel starts with a full package and has no prior beta delta.
-Existing alpha clients follow the alpha feed and need the beta installer to switch.
+All Windows versions use the same Velopack channel ID, `beta`, even when the
+version suffix changes. GitHub Actions exposes the current full package through
+`releases.alpha.json` for alpha users. Their next startup check can migrate them
+in place. They then use `releases.beta.json` for ordinary updates and deltas.
 The historical executable filename stays unchanged for installer compatibility.
 
 Run `scripts/check_packaged_research.py --exe <bundle-exe>` for the offline

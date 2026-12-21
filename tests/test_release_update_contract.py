@@ -5,7 +5,8 @@ import re
 import tomllib
 import unittest
 
-from photometry_app.app_metadata import APP_USER_MODEL_ID, APP_VERSION
+from photometry_app.app_metadata import APP_UPDATE_CHANNEL, APP_USER_MODEL_ID, APP_VERSION
+from scripts.alpha_update_feed import migration_feed
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -122,6 +123,21 @@ class ReleaseUpdateContractTest(unittest.TestCase):
         self.assertIn("$githubReleaseAssetLimitBytes = 2GB", source)
         self.assertIn("CITIZEN_ASTRONOMY_SIGN_TEMPLATE", source)
         self.assertIn("CITIZEN_ASTRONOMY_AZURE_SIGN_FILE", source)
+
+    def test_old_clients_get_the_current_full_package_on_every_release(self) -> None:
+        self.assertEqual(APP_UPDATE_CHANNEL, "beta")
+        for version in ("0.1.2-beta.3", "0.1.2-rc.1", "0.1.2"):
+            full = dict(PackageId=APP_USER_MODEL_ID, Version=version, Type="Full",
+                        FileName=f"{APP_USER_MODEL_ID}-{version}-beta-full.nupkg",
+                        Size=1930000000, SHA256="ab" * 32, NotesMarkdown="Release notes")
+            feed = {"Assets": [dict(full, Version="0.1.2-beta.2"), dict(full, Type="Delta"), full]}
+            self.assertEqual(migration_feed(feed, version), {"Assets": [full]})
+            for bad in ([], [full, full], [dict(full, SHA256="")], [dict(full, FileName="other")]):
+                with self.assertRaises(ValueError):
+                    migration_feed({"Assets": bad}, version)
+        publisher = PUBLISHER_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("$firstPrereleaseIdentifier", publisher)
+        self.assertIn('if ($channel -cne "beta")', publisher)
 
     def test_first_release_includes_legacy_schema_v1_bootstrap(self) -> None:
         publisher = PUBLISHER_PATH.read_text(encoding="utf-8")

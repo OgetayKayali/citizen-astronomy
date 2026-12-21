@@ -58850,7 +58850,7 @@ class MainWindow(QMainWindow):
 
                     "No Updates Available",
 
-                    f"Citizen Astronomy {current_version} is up to date on the alpha channel.",
+                    f"Citizen Astronomy {current_version} is up to date.",
 
                 )
 

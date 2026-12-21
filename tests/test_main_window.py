@@ -9720,13 +9720,13 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
             self.window._handle_update_check_completed(
 
-                SimpleNamespace(current_version="0.1.1-alpha.1", available_update=None)
+                SimpleNamespace(current_version="0.1.2-beta.3", available_update=None)
 
             )
 
         self.assertTrue(self.window._check_for_updates_action.isEnabled())
 
-        self.assertIn("up to date", information.call_args.args[2])
+        self.assertEqual("Citizen Astronomy 0.1.2-beta.3 is up to date.", information.call_args.args[2])
 
 
 
