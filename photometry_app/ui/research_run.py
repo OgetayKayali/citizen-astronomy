@@ -10,8 +10,10 @@ from PySide6.QtCore import QDir, QLockFile, QObject, QTimer, Signal
 from photometry_app.core.research_cpu import available_cpus
 from photometry_app.core.research_storage import StorageLimits
 from photometry_app.ui.research_job import (
-    ENGINE, LocalJob, NEA_ENGINE, SUPPORTED_ENGINES, TESS_ENGINE, expand_manifest, protocol, resources_ready,
+    EB_ENGINE, ENGINE, LocalJob, NEA_ENGINE, SUPPORTED_ENGINES, TESS_ENGINE, expand_manifest, protocol, resources_ready,
 )
+
+CLEANUP_PENDING = "Cleanup pending. Check Worker → Advanced → Clear temporary files before starting again."
 
 
 def seconds_left(iso):
@@ -91,7 +93,9 @@ class WorkerRun(QObject):
         self.percent = 0
         self.batch = ""
         body = {"device": self.device, "engine": ENGINE, "science_version": 1, "recovery_version": 1}
-        if NEA_ENGINE and self.campaign_engine == NEA_ENGINE:
+        if EB_ENGINE and self.campaign_engine == EB_ENGINE:
+            body.update(engine=EB_ENGINE, engines=[EB_ENGINE], hardware=["CPU"], eb_version=1)
+        elif NEA_ENGINE and self.campaign_engine == NEA_ENGINE:
             body.update(
                 engine=NEA_ENGINE,
                 engines=list(SUPPORTED_ENGINES),
@@ -117,11 +121,12 @@ class WorkerRun(QObject):
             return
         self.pending = ""
         if error:
-            self._end(error + " Check the worker and history before retrying.")
+            cause = self.reason + "\n" if action == "release" and self.reason else ""
+            self._end(cause + error + " Check the worker and history before retrying.")
             return
         if action == "release":
             if data.get("released") is not True:
-                self._end("Release unconfirmed. Refresh before retrying.")
+                self._end(self.reason + " Release unconfirmed. Refresh before retrying.")
             else:
                 self._end(self.reason + " Unfinished batch returned.")
         elif action == "submit":
@@ -150,7 +155,11 @@ class WorkerRun(QObject):
                 self._end(self.reason or "No batches available right now.")
                 return
             try:
-                if data["campaign_id"] != self.campaign or data.get("science_version", 0) not in (0, 1, 2, 3):
+                version = data.get("science_version", 0)
+                binary = bool(EB_ENGINE and self.campaign_engine == EB_ENGINE)
+                if (data["campaign_id"] != self.campaign or version not in (0, 1, 2, 3, 4)
+                        or (version == 4) != binary
+                        or bool(EB_ENGINE and data.get("engine_version") == EB_ENGINE) != binary):
                     raise ValueError()
                 self.lease = str(UUID(data["id"]))
                 self.batch_started = monotonic()
@@ -189,6 +198,10 @@ class WorkerRun(QObject):
             # the server expire it and wait for an explicit resume.
             if self.job:
                 self.job.stop()
+                if getattr(self.job, "cleanup_pending", False):
+                    self.job = None
+                    self._end(CLEANUP_PENDING)
+                    return True
                 self.job = None
             self.lease = self.batch = ""
             self.due = self.percent = 0
@@ -225,6 +238,9 @@ class WorkerRun(QObject):
             self.changed.emit()
 
     def _submit(self, report):
+        if getattr(self.job, "cleanup_pending", False):
+            # Submit the completed batch, but don't accumulate another download.
+            self.reason = CLEANUP_PENDING
         self.job = None
         self.pausing = self.held = False
         if not self._expired():
@@ -238,6 +254,8 @@ class WorkerRun(QObject):
         self.pausing = self.held = False
         if self.job:
             self.job.stop()
+            if getattr(self.job, "cleanup_pending", False):
+                self.reason += " " + CLEANUP_PENDING
             self.job = None
         if self.pending:
             # A claim in flight must be returned. A submitted summary cannot be recalled.
@@ -246,7 +264,7 @@ class WorkerRun(QObject):
         elif self.lease:
             self._send("release", "Returning unfinished batch", id=self.lease)
         else:
-            self._end(reason)
+            self._end(self.reason)
 
     def _end(self, message):
         self.timer.stop()

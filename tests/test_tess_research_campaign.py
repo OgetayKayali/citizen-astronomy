@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -332,9 +333,144 @@ class TestTessProtocolAndDashboard(unittest.TestCase):
         status, _ = ui.dispatch(dict(action="enqueue", id="cid", engine=tess_work.TESS_ENGINE, batches=batches), auth)
         self.assertEqual(status, 200)
         self.assertEqual(len(rpc.call_args[0][0]["units"]), 35)
+        status, _ = ui.dispatch(dict(action="append", id="cid", engine=tess_work.EB_ENGINE, batches=batches), auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(rpc.call_args[0][0]["units"]), 35)
+        self.assertNotIn("local_note", rpc.call_args[0][0]["units"][0])
+        status, _ = ui.dispatch(dict(action="enqueue", id="cid", engine=tess_work.EB_ENGINE,
+                                     batches=[dict(batches[0],kind="tess_followup")]), auth)
+        self.assertEqual(status, 400)
 
 
 class TestTessDifferentialPhotometryPipeline(unittest.TestCase):
+    def test_binary_survey_independent_cpu_runs_and_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cube = root / "tess-s0056-2-3-cube.fits"
+            unit, _, truth = _build_synthetic_tess_cube(cube, n_cadences=1200)
+            fetch = tess_pipeline.fetch_tess_tile
+
+            def local(manifest, **kwargs):
+                return fetch(manifest, **dict(kwargs, source_url=str(cube)))
+
+            runs = []
+            with patch.object(tess_pipeline, "fetch_tess_tile", side_effect=local) as download:
+                for member in range(2):
+                    lease = dict(id=str(uuid4()), manifest=unit, science_version=4,
+                                 engine_version=tess_work.EB_ENGINE)
+                    folder = root / str(member)
+                    stages = []
+                    report = batch_compute.compute(lease, output=folder, scratch=tmp,
+                                                   checkpoint=lambda s, p: stages.append(p))
+                    self.assertTrue(stages and all(0 <= p < 100 for p in stages))
+                    self.assertEqual(batch_compute.compute(lease, output=folder), report)
+                    dest = folder / lease["id"]
+                    evidence = json.loads((dest / "evidence.json").read_text(encoding="utf8"))
+                    for fit in evidence["result"]["candidates"]:
+                        self.assertTrue((dest / fit["evidence"]).is_file())
+                    self.assertEqual(report["science"]["assignment"], lease["id"])
+                    self.assertNotIn("evidence", json.dumps(report))
+                    eb = next(h for h in report["science"]["candidates"] if h["tic_id"] == truth["eb_tic"])
+                    self.assertAlmostEqual(eb["period_days"], 2.35, delta=.01)
+                    self.assertIsNotNone(eb["secondary"])
+                    runs.append(dict(id=lease["id"], account_id=member, report=report))
+                self.assertEqual(download.call_count, 2)
+            if SERVER_TESTS:
+                self.assertEqual(orchestrator.compare_eb(runs, 2)[0], "reproduced")
+            with self.assertRaises(ValueError):
+                batch_compute.compute(dict(lease, science_version=3), output=folder)
+
+    def test_mac_diagnostic_tile_starts_without_asteroid_photometry_dependencies(self):
+        # Start a clean interpreter so imports cached by other tests cannot hide
+        # an accidental dependency. Cancel before making any archive request.
+        script = (ROOT / "scripts/diagnose_tess_macos.sh").read_text(encoding="utf8")
+        request = json.loads(script.split("<<'REQUEST'\n")[1].split("\nREQUEST")[0])
+        self.assertEqual(tess_work.expand_tess(request["lease"]["manifest"])["id"],
+                         "tess_s0055_c4_d1_x0500_y0636")
+        code = """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+sys.modules['photutils.aperture'] = None
+def offline(event, args):
+    if event == 'socket.connect':
+        raise AssertionError('Unexpected network access')
+sys.addaudithook(offline)
+from photometry_app.core import research_storage
+research_storage.RESULTS = Path.cwd() / 'results'
+from research_server import panel_job
+sys.exit(panel_job.run(sys.stdin, sys.stdout))
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            proc = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(ROOT)],
+                                  cwd=scratch, input=json.dumps(request) + "\ngo\n", text=True,
+                                  capture_output=True, timeout=40)
+        events = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertEqual([event.get("stage") or event.get("error") for event in events],
+                         ["Preparing analysis", "Reading TESS cube metadata", "EOFError"], proc.stderr)
+
+    def test_short_tess_read_retries_and_refuses_an_unbounded_response(self):
+        from unittest.mock import MagicMock
+        from research_server.tess_fits import ArchiveResponseError
+
+        session = MagicMock()
+        response = session.get.return_value.__enter__.return_value
+        response.status_code = 206
+        response.headers = {"Content-Range": "bytes 0-3/8"}
+        response.raw.read.side_effect = [b"ab", b"abcd"]
+        reader = tess_pipeline._ByteRangeReader("https://example.invalid/tile", session=session)
+        with patch("research_server.tess_fits.time.sleep"):
+            self.assertEqual(reader.read_range(0, 4), b"abcd")
+        self.assertEqual(session.get.call_count, 2)
+        response.status_code = 200
+        response.raw.read.reset_mock()
+        with self.assertRaises(ArchiveResponseError) as failed:
+            reader.read_range(4, 4)
+        self.assertEqual(failed.exception.status, 200)
+        response.raw.read.assert_not_called()
+
+    def test_parallel_tile_rows_count_inflight_bytes_before_downloading(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import MagicMock
+        from photometry_app.core.research_storage import GB, StorageLimits, TemporaryLimitReached
+
+        started, release = threading.Event(), threading.Event()
+        session = MagicMock()
+        response = session.get.return_value.__enter__.return_value
+        response.status_code = 206
+        response.headers = {"Content-Range": "bytes 0-3/8"}
+
+        def read(length):
+            started.set()
+            release.wait(5)
+            return b"data"
+
+        response.raw.read.side_effect = read
+        limits = StorageLimits(temporary=1)
+        reader = tess_pipeline._ByteRangeReader(
+            "https://example.invalid/tile", session=session,
+            before_write=lambda used, pending: limits.check_write(ROOT, GB - 4 + used, pending),
+        )
+        with patch("shutil.disk_usage") as disk, ThreadPoolExecutor(max_workers=1) as pool:
+            disk.return_value.free = 4 * GB
+            first = pool.submit(reader.read_range, 0, 4)
+            try:
+                self.assertTrue(started.wait(5))
+                with self.assertRaises(TemporaryLimitReached):
+                    reader.read_range(4, 4)
+            finally:
+                release.set()
+            self.assertEqual(first.result(), b"data")
+            session.get.assert_called_once()
+
+    def test_tile_rejects_more_cadences_than_a_report_can_contain(self):
+        manifest = dict(url="https://example.invalid/tile", x0=0, x1=64, y0=0, y1=64,
+                        sector=1, camera=1, ccd=1)
+        header = dict(BITPIX=-32, NAXIS=4, NAXIS1=2, NAXIS2=50_001, NAXIS3=64, NAXIS4=64)
+        with patch.object(tess_pipeline, "_read_header_at", side_effect=[({}, 0, b""), (header, 0, b"")]):
+            with self.assertRaisesRegex(ValueError, "cadence dimensions"):
+                tess_pipeline.fetch_tess_tile(manifest)
+
     def test_true_differential_photometry_over_http_range_recovers_planet_and_rejects_false_positives(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -371,6 +507,7 @@ class TestTessDifferentialPhotometryPipeline(unittest.TestCase):
 
             # Confirm Range requests served ONLY the 32x32 tile (significantly smaller than full 44x44 cube)
             self.assertGreater(srv.range_requests, 20)
+            self.assertEqual(stages[-2:], [("Saving local evidence", 96), ("Preparing TESS report", 97)])
             self.assertEqual(tess_work.validate_tess_report(rep1, len(unit["stars"])), rep1)
             self.assertEqual(rep1["science"]["tile_sha256"], rep2["science"]["tile_sha256"])
 
@@ -378,22 +515,42 @@ class TestTessDifferentialPhotometryPipeline(unittest.TestCase):
             # 1. Real planet recovered cleanly with accurate period, depth, small centroid shift & quality=True
             self.assertIn(truth["planet_tic"], cands)
             pc = cands[truth["planet_tic"]]
-            # A brightening or an unstable denominator in rejected detections
-            # must not block the other measurements in a Wave 1 report.
-            bad = [dict(pc, id=f"tess-{n}", quality=False, aperture_depth_ratio=ratio)
-                   for n, ratio in [(101, -0.105), (102, 87096.366)]]
-            local = dict(rep1["science"], candidates=[pc, *bad])
-            filtered = batch_compute.tess_report(local)
-            self.assertEqual(filtered["science"]["candidates"], [pc])
-            self.assertEqual(filtered["shuffled"], rep1["shuffled"])
-            self.assertEqual(len(local["candidates"]), 3)
-            with self.assertRaises(ValueError):
-                batch_compute.tess_report(dict(local, candidates=[dict(bad[0], quality=True)]))
             self.assertTrue(pc["quality"], f"Planet unexpectedly failed vetting: {pc['vetting_flags']}")
             self.assertEqual(pc["kind"], "periodic")
             self.assertAlmostEqual(pc["period_days"], truth["planet_period"], delta=0.05)
             self.assertLess(pc["centroid_offset_arcsec"], 8.0)
             self.assertGreater(pc["red_snr"], 8.0)
+
+            # Sector 55 had an already rejected event with a normal aperture
+            # ratio but extreme depth and SNR. Keep it only in local evidence.
+            rejected = dict(pc, id="tess-105", quality=False, vetting_flags=["stellar_companion_radius"])
+            extreme = dict(rejected, id="tess-104", depth_ppm=136725560544.4, red_snr=1262600.41,
+                           odd_even_sigma=97427.17, inv_snr=91962.34, aperture_depth_ratio=1.0)
+            bad = [dict(rejected, id=f"tess-{n}", aperture_depth_ratio=ratio)
+                   for n, ratio in [(101, -0.105), (102, 87096.366)]]
+            bad.extend([dict(rejected, id="tess-103", red_noise_ppm=1_000_001.0), extreme])
+            local = dict(rep1["science"], candidates=[pc, *bad, rejected])
+            original = json.loads(json.dumps(local))
+            retry = dict(lease, id=str(uuid4()))
+            with patch.object(tess_pipeline, "analyse_tess_tile", return_value=local):
+                filtered = batch_compute.compute(retry, output=tmp_path / "retry", scratch=tmp)
+            saved = tmp_path / "retry" / retry["id"]
+            self.assertEqual(json.loads((saved / "evidence.json").read_bytes())["result"], original)
+            self.assertEqual(json.loads((saved / "submission.json").read_bytes())["report"], filtered)
+            self.assertEqual(filtered["science"]["candidates"], [pc, rejected])
+            self.assertEqual((filtered["tracks"], filtered["unmatched"]), (2, 1))
+            self.assertEqual(filtered["sample"], rep1["sample"][:1])
+            self.assertEqual(filtered["coverage"], rep1["coverage"])
+            self.assertEqual(filtered["shuffled"], rep1["shuffled"])
+            for outlier in bad:
+                with self.subTest(candidate=outlier["id"]), self.assertRaises(ValueError):
+                    batch_compute.tess_report(dict(local, candidates=[dict(outlier, quality=True)]))
+            with self.assertRaises(ValueError):
+                tess_work.validate_tess_report(dict(filtered, tracks=len(local["candidates"]), science=local))
+            for invalid in (dict(extreme, id="broken"), dict(extreme, inv_snr="invalid"),
+                            dict(extreme, centroid_sigma=math.nan)):
+                with self.assertRaises(ValueError):
+                    batch_compute.tess_report(dict(local, candidates=[invalid]))
 
             # 2. Off-target blended EB must be rejected (either undetected on target or flagged quality=False)
             if truth["blend_tic"] in cands:

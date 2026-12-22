@@ -88,6 +88,24 @@ class LoadControls(QWidget):
         self.boost.setChecked(self.read("boost", "0") == "1" and os.name == "nt")
         self.boost.setVisible(os.name == "nt")
         box.addWidget(self.boost)
+        box.addWidget(_label("Download folder", "campaignTitle"))
+        location = QHBoxLayout()
+        location.setSpacing(6)
+        self.folder_path = QLineEdit()
+        self.folder_path.setReadOnly(True)
+        self.folder_path.setAccessibleName("Download folder")
+        self.browse_folder = _button("Browse…", self._browse_folder)
+        self.browse_folder.setAccessibleName("Browse for a download folder")
+        self.default_folder = _button("Use default", lambda: self._choose_folder(""), "segment")
+        location.addWidget(self.folder_path, 1)
+        location.addWidget(self.browse_folder)
+        location.addWidget(self.default_folder)
+        box.addLayout(location)
+        self.folder_warning = _label("", "negative")
+        self.folder_warning.hide()
+        box.addWidget(self.folder_warning)
+        self.storage_summary = _label("")
+        box.addWidget(self.storage_summary)
         self.options = QFrame()
         self.options.setObjectName("campaign")
         self.options.hide()
@@ -118,21 +136,7 @@ class LoadControls(QWidget):
         grid.addWidget(_label("Windows priorities apply to the worker while you use this PC. "
                               "GPU priority applies only to GPU work. Idle boost uses normal priority. "
                               "Optional stop limits apply to this run."), 4, 0, 1, 3)
-        grid.addWidget(_label("Download folder", "campaignTitle"), 5, 0, 1, 3)
-        location = QHBoxLayout()
-        location.setSpacing(6)
-        self.folder_path = QLineEdit()
-        self.folder_path.setReadOnly(True)
-        self.folder_path.setAccessibleName("Download folder")
-        self.browse_folder = _button("Browse…", self._browse_folder)
-        self.default_folder = _button("Use default", lambda: self._choose_folder(""), "segment")
-        location.addWidget(self.folder_path, 1)
-        location.addWidget(self.browse_folder)
-        location.addWidget(self.default_folder)
-        grid.addLayout(location, 6, 0, 1, 3)
-        self.folder_warning = _label("", "negative")
-        self.folder_warning.hide()
-        grid.addWidget(self.folder_warning, 7, 0, 1, 3)
+        grid.addWidget(_label("Storage limits", "campaignTitle"), 5, 0, 1, 3)
         defaults = StorageLimits()
         self.space_limits = {}
         for col, (key, title) in enumerate((("temporary", "Temporary space per batch"),
@@ -140,30 +144,30 @@ class LoadControls(QWidget):
                                             ("results", "Saved results limit"))):
             spin = number(title, 1, 1000, self.integer(key + "_gb", getattr(defaults, key)), " GB")
             self.space_limits[key] = spin
-            grid.addWidget(_label(title), 8, col)
-            grid.addWidget(spin, 9, col)
+            grid.addWidget(_label(title), 6, col)
+            grid.addWidget(spin, 7, col)
             spin.valueChanged.connect(self._save_storage)
         self._save_storage()
-        grid.addWidget(_label("Changes apply to the next batch. CAst removes images after each batch "
-                              "and checks for interrupted downloads at startup. When saved results reach "
-                              "the limit, CAst finishes the current batch and stops before new downloads."), 10, 0, 1, 3)
-        grid.addWidget(_label("Disk usage on this PC", "campaignTitle"), 11, 0, 1, 3)
+        grid.addWidget(_label("Total downloads can exceed temporary space. CAst removes images after each "
+                              "batch and checks for interrupted downloads at startup. When saved results reach "
+                              "the limit, CAst finishes the current batch and stops before new downloads."), 8, 0, 1, 3)
+        grid.addWidget(_label("Disk usage on this PC", "campaignTitle"), 9, 0, 1, 3)
         self._scan = None
         self.disk_usage = _label("Checking disk usage…")
         self.disk_usage.setToolTip(f"Saved results are in {RESULTS}")
-        grid.addWidget(self.disk_usage, 12, 0, 1, 3)
+        grid.addWidget(self.disk_usage, 10, 0, 1, 3)
         actions = QHBoxLayout()
         self.refresh_disk = _button("Refresh usage", self._scan_storage, "segment")
         self.clear_temp = _button("Clear temporary files", lambda: self._scan_storage(True))
         actions.addWidget(self.refresh_disk)
         actions.addWidget(self.clear_temp)
         actions.addStretch()
-        grid.addLayout(actions, 13, 0, 1, 3)
-        grid.addWidget(_label("Clears interrupted CAst downloads across folders. Active and paused "
-                              "batches, saved results and other files are kept."), 14, 0, 1, 3)
+        grid.addLayout(actions, 11, 0, 1, 3)
+        grid.addWidget(_label("Clears interrupted downloads and unfinished analysis files. Active and paused "
+                              "batches, saved results and other files are kept."), 12, 0, 1, 3)
         self.cleanup_status = _label("")
         self.cleanup_status.hide()
-        grid.addWidget(self.cleanup_status, 15, 0, 1, 3)
+        grid.addWidget(self.cleanup_status, 13, 0, 1, 3)
         self.advanced.toggled.connect(lambda opened: opened and self._scan_storage())
         self.run.download_folder = self.read("download_folder", "")
         self._show_folder()
@@ -210,6 +214,11 @@ class LoadControls(QWidget):
     def _save_storage(self):
         values = {key: spin.value() for key, spin in self.space_limits.items()}
         self.run.storage = StorageLimits(**values)
+        limits = self.run.storage
+        self.storage_summary.setText(
+            f"Allow {limits.temporary + limits.reserve} GB free for {limits.temporary} GB of temporary "
+            f"images and a {limits.reserve} GB reserve. Folder and storage changes apply to the next batch."
+        )
         for key, value in values.items():
             self.save(key + "_gb", value)
 

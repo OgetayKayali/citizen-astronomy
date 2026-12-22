@@ -2,9 +2,18 @@
 
 Version history for Citizen Astronomy (CAst), newest first. Installer releases and delta updates are published on the [Releases](https://github.com/OgetayKayali/citizen-astronomy/releases) page.
 
-Current app version: **0.1.2-beta.3**
+Current app version: **0.1.2-beta.4**
 
 This log also tracks finished fixes and features staged for the next published update. Group notes by mode (or App/Display). Prefer one short bullet per change—not intermediate debugging steps.
+
+## 0.1.2-beta.4
+
+### Research Network
+
+- Join the Binary Star Survey to search NASA TESS images for recurring eclipses on a CPU. Two members can independently check a tile. Each valid submission earns the campaign rate, including searches with no detections.
+- Choose where to store temporary downloads, see maximum image sizes before joining and clean up interrupted work while keeping completed evidence.
+- Fix TESS submissions blocked by extreme measurements in rejected signals and show which processing step failed.
+- Include the missing Photutils aperture modules in packaged builds.
 
 ## 0.1.2-beta.3
 

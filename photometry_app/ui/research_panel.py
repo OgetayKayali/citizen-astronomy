@@ -8,7 +8,7 @@ from datetime import datetime
 from time import monotonic
 from uuid import UUID
 
-from PySide6.QtCore import QEvent, QPointF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPen, QRadialGradient
 from PySide6.QtWidgets import (
     QBoxLayout, QButtonGroup, QCheckBox, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
@@ -25,8 +25,9 @@ from photometry_app.ui.research_connection import ResearchConnection
 from photometry_app.ui.research_controls import LoadControls, WorkerTray
 from photometry_app.ui.research_login import member_vault
 from photometry_app.ui.research_overview import ResearchOverview
-from photometry_app.ui.research_language import observations, report_summary, stage_text
+from photometry_app.ui.research_language import observations, report_summary, research_finding, stage_text
 from photometry_app.ui.research_run import WorkerRun, seconds_left
+from photometry_app.ui.research_storage import cleanup_on_startup
 from photometry_app.ui.research_job import ENGINE, SUPPORTED_ENGINES, WORKER_UNAVAILABLE
 
 
@@ -43,6 +44,7 @@ QLabel#positive {color: #88e8d0; font-size: 13px;}
 QLabel#negative {color: #ffb5a3; font-size: 13px;}
 QLabel#joined {color: #8cebd5; font-weight: 600; font-size: 12px;}
 QFrame#campaign {background: #1b2a3e; border: 1px solid #31455d; border-radius: 10px;}
+QFrame#campaign:focus {border-color: #80ded8;}
 QLabel#number {font-size: 18px; font-weight: 600; color: #f3f8ff;}
 QLabel#hardware {font-size: 12px; font-weight: 600; background: #153e44; color: #8cebd5; border-radius: 6px; padding: 5px 9px;}
 QLabel#amber {font-size: 13px; color: #ffd294;}
@@ -519,7 +521,7 @@ class ResearchNetworkPanel(QDialog):
 
     def _load_hint(self):
         self.campaign_hint.setText(
-            "Join & start registers this PC if needed and downloads telescope images. "
+            "Choose a download folder in Worker. Join & start registers this PC if needed and starts downloading. "
             + self.worker.run_plan()
         )
         self.policy_hint.setText(f"{self.worker.load.mode} load   ·   Change worker settings")
@@ -943,7 +945,7 @@ class ResearchNetworkPanel(QDialog):
                 credit = (f"{totals['earned']:,} RC earned   ·   {totals['pending']:,} RC pending   ·   "
                           if totals else "")
                 self.stamp.setText(f"{credit}Updated {datetime.now():%H:%M:%S}")
-                self.stamp.setToolTip("Credits are awarded on approval. Refresh to check now. "
+                self.stamp.setToolTip("Research credits reflect your computing work. Refresh to check now. "
                                       "My research and Rankings update every 15 seconds while active.")
                 self._refresh_timer.start()
                 self._loaded = True
@@ -1051,12 +1053,44 @@ class ResearchNetworkPanel(QDialog):
             if lease == self.worker.selected_lease() and not self.run.active:
                 self._send("return", id=lease["id"])
 
+    def _research_highlight(self, entries):
+        # Feature the latest lead. Each other finding stays with its own report.
+        for row, entry in enumerate(entries):
+            message = research_finding(entry)
+            if message:
+                break
+        else:
+            row = next((i for i, e in enumerate(entries)
+                        if e.get("earned") and e.get("verdict") != "rejected"), None)
+            if row is None:
+                return None
+            entry = entries[row]
+            message = (f"Your computer earned {entry['earned']:,} RC for this search",
+                       "Your work helps the team track which observations have been checked. "
+                       "You earn the same credit even when a search finds nothing.")
+        card = QFrame()
+        card.setObjectName("highlight")
+        box = QVBoxLayout(card)
+        box.setContentsMargins(16, 14, 16, 14)
+        box.setSpacing(6)
+        line = QHBoxLayout()
+        line.addWidget(_label("RESEARCH HIGHLIGHT", "eyebrow"), 1)
+        view = _button("View report", None)
+        line.addWidget(view)
+        box.addLayout(line)
+        box.addWidget(_label(message[0], "heading"))
+        box.addWidget(_label(message[1], "bodyText"))
+        box.addWidget(_label(entry["title"] + "   ·   " + observations(entry["batch_key"])))
+        self.history_list.addWidget(card)
+        return row, view
+
     def _history(self, entries):
         while self.history_list.count():
             item = self.history_list.takeAt(0).widget()
             if item:
                 item.hide()
                 item.deleteLater()
+        spotlight = self._research_highlight(entries)
         if self._snapshot:
             self.history_list.addWidget(personal_summary(self._snapshot))
         if entries:
@@ -1064,13 +1098,13 @@ class ResearchNetworkPanel(QDialog):
             pending = sum(e["verdict"] == "pending" for e in entries)
             self.history_list.addWidget(_label(
                 f"{len(entries)} recent submission{'s' if len(entries) != 1 else ''}   ·   "
-                f"{accepted} accepted   ·   {pending} pending review"))
+                f"{accepted} accepted   ·   {pending} awaiting review"))
             self.history_list.addWidget(_label(
-                "Your latest 100 reports across all devices. You earn credit for an approved search, even "
-                "if it finds nothing. An object with no catalog match still needs more observations."))
+                "Your latest 100 reports across all devices. Research credits track your computing work. "
+                "Scientific checks can continue after you earn credit."))
         elif not self._snapshot or not self._snapshot["totals"]["reports"]:
             self.history_list.addWidget(_label("No submissions yet. Your reports will appear here after the server receives them."))
-        for item in entries:
+        for row, item in enumerate(entries):
             card = QFrame()
             card.setObjectName("campaign")
             layout = QVBoxLayout(card)
@@ -1078,7 +1112,7 @@ class ResearchNetworkPanel(QDialog):
             layout.setSpacing(4)
             line = QHBoxLayout()
             line.addWidget(_label(item["title"], "campaignTitle"), 1)
-            verdict = {"pending": "Pending checks", "accepted": "Accepted", "rejected": "Rejected"}[item["verdict"]]
+            verdict = {"pending": "Under review", "accepted": "Accepted", "rejected": "Requeued"}[item["verdict"]]
             line.addWidget(_label(verdict, "joined" if verdict == "Accepted" else "subtle", wrap=False))
             layout.addLayout(line)
             if "run_rc" in item:
@@ -1096,6 +1130,10 @@ class ResearchNetworkPanel(QDialog):
             date = _label(observations(item["batch_key"]), "bodyText")
             date.setToolTip(item["batch_key"])
             layout.addWidget(date)
+            finding = research_finding(item)
+            if finding:
+                layout.addWidget(_label(finding[0], "joined"))
+                layout.addWidget(_label(finding[1], "bodyText"))
             layout.addWidget(_label(report_summary(item)))
             layout.addWidget(_label(f"Submitted {stamp:%d %b %Y · %H:%M}   ·   {item['label']}"))
             if item.get("analysis"):
@@ -1107,6 +1145,12 @@ class ResearchNetworkPanel(QDialog):
                          "failed": "The server could not finish checking this report"}.get(item["analysis"], "Waiting")
                 layout.addWidget(_label(label, "joined" if item["analysis"] == "reproduced" else "subtle"))
             self.history_list.addWidget(card)
+            if spotlight and row == spotlight[0]:
+                card.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+                def show_report(checked=False, target=card):
+                    self.history_page.ensureWidgetVisible(target)
+                    target.setFocus()
+                spotlight[1].clicked.connect(show_report)
         self.history_list.addStretch()
 
     @staticmethod
@@ -1284,6 +1328,7 @@ class WorkerPage(QWidget):
         box.setContentsMargins(14, 12, 14, 12)
         box.setSpacing(8)
         self.status = _label("", "campaignTitle")
+        self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.active_campaign = _label("", "joined")
         top = QHBoxLayout()
         top.addWidget(self.status, 1)
@@ -1404,6 +1449,9 @@ class WorkerPage(QWidget):
             self.register_and_start.emit(self.campaign.currentData())
             return
         self.remember(self.device.currentData())
+        if self.load.store is not None:
+            # A removable drive may have reappeared since startup.
+            QThreadPool.globalInstance().start(cleanup_on_startup)
         cid = self.campaign.currentData()
         self.run.start(cid, self.device.currentData(),
                        self.batch_limit.value(), self.run.policy[0], self.minutes.value(),

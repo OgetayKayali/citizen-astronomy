@@ -303,6 +303,31 @@ class TestResearchPanel(unittest.TestCase):
         self.assertTrue(p.refresh.isVisible())
         self.assertIn("No campaigns",p.results.findChild(QLabel).text())
 
+    def test_binary_survey_offers_cpu_worker(self):
+        self.login(dict(campaign("Binary Star Survey"), engine_version="cast-tess-eb-v1"))
+        card, = self.visible_cards()
+        description = " ".join(label.text() for label in card.findChildren(QLabel))
+        self.assertIn("binary stars", description)
+        self.assertIn("1.71 GB", description)
+        self.assertNotIn("asteroids", description)
+        self.assertNotIn("exoplanets", description)
+        self.assertTrue(any("start" in b.text().lower() and b.isEnabled() for b in card.findChildren(QPushButton)))
+
+    def test_campaigns_show_image_sizes_and_point_to_worker_before_joining(self):
+        self.login(dict(campaign("ZTF"), archive_mode="both"),
+                   dict(campaign("TESS"), engine_version="cast-tess-diff-v1"),
+                   dict(campaign("NEA"), engine_version="cast-nea-track-v1", archive_mode="both"))
+        ztf, tess, nea = [" ".join(label.text() for label in card.findChildren(QLabel))
+                          for card in self.visible_cards()]
+        self.assertIn("1.92 GB per batch", ztf)
+        self.assertIn("6.2 GB", ztf)
+        self.assertIn("1.71 GB per batch", tess)
+        self.assertIn("1.92 GB per batch", nea)
+        self.assertNotIn("6.2 GB", nea)
+        self.assertIn("download folder", self.panel.campaign_hint.text())
+        self.panel.policy_hint.click()
+        self.assertTrue(self.panel.worker.load.browse_folder.isVisible())
+
     def test_overview_matches_home_and_preserves_orbit_without_widening_controls(self):
         p = self.panel
         p.enable_navigation()
@@ -409,6 +434,47 @@ class TestResearchPanel(unittest.TestCase):
         self.connection.response.emit("leave",dict(id=paused["id"],joined=False))
         self.assertEqual(len(self.visible_cards()),1)
         self.assertFalse(any(op in ("devices","claim","submit") for op,_ in self.connection.calls))
+
+    def test_research_highlight_and_credit_are_independent(self):
+        self.login()
+        p = self.panel
+        p.tabs.setCurrentWidget(p.history_page)
+        run = dict(title="Night survey", batch_key="ztf_20190209_000519_zr_c10_q2",
+                   received_at="2026-12-20T00:00:00Z", label="Desktop", verdict="pending",
+                   analysis="single", earned=100, run_rc=100, tracks=1, unmatched=1)
+
+        def render(rows):
+            p._history(rows)
+            self.app.processEvents()
+            self.app.processEvents()  # Let the scroll area resize to the new cards.
+            return "\n".join(w.text() for w in p.history.findChildren(QLabel) if w.isVisible())
+
+        text = render([run] * 10 + [dict(run, finding="asteroid")])
+        self.assertIn("asteroid candidate", text)
+        self.assertIn("+100 RC earned", text)
+        self.assertIn("Under review", text)
+        view = next(b for b in p.history.findChildren(QPushButton) if b.text() == "View report")
+        view.click()
+        self.assertGreater(p.history_page.verticalScrollBar().value(), 0)
+        for change in ({}, {"analysis": "held", "finding": "asteroid"},
+                       {"analysis": "provisional", "finding": "asteroid"},
+                       {"verdict": "rejected", "finding": "asteroid"}):
+            text = render([dict(run, **change)])
+            self.assertNotIn("asteroid candidate", text)
+            self.assertIn("+100 RC earned", text)
+        text = render([dict(run, tracks=0, unmatched=0)])
+        self.assertIn("No moving paths", text)
+        self.assertIn("same credit", text)
+        text = render([dict(run, finding="motion")])
+        self.assertIn("possible moving object", text)
+        self.assertNotIn("asteroid candidate", text)
+        text = render([dict(run, engine_version="cast-tess-v1", coverage=65,
+                            finding="transit_repeat", analysis="reproduced")])
+        self.assertIn("65 stars", text)
+        self.assertIn("dips in starlight", text)
+        self.assertNotIn("moving", text)
+        self.assertNotIn("planet", text)
+        self.assertNotIn("HIGHLIGHT", render([]))
 
     def test_credit_refresh_on_tab_activation_and_timer(self):
         self.login()

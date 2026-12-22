@@ -60,8 +60,58 @@ def stage_text(stage):
     return _STAGES.get(stage, stage)
 
 
+def _tess_report(item):
+    # Older servers sent only the batch key.
+    return ((item.get("engine_version") or "").startswith("cast-tess-")
+            or item.get("batch_key", "").startswith(("tess_", "tessfup_")))
+
+
+def research_finding(item):
+    """Only present server-vetted leads. Counts alone include artifacts."""
+    if item.get("verdict") == "rejected" or item.get("analysis") not in ("single", "reproduced"):
+        return None
+    finding = item.get("finding")
+    if finding == "followup":
+        if _tess_report(item):
+            return ("Your computer found another dip in starlight",
+                    "The signal appeared in another set of TESS observations. Its cause still needs checking.")
+        return ("Your computer helped trace a moving object",
+                "Follow-up images support the predicted path. The team can now check the orbit.")
+    if _tess_report(item):
+        if finding == "transit_repeat":
+            return ("Your search helped link dips in starlight",
+                    "TESS recorded dips in more than one observing sector. More checks are needed to tell what caused them.")
+        if finding == "transit":
+            return ("Your computer spotted a possible transit",
+                    "A star dimmed in the TESS images you analyzed. The team still needs to check what caused the dip.")
+    elif finding == "asteroid":
+        return ("Your computer helped identify an asteroid candidate",
+                "Images from different nights show a similar path. Catalog checks found no match. "
+                "More observations will help identify the object.")
+    elif finding == "motion":
+        return ("Your computer spotted a possible moving object",
+                "The signal has no catalog match so far. Observations from another night would help check the path.")
+    return None
+
+
 def report_summary(item):
     count, unknown = item["tracks"], item["unmatched"]
+    if item.get("engine_version") == "cast-tess-eb-v1":
+        stars = item.get("coverage", 0)
+        if not stars:
+            return "No usable stars in this tile. Coverage needs review."
+        if not count:
+            return f"Searched {stars:,} star{'s' if stars != 1 else ''} for eclipses. No candidates found."
+        return (f"Searched {stars:,} star{'s' if stars != 1 else ''} for eclipses. "
+                f"Flagged {unknown:,} of {count:,} possible binaries for review.")
+    if _tess_report(item):
+        stars = item.get("coverage")
+        measured = (f"Your computer measured the brightness of {stars:,} star{'s' if stars != 1 else ''}. "
+                    if stars else "")
+        if not count:
+            return measured + "No transit signals were detected."
+        return measured + (f"Initial checks flagged {unknown:,} of {count:,} possible "
+                           f"dip{'s' if count != 1 else ''} for further study.")
     if not count:
         return "No moving paths were detected in these images."
     found = f"Found {count:,} possible path{'s' if count != 1 else ''} across the images."

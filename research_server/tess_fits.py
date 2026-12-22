@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+from threading import Lock
 import time
 from typing import Callable
 
@@ -34,6 +35,16 @@ def _parse_header(raw: bytes) -> fits.Header:
     return fits.Header.fromstring(raw.decode("ascii", errors="replace"))
 
 
+class ArchiveResponseError(ValueError):
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f"Cube archive returned HTTP {status}")
+
+
+class ArchiveRangeError(ValueError):
+    pass
+
+
 class _ByteRangeReader:
     """Uniform byte-range reader over HTTPS S3 cubes or local FITS files."""
 
@@ -42,20 +53,24 @@ class _ByteRangeReader:
         self.is_http = self.source.startswith(("https://", "http://"))
         self._session = session
         self._before_write = before_write
-        self._downloaded = 0
+        self._reserved = 0
+        self._budget_lock = Lock()
 
     def read_range(self, start: int, length: int) -> bytes:
         if length <= 0:
             return b""
         if self._before_write is not None:
-            self._before_write(self._downloaded, length)
+            # Concurrent tile rows must count in-flight ranges against the same
+            # batch limit. Keep the network reads themselves parallel.
+            with self._budget_lock:
+                self._before_write(self._reserved, length)
+                self._reserved += length
         if not self.is_http:
             with open(self.source, "rb") as fh:
                 fh.seek(start)
                 data = fh.read(length)
             if len(data) != length:
                 raise ValueError(f"Short read from local cube ({len(data)} < {length})")
-            self._downloaded += len(data)
             return data
         import requests
         sess = self._session or requests
@@ -72,16 +87,18 @@ class _ByteRangeReader:
                 ) as resp:
                     if resp.status_code == 206:
                         if not resp.headers.get("Content-Range", "").startswith(f"bytes {start}-{end}/"):
-                            raise ValueError("Unexpected byte range in TESS response")
+                            raise ArchiveRangeError("Unexpected byte range in TESS response")
                         data = resp.raw.read(length + 1)
                         if len(data) != length:
-                            raise ValueError(f"Unexpected range length ({len(data)} != {length})")
-                        self._downloaded += len(data)
+                            if len(data) < length and attempt < 3:
+                                time.sleep(0.5 * (2 ** attempt))
+                                continue
+                            raise ArchiveRangeError(f"Unexpected range length ({len(data)} != {length})")
                         return data
                     if resp.status_code in (429, 500, 502, 503, 504) and attempt < 3:
                         time.sleep(0.5 * (2 ** attempt))
                         continue
-                    raise ValueError(f"Cube archive returned HTTP {resp.status_code}")
+                    raise ArchiveResponseError(resp.status_code)
             except Exception as exc:
                 last_exc = exc
                 if attempt < 3 and not isinstance(exc, ValueError):
@@ -130,7 +147,11 @@ def _wcs_from_row_or_header(row, names: set[str], hdu1_hdr: fits.Header) -> WCS:
             order_key = f"{prefix}_ORDER"
             if order_key in names:
                 order = int(row[order_key])
-                if 1 <= order <= 5:
+                # Early TESS cubes (including sector 1) use ninth-order
+                # distortion. Dropping the polynomial misplaces whole cutouts.
+                if order > 9:
+                    raise ValueError(f"Unsupported TESS {prefix} SIP order {order}")
+                if 1 <= order <= 9:
                     hdr[order_key] = order
                     for p in range(order + 1):
                         for q in range(order + 1 - p):

@@ -90,6 +90,8 @@ jobs:
           "_tmp_macos_unsigned_dist/Citizen Astronomy.app/Contents/MacOS/CitizenAstronomy" \
             --packaged-format-smoke \
             --packaged-format-smoke-fixtures packaging/fixtures
+          .venv/bin/python scripts/check_packaged_research.py \
+            --exe "_tmp_macos_unsigned_dist/Citizen Astronomy.app/Contents/MacOS/CitizenAstronomy"
 
       - name: Attach zip to release
         run: |

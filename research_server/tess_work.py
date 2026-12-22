@@ -1,10 +1,13 @@
-"""Deterministic TESS FFI tile manifests and science v3 report validation (stdlib only)."""
+"""TESS FFI manifests and v3 transit and v4 binary report validation (stdlib only)."""
 from __future__ import annotations
 
+import json
 import math
 import re
 
 TESS_ENGINE = "cast-tess-diff-v1"
+EB_ENGINE = "cast-tess-eb-v1"
+TESS_SURVEYS = (TESS_ENGINE, EB_ENGINE)
 TESS_FOLLOWUP = "cast-tess-followup-v1"
 TESS_ENGINES = (TESS_ENGINE, TESS_FOLLOWUP)
 STPUBDATA = "https://stpubdata.s3.amazonaws.com/tess/public/mast/"
@@ -19,10 +22,17 @@ TESS_CAND_ID = re.compile(r"^tess-[0-9]{3}$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
-def _number(value, low: float, high: float) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= high:
+def _finite_number(value) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ValueError("Invalid numeric value")
     return float(value)
+
+
+def _number(value, low: float, high: float) -> float:
+    value = _finite_number(value)
+    if not low <= value <= high:
+        raise ValueError("Invalid numeric value")
+    return value
 
 
 def _whole(value, low: int, high: int) -> int:
@@ -225,14 +235,194 @@ def compact_tess(batch: dict) -> dict:
     return unit
 
 
-def _validate_tess_candidate(cand: dict) -> dict:
+# Binary Star Survey v4 uses the TESS tile transport but its own science payload.
+# This module also loads in the stdlib-only desktop bridge and server.
+EB_VERSION = 4
+EB_EVENT = ("t0_bjd", "duration_hours", "depth_ppm", "snr", "events")
+EB_ALIAS_FLAGS = {"reject": "period_alias", "review": "alias_review", "insufficient": "alias_check_insufficient"}
+EB_LOCATIONS = ("target", "neighbor", "confused", "inconsistent", "unmatched", "unavailable")
+EB_OTHER_STATUSES = ("single_train", "ambiguous_half_period", "sinusoidal")
+EB_FIT_FLAGS = {
+    "shared_eclipse_times", "unresolved_blend", "no_differential_check", "fit_at_bound",
+} | {
+    name + "_" + flag
+    for name in ("primary", "secondary")
+    for flag in ("centroid_unavailable", "off_target", "uncertain_position", "local_minimum_unverified",
+                 "aperture_check", "trend_sensitive", "depth_out_of_range")
+}
+
+
+def _eb_fields(obj, fields):
+    if not isinstance(obj, dict) or set(obj) != set(fields):
+        raise ValueError("Unexpected binary report fields")
+
+
+def _eb_summary(science, stars):
+    sample = []
+    for hit in science["candidates"]:
+        if hit["shortlist"]:
+            star = stars[hit["tic_id"]]
+            primary = hit["primary"]
+            sample.append([star["ra"], star["dec"], primary["depth_ppm"], primary["snr"]])
+    return dict(tracks=len(science["candidates"]), unmatched=len(sample),
+                coverage=science["targets_searched"], shuffled=0, sample=sample[:10])
+
+
+def eb_report(result, unit, assignment):
+    """Keep the full fit and light curves local. Send evidence for all hypotheses."""
+    if result["period_search"] != "vetted_v4" or result["alias_policy"] != "repeat_v2":
+        raise ValueError("Expected vetted binary search")
+    science = {k: result[k] for k in ("engine", "id", "sector", "camera", "ccd", "tile_sha256",
+                                      "n_cadences_good", "targets_owned", "targets_searched")}
+    science.update(version=EB_VERSION, assignment=str(assignment), skipped_tics=sorted(result["skipped_tics"]),
+                   candidates=[])
+    for fit in sorted(result["candidates"], key=lambda h: h["tic_id"]):
+        location = fit["localization"]
+        hit = dict(tic_id=fit["tic_id"], period_days=fit["period_days"], status=fit["status"],
+                   alias=fit["alias_check"]["decision"], location=location["status"],
+                   source_tic=location["source_tic"], flags=sorted(set(fit["flags"])))
+        for name in ("primary", "secondary"):
+            event = fit[name]
+            hit[name] = {k: event[k] for k in EB_EVENT} if event else None
+            # Keep pathological fits in the audit, never promote them as physical depths.
+            if event and event["depth_ppm"] > 1_000_000:
+                hit["flags"].append(name + "_depth_out_of_range")
+        hit["flags"].sort()
+        hit["shortlist"] = bool(fit["shortlist"] and not hit["flags"])
+        science["candidates"].append(hit)
+    stars = {s["tic_id"]: s for s in expand_tess(unit)["stars"]}
+    report = dict(science=science, **_eb_summary(science, stars))
+    return validate_eb_report(report, unit, assignment)
+
+
+def _check_eb_hit(hit, catalog, available, cadences):
+    _eb_fields(hit, ("tic_id", "period_days", "status", "alias", "location", "source_tic",
+                     "flags", "shortlist", "primary", "secondary"))
+    tic = _whole(hit["tic_id"], 1, 999_999_999_999)
+    if tic not in available:
+        raise ValueError("Repeated, skipped or unowned TIC")
+    available.remove(tic)
+    period = _number(hit["period_days"], .1, 12.)
+    status, alias, location = hit["status"], hit["alias"], hit["location"]
+    if (status not in ("paired", *EB_OTHER_STATUSES)
+            or alias not in ("pass", *EB_ALIAS_FLAGS) or location not in EB_LOCATIONS):
+        raise ValueError("Unknown binary classification")
+    source = hit["source_tic"]
+    if location in ("target", "neighbor"):
+        if (_whole(source, 1, 999_999_999_999) not in catalog or
+                (source == tic) != (location == "target")):
+            raise ValueError("Inconsistent eclipse source")
+    elif source is not None:
+        raise ValueError("Unresolved source must be empty")
+    flags = hit["flags"]
+    if (not isinstance(flags, list) or len(flags) > 32
+            or any(not isinstance(f, str) for f in flags)
+            or flags != sorted(set(flags))):
+        raise ValueError("Invalid binary flags")
+    required = set()
+    if status != "paired":
+        required.add(status)
+    if alias != "pass":
+        required.add(EB_ALIAS_FLAGS[alias])
+    if location != "target":
+        required.add("source_" + location)
+    if catalog[tic]["contam"] > .45:
+        required.add("crowded")
+    if set(flags) - EB_FIT_FLAGS != required:
+        raise ValueError("Inconsistent binary vetting flags")
+    first, second = hit["primary"], hit["secondary"]
+    if (status == "paired" and second is None) or (status == "single_train" and second is not None):
+        raise ValueError("Inconsistent eclipse pair")
+    for name, event in (("primary", first), ("secondary", second)):
+        if name == "secondary" and event is None:
+            continue
+        _eb_fields(event, EB_EVENT)
+        _number(event["t0_bjd"], 2_450_000, 2_500_000)
+        _number(event["duration_hours"], .00001, period * 12)
+        _number(event["snr"], 5, 1e15)
+        _whole(event["events"], 2, cadences // 2)
+        depth = _number(event["depth_ppm"], 1e-12, 1e12)
+        if (depth > 1_000_000) != (name + "_depth_out_of_range" in flags):
+            raise ValueError("Inconsistent depth flag")
+    # The pipeline labels the deeper eclipse primary, even if its S/N is lower.
+    if first["snr"] < 8 and (not second or second["snr"] < 8):
+        raise ValueError("No significant eclipse train")
+    if second:
+        if second["depth_ppm"] > first["depth_ppm"]:
+            raise ValueError("Eclipses out of depth order")
+        separation = abs(math.remainder(second["t0_bjd"] - first["t0_bjd"], period))
+        if separation * 24 < .5 * (first["duration_hours"] + second["duration_hours"]):
+            raise ValueError("Overlapping eclipse centers")
+    if hit["shortlist"] is not (not flags):
+        raise ValueError("Inconsistent binary shortlist")
+
+
+def validate_eb_report(data, unit, assignment):
+    """Bind an untrusted v4 payload to the stored lease and recompute its summary."""
+    if not isinstance(unit, dict) or is_tess_followup(unit) or assignment is None:
+        raise ValueError("Missing binary survey lease")
+    batch = expand_tess(unit)
+    _eb_fields(data, ("tracks", "unmatched", "coverage", "shuffled", "sample", "science"))
+    s = data["science"]
+    _eb_fields(s, ("version", "assignment", "engine", "id", "sector", "camera", "ccd", "tile_sha256",
+                   "n_cadences_good", "targets_owned", "targets_searched", "skipped_tics", "candidates"))
+    if (s["engine"] != EB_ENGINE or s["assignment"] != str(assignment) or s["id"] != batch["id"]
+            or not isinstance(s["tile_sha256"], str) or not SHA256.fullmatch(s["tile_sha256"])):
+        raise ValueError("Wrong binary survey assignment or tile")
+    _whole(s["version"], EB_VERSION, EB_VERSION)
+    for key in ("sector", "camera", "ccd"):
+        _whole(s[key], batch[key], batch[key])
+    catalog = {star["tic_id"]: star for star in batch["stars"]}
+    owned = {tic for tic, star in catalog.items() if star["own"]}
+    cadences = _whole(s["n_cadences_good"], 25, 50_000)
+    _whole(s["targets_owned"], len(owned), len(owned))
+    searched = _whole(s["targets_searched"], 0, len(owned))
+    skipped = s["skipped_tics"]
+    if not isinstance(skipped, list) or len(skipped) != len(owned) - searched:
+        raise ValueError("Inconsistent binary coverage")
+    for tic in skipped:
+        if _whole(tic, 1, 999_999_999_999) not in owned:
+            raise ValueError("Invalid skipped TIC")
+        owned.remove(tic)
+    if not isinstance(s["candidates"], list) or len(s["candidates"]) > searched:
+        raise ValueError("Invalid binary candidate list")
+    for hit in s["candidates"]:
+        _check_eb_hit(hit, catalog, owned, cadences)
+    summary = _eb_summary(s, catalog)
+    for key in ("coverage", "tracks", "unmatched", "shuffled"):
+        _whole(data[key], summary[key], summary[key])
+    if data["sample"] != summary["sample"] or any(type(v) not in (int, float)
+                                               for row in data["sample"] for v in row):
+        raise ValueError("Invalid binary review sample")
+    if len(json.dumps(data, allow_nan=False)) > 900_000:
+        raise ValueError("Binary report too large")
+    return data
+
+
+_TESS_SIGNAL_LIMITS = {
+    "depth_ppm": (10.0, 900000.0),
+    "red_snr": (0.0, 10000.0),
+    "red_noise_ppm": (0.0, 1_000_000.0),
+    "odd_even_sigma": (0.0, 1000.0),
+    "secondary_sigma": (0.0, 1000.0),
+    "centroid_offset_arcsec": (0.0, 500.0),
+    "centroid_sigma": (0.0, 1000.0),
+    "aperture_depth_ratio": (0.0, 100.0),
+    "inv_snr": (0.0, 10000.0),
+    "asymmetry": (0.0, 10000.0),
+    "rp_over_rs": (0.0, 2.0),
+    "impact_b": (0.0, 2.0),
+    "rp_rearth": (0.0, 5000.0),
+    "rp_rjup": (0.0, 500.0),
+}
+
+
+def tess_candidate_in_range(cand: dict) -> bool:
+    """Return False only for finite signal outliers. Malformed records still raise."""
     expected = {
         "id", "tic_id", "ra_deg", "dec_deg", "tmag", "r_star_rsun", "teff_k", "contam",
-        "kind", "period_days", "t0_bjd", "duration_hours", "depth_ppm", "red_snr",
-        "n_transits", "n_comp", "red_noise_ppm", "odd_even_sigma", "secondary_sigma",
-        "centroid_offset_arcsec", "centroid_sigma", "aperture_depth_ratio", "near_gap",
-        "inv_snr", "asymmetry", "rp_over_rs", "impact_b", "rp_rearth", "rp_rjup",
-        "fit_ok", "quality", "vetting_flags",
+        "kind", "period_days", "t0_bjd", "duration_hours", "n_transits", "n_comp",
+        "near_gap", "fit_ok", "quality", "vetting_flags", *_TESS_SIGNAL_LIMITS,
     }
     if not isinstance(cand, dict) or set(cand) != expected:
         raise ValueError("Invalid TESS candidate schema")
@@ -254,28 +444,18 @@ def _validate_tess_candidate(cand: dict) -> dict:
         raise ValueError("Single-transit candidate must have period 0")
     _number(cand["t0_bjd"], 2457000.0, 2480000.0)
     _number(cand["duration_hours"], 0.2, 48.0)
-    _number(cand["depth_ppm"], 10.0, 900000.0)
-    _number(cand["red_snr"], 0.0, 10000.0)
     _whole(cand["n_transits"], 1, 500)
     _whole(cand["n_comp"], 0, 500)
-    _number(cand["red_noise_ppm"], 0.0, 1_000_000.0)
-    _number(cand["odd_even_sigma"], 0.0, 1000.0)
-    _number(cand["secondary_sigma"], 0.0, 1000.0)
-    _number(cand["centroid_offset_arcsec"], 0.0, 500.0)
-    _number(cand["centroid_sigma"], 0.0, 1000.0)
-    _number(cand["aperture_depth_ratio"], 0.0, 100.0)
     if type(cand["near_gap"]) is not bool or type(cand["fit_ok"]) is not bool or type(cand["quality"]) is not bool:
         raise ValueError("Invalid TESS candidate boolean flag")
-    _number(cand["inv_snr"], 0.0, 10000.0)
-    _number(cand["asymmetry"], 0.0, 10000.0)
-    _number(cand["rp_over_rs"], 0.0, 2.0)
-    _number(cand["impact_b"], 0.0, 2.0)
-    _number(cand["rp_rearth"], 0.0, 5000.0)
-    _number(cand["rp_rjup"], 0.0, 500.0)
     flags = cand["vetting_flags"]
     if not isinstance(flags, list) or len(flags) > 8 or any(not isinstance(f, str) or len(f) > 48 for f in flags):
         raise ValueError("Invalid TESS vetting flags")
-    return cand
+    in_range = True
+    for field, (low, high) in _TESS_SIGNAL_LIMITS.items():
+        if not low <= _finite_number(cand[field]) <= high:
+            in_range = False
+    return in_range
 
 
 def validate_tess_report(report: dict, expected_stars: int | None = None, *, followup: bool = False) -> dict:
@@ -338,7 +518,8 @@ def validate_tess_report(report: dict, expected_stars: int | None = None, *, fol
     seen_ids: set[str] = set()
     quality_n = 0
     for c in cands:
-        _validate_tess_candidate(c)
+        if not tess_candidate_in_range(c):
+            raise ValueError("TESS candidate measurement outside report limits")
         if c["id"] in seen_ids:
             raise ValueError("Duplicate TESS candidate ID")
         seen_ids.add(c["id"])

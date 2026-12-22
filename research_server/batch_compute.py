@@ -5,17 +5,19 @@ from pathlib import Path
 import tempfile
 from uuid import UUID
 
-from photometry_app.core.research_storage import RESULTS as OUTPUT
+from photometry_app.core.research_storage import RESULTS as OUTPUT, prepare_results
 if __package__:
     from .ztf_work import ENGINE, RECOVERY, validate_report
     from .nea_work import (NEA_ENGINE, NEA_FOLLOWUP, TESS_ENGINE, TESS_FOLLOWUP, expand_any, is_nea_followup,
                            is_nea_manifest, validate_any_report, validate_nea_report)
-    from .tess_work import is_tess_followup, is_tess_manifest, validate_tess_report
+    from .tess_work import (EB_ENGINE, EB_VERSION, eb_report, is_tess_followup, is_tess_manifest,
+                            tess_candidate_in_range, validate_tess_report)
 else:
     from ztf_work import ENGINE, RECOVERY, validate_report
     from nea_work import (NEA_ENGINE, NEA_FOLLOWUP, TESS_ENGINE, TESS_FOLLOWUP, expand_any, is_nea_followup,
                           is_nea_manifest, validate_any_report, validate_nea_report)
-    from tess_work import is_tess_followup, is_tess_manifest, validate_tess_report
+    from tess_work import (EB_ENGINE, EB_VERSION, eb_report, is_tess_followup, is_tess_manifest,
+                           tess_candidate_in_range, validate_tess_report)
 
 
 def summary(result):
@@ -143,11 +145,10 @@ def nea_report(result, hashes, *, followup=False):
 
 
 def tess_report(result, *, followup=False):
-    # A noisy wide aperture may brighten or have a nearly zero reference
-    # depth. Leave these rejected signals in evidence.json without sending
-    # unrepresentable ratios or changing the measured depth to fit the wire.
+    # Noisy light curves can produce extreme depths, SNRs or aperture ratios.
+    # Keep rejected outliers in evidence.json. Every passing signal must validate.
     cands = [c for c in result["candidates"]
-             if c["quality"] or 0.0 <= c["aperture_depth_ratio"] <= 100.0]
+             if c["quality"] is not False or tess_candidate_in_range(c)]
     quality = [
         [float(c["ra_deg"]), float(c["dec_deg"]), float(c["depth_ppm"]), float(c["red_snr"])]
         for c in cands if c["quality"]
@@ -183,7 +184,7 @@ def tess_report(result, *, followup=False):
 
 def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None, gpu_pace=None):
     import requests
-    from photometry_app.core import research_ztf as search, research_images as store
+    from photometry_app.core import research_images as store
 
     class Archive(requests.Session):
         def get(self, url, **kwargs):
@@ -196,18 +197,22 @@ def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None
     assignment = str(UUID(lease["id"]))
     unit = lease["manifest"]
     engine = lease.get("engine_version")
-    tess = engine in (TESS_ENGINE, TESS_FOLLOWUP) or is_tess_manifest(unit)
+    binary = engine == EB_ENGINE
+    if binary != (lease.get("science_version") == EB_VERSION):
+        raise ValueError("Incompatible binary survey lease")
+    tess = binary or engine in (TESS_ENGINE, TESS_FOLLOWUP) or is_tess_manifest(unit)
     tess_fup = engine == TESS_FOLLOWUP or is_tess_followup(unit)
     nea = (not tess) and (engine in (NEA_ENGINE, NEA_FOLLOWUP) or is_nea_manifest(unit))
     nea_fup = (not tess) and (engine == NEA_FOLLOWUP or is_nea_followup(unit))
     recovery = (not tess) and (not nea) and ("station" in unit)
     resolved_engine = (
+        EB_ENGINE if binary else
         (TESS_FOLLOWUP if tess_fup else TESS_ENGINE) if tess else
         (NEA_FOLLOWUP if nea_fup else NEA_ENGINE) if nea else
         (RECOVERY if recovery else ENGINE)
     )
     batch = expand_any(unit, resolved_engine)
-    science = lease.get("science_version") in (1, 2, 3)
+    science = lease.get("science_version") in (1, 2, 3, EB_VERSION)
     fingerprint = hashlib.sha256(json.dumps(unit,sort_keys=True).encode()).hexdigest()
     destination = output / assignment
     saved = destination / "submission.json"
@@ -216,11 +221,12 @@ def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None
         cache = json.loads(saved.read_text(encoding="utf8"))
         if cache["fingerprint"] != fingerprint:
             raise ValueError("Local assignment differs from server manifest")
-        return validate_any_report(cache["report"], expected_n, engine=resolved_engine, science=science)
+        return validate_any_report(cache["report"], expected_n, engine=resolved_engine, science=science,
+                                   unit=unit, assignment=assignment)
     output.mkdir(parents=True, exist_ok=True)
     if storage:
         storage.check_results(output)
-    destination.mkdir(parents=True,exist_ok=True)
+    incomplete = prepare_results(destination, scratch)
     print("Local evidence folder",destination)
     paths, hashes = [], {}
     with tempfile.TemporaryDirectory(prefix="cast-fields-", dir=scratch) as temp, Archive() as session:
@@ -236,7 +242,17 @@ def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None
             from photometry_app.core.research_cpu import frame_workers
             with requests.Session() as s3_session:
                 s3_session.headers["User-Agent"] = session.headers["User-Agent"]
-                if tess_fup:
+                if binary:
+                    from photometry_app.core import eb_pipeline
+                    result = eb_pipeline.analyse_eb_tile(
+                        batch, destination / "candidates", session=s3_session, before_write=guard,
+                        checkpoint=checkpoint, frame_workers=frame_workers if checkpoint else None,
+                        period_search="vetted",
+                    )
+                    # Keep light curves in the desktop cleanup protocol's candidate directory.
+                    for hit in result["candidates"]:
+                        hit["evidence"] = "candidates/" + hit["evidence"]
+                elif tess_fup:
                     result = tess_pipeline.analyse_tess_followup(
                         batch, destination, session=s3_session, before_write=guard,
                         checkpoint=checkpoint, frame_workers=frame_workers if checkpoint else None,
@@ -289,16 +305,27 @@ def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None
                     checkpoint("Checking motion in independent exposure sets",55)
                 result=follow.analyse(batch,paths,destination)
             else:
+                # TESS requires no asteroid detection or Photutils extensions.
+                from photometry_app.core import research_ztf as search
                 from photometry_app.core.research_cpu import frame_workers
                 result = search.analyse(batch,destination,paths,benchmark=False,threshold=3.7,limit=1600,
                                         checkpoint=checkpoint, frame_workers=frame_workers if checkpoint else None)
     if checkpoint:
         checkpoint("Saving local evidence", 96)
-    store.write_json(destination/"evidence.json",dict(engine=resolved_engine,manifest=unit,sha256=hashes,result=result))
-    report = (tess_report(result, followup=tess_fup) if tess else
+    store.write_json(destination / "evidence.json",
+                     dict(engine=resolved_engine, manifest=unit, sha256=hashes, result=result), storage=storage)
+    if checkpoint and tess and not binary:
+        checkpoint("Preparing TESS report", 97)
+    report = (eb_report(result, unit, assignment) if binary else
+              tess_report(result, followup=tess_fup) if tess else
               nea_report(result, list(hashes.values()), followup=nea_fup) if nea else
               recovery_report(result,list(hashes.values())) if recovery else
               scientific_report(result, list(hashes.values())) if science
               else validate_report(summary(result),len(paths)))
-    store.write_json(saved,dict(fingerprint=fingerprint,report=report))
+    store.write_json(saved, dict(fingerprint=fingerprint, report=report), storage=storage)
+    if incomplete:
+        try:
+            incomplete.unlink()
+        except OSError:
+            pass  # The parent retries cleanup and keeps committed evidence.
     return report

@@ -1,14 +1,15 @@
 """Track individual worker scratch directories, including on removable drives."""
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import re
 import shutil
 import stat
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from PySide6.QtCore import QLockFile, QObject, QStandardPaths, Signal
 
-from photometry_app.core.research_storage import RESULTS, is_link, results_size
+from photometry_app.core.research_storage import INCOMPLETE, RESULTS, is_link, results_size
 
 MARKER = ".cast-batch"
 
@@ -32,20 +33,27 @@ def _lock(path):
 
 class Scratch:
     """Publish a receipt only after the private directory and owner lock exist."""
-    def __init__(self, root):
+    def __init__(self, root, assignment=None):
         token = uuid4().hex
         self.folder = Path(root).resolve(strict=True) / ("cast-research-" + token)
+        receipt = str(self.folder)
+        if assignment is not None:
+            receipt = json.dumps({"folder": receipt, "assignment": str(UUID(assignment))})
         self.record = registry() / (token + ".path")
         self.record.parent.mkdir(parents=True, exist_ok=True)
         self.owner = _lock(self.record.with_suffix(".lock"))
         if not self.owner:
             raise OSError("Cannot reserve batch directory")
         self.folder.mkdir(mode=0o700)
+        created_record = False
         try:
             (self.folder / MARKER).write_text(token, encoding="ascii")
             with self.record.open("x", encoding="utf8") as handle:
-                handle.write(str(self.folder))
+                created_record = True
+                handle.write(receipt)
         except OSError:
+            if created_record:
+                self.record.unlink(missing_ok=True)
             (self.folder / MARKER).unlink(missing_ok=True)
             self.folder.rmdir()
             raise
@@ -54,9 +62,11 @@ class Scratch:
         return str(self.folder)
 
     def remove(self):
-        self.owner.unlock()
-        # If a file is locked or the drive went offline, retain the receipt for retry.
-        inspect_batch(self.record, Usage(), clear=True)
+        # Reuse our lock until cleanup finishes. Creating new locks may be
+        # impossible on a full drive. A failed cleanup leaves a receipt for retry.
+        usage = Usage()
+        inspect_batch(self.record, usage, clear=True, owner=self.owner)
+        return not (usage.busy or usage.skipped)
 
 
 @dataclass
@@ -81,7 +91,7 @@ def _contents(folder):
     for entry in folder.iterdir():
         if entry.name == MARKER:
             continue
-        if entry.name == "policy.json":
+        if re.fullmatch(r"policy\.json(?:\.[A-Za-z0-9]{6})?", entry.name):
             files.append(entry)
         elif re.fullmatch(r"cast-fields-[a-z0-9_]{8}", entry.name):
             _ordinary(entry, directory=True)
@@ -95,24 +105,94 @@ def _contents(folder):
     return files, dirs, sum(_ordinary(path) for path in files)
 
 
-def inspect_batch(record, usage, *, clear):
-    owner = child = None
+def _clean_results(assignment, token):
+    """Only discard known worker artifacts from an uncommitted, matching assignment."""
+    folder = RESULTS / assignment
+    marker = folder / INCOMPLETE
+    try:
+        _ordinary(RESULTS, directory=True)
+        _ordinary(folder, directory=True)
+        size = _ordinary(marker)
+    except FileNotFoundError:
+        return 0
+    if size != 32 or marker.read_text(encoding="ascii") != token:
+        raise OSError("Cannot verify result ownership")
+    # An atomic evidence write is the commit point, even if submission failed.
+    saved = any((folder / name).exists() for name in ("evidence.json", "submission.json"))
+    files, dirs = [], []
+    for entry in folder.iterdir():
+        if entry == marker:
+            continue
+        if re.fullmatch(r"(?:evidence|submission)\.part|skybot(?:_nea)?\.json\.tmp", entry.name):
+            files.append(entry)
+        elif saved:
+            continue
+        elif re.fullmatch(r"skybot(?:_nea)?\.json\.gz|split-stack\.png|deep-\d+\.png|nea_\d+\.(?:npz|png)", entry.name):
+            files.append(entry)
+        elif entry.name == "candidates":
+            _ordinary(entry, directory=True)
+            dirs.append(entry)
+            for path in entry.iterdir():
+                if not re.fullmatch(r"tic_\d+\.npz", path.name):
+                    raise OSError("Unknown candidate file")
+                files.append(path)
+        else:
+            raise OSError("Unknown result file")
+    cleared = sum(_ordinary(path) for path in files)
+    for path in files:
+        path.unlink()
+    for path in dirs:
+        path.rmdir()
+    marker.unlink()
+    if not saved:
+        folder.rmdir()
+    return cleared
+
+
+def inspect_batch(record, usage, *, clear, owner=None):
+    child = None
     try:
         if not re.fullmatch("[a-f0-9]{32}", record.stem) or _ordinary(record) > 32768:
             raise OSError("Invalid receipt")
+        can_clear = False
         if clear:
-            owner = _lock(record.with_suffix(".lock"))
+            child_path = record.with_suffix(".child.lock")
+            # Only the original owner knows its process has exited. Scans
+            # always need both locks, as does a batch with a child lock file.
+            finished = owner is not None and owner.isLocked()
+            if not finished:
+                owner = _lock(record.with_suffix(".lock"))
             if owner:
-                child = _lock(record.with_suffix(".child.lock"))
-        folder = Path(record.read_text(encoding="utf8"))
+                if finished and not child_path.exists():
+                    can_clear = True
+                else:
+                    child = _lock(child_path)
+                    can_clear = child is not None
+        receipt = record.read_text(encoding="utf8")
+        assignment = None
+        if receipt.startswith("{"):
+            data = json.loads(receipt)
+            assignment = str(UUID(str(data["assignment"])))
+            folder = Path(data["folder"])
+        else:
+            folder = Path(receipt)  # Earlier receipts only tracked downloads.
         if not folder.is_absolute() or folder.name != "cast-research-" + record.stem:
             raise OSError("Invalid batch location")
+        results_ok = True
+        if can_clear and assignment:
+            try:
+                usage.cleared += _clean_results(assignment, record.stem)
+            except (OSError, ValueError):
+                # A locked result must not keep gigabytes of images on the other drive.
+                results_ok = False
+                usage.skipped += 1
         try:
             _ordinary(folder, directory=True)
         except FileNotFoundError:
             # An OS temp cleaner may already have removed this batch.
-            if child and folder.parent.is_dir():
-                record.unlink(missing_ok=True)
+            if can_clear and folder.parent.is_dir():
+                if results_ok:
+                    record.unlink(missing_ok=True)
                 return
             raise
         marker = folder / MARKER
@@ -123,7 +203,7 @@ def inspect_batch(record, usage, *, clear):
         usage.temporary += size
         if not clear:
             return
-        if not child:
+        if not can_clear:
             usage.busy += 1
             return
         for path in files:
@@ -132,10 +212,11 @@ def inspect_batch(record, usage, *, clear):
             path.rmdir()
         marker.unlink()
         folder.rmdir()
-        record.unlink()
+        if results_ok:
+            record.unlink()
         usage.temporary -= size
         usage.cleared += size
-    except (OSError, ValueError, RuntimeError):
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
         usage.skipped += 1
     finally:
         for lock in (child, owner):

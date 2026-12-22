@@ -74,6 +74,28 @@ def watch_policy(path, mask, previous, stopped, live_gpu=None):
             continue
 
 
+def failure_event(exc):
+    """Pass only a diagnosis and a code location, never URLs, paths or raw tracebacks."""
+    code = "GpuUnavailable" if str(exc) == "GpuUnavailable" else type(exc).__name__
+    event = {"error": code}
+    if code == "ArchiveResponseError":
+        event["http_status"] = exc.status
+    if isinstance(exc, ImportError) and exc.name and all(s.isidentifier() for s in exc.name.split(".")):
+        event["module"] = exc.name[:80]
+    if str(exc) in ("Insufficient usable TESS cadences in tile",
+                    "Insufficient usable TESS cadences in follow-up cutout",
+                    "Follow-up target star could not be measured cleanly"):
+        event["error"] = "InsufficientTessData"
+    trace = exc.__traceback__
+    while trace:
+        name = Path(trace.tb_frame.f_code.co_filename).stem
+        if name in ("panel_job", "batch_compute", "tess_fits", "tess_pipeline", "tess_work",
+                    "research_images", "research_ztf", "research_storage", "nea_pipeline"):
+            event["location"] = f"{name}:{trace.tb_lineno}"
+        trace = trace.tb_next
+    return event
+
+
 def run(stream, output):
     def emit(**event):
         print(json.dumps(event, allow_nan=False), file=output, flush=True)
@@ -110,18 +132,22 @@ def run(stream, output):
                 sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
                 from batch_compute import compute
             from photometry_app.core.research_gpu import gpu_pace_for_priority
-            from photometry_app.core.research_storage import StorageLimits
+            from photometry_app.core.research_storage import FreeSpaceLow, StorageLimits, is_disk_full
             kwargs = dict(scratch=request["scratch"], checkpoint=checkpoint,
                           storage=StorageLimits(**request.get("storage", {})))
             params = inspect.signature(compute).parameters
             if "gpu_pace" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
                 kwargs["gpu_pace"] = lambda: gpu_pace_for_priority(live_gpu[0])
-            report = compute(request["lease"], **kwargs)
+            try:
+                report = compute(request["lease"], **kwargs)
+            except OSError as exc:
+                if is_disk_full(exc):
+                    raise FreeSpaceLow from exc
+                raise
         checkpoint("Checking report", 98)
         emit(report=report)
     except Exception as exc:
-        code = "GpuUnavailable" if str(exc) == "GpuUnavailable" else type(exc).__name__
-        emit(error=code)
+        emit(**failure_event(exc))
         return 1
     finally:
         stopped.set()

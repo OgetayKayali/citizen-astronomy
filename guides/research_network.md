@@ -1,6 +1,10 @@
 # Research Network
 
-Use **Research Network** to help search telescope images for asteroids and transiting exoplanets. On **Home**, open **Research Network** and sign in or **Register** for the beta. In **Worker**, choose **Light** and set **Advanced** → **Max batches** to **1**. In **Campaigns**, pick an open CPU campaign (ZTF asteroids or TESS exoplanets) and click **Join & start**. Follow progress in **Worker** and check the report in **My research**.
+Use **Research Network** to help search telescope images for asteroids, transiting exoplanets and eclipsing binary stars. On **Home**, open **Research Network** and sign in or **Register** for the beta. In **Worker**, choose **Light** and set **Advanced** → **Max batches** to **1**. In **Campaigns**, pick an open CPU campaign and click **Join & start**. Follow progress in **Worker** and check the report in **My research**.
+
+### Binary Star Survey
+
+Approved members can use a CPU to look for recurring pairs of eclipses in TESS data. The worker submits compact measurements and keeps detailed light curves on your computer. You earn the displayed research credits once for each valid report, even when no candidates are found. An independent review checks whether other measurements agree. A candidate still needs scientific follow-up before it can be called a discovery.
 
 ## Before your first search
 
@@ -26,8 +30,34 @@ For a forgotten member password, choose **Forgot password?**, enter the approved
 Choose **Worker** or **Overview** → **Worker settings** before joining. The worker is the part of CAst that downloads and processes batches on this PC.
 
 - Start with **Light** while using the computer. **Medium** and **Heavy** allow more processing. Check the summary under **Computer load** for this PC's CPU limit and priority.
-- Open **Advanced**. For a short trial set **Max batches** to **1**. **Max minutes** can also limit this run. **Unlimited** allows continuous work. Check the **Download folder** and available disk space before starting.
+- Under **Download folder**, choose **Browse…** to put temporary images on another drive. **Use default** restores the system temporary folder. CAst remembers this choice on this PC for all campaigns. A change during a run applies to the next batch.
+- Open **Advanced**. For a short trial set **Max batches** to **1**. **Max minutes** can also limit this run. **Unlimited** allows continuous work. Check **Disk usage on this PC** before starting.
 - Leave the idle boost unchecked if you want the same load while away. On Windows you can set **Idle after** to control when it switches to Heavy.
+
+### How much data will CAst download?
+
+Continuous runs have no total download cap. CAst works on one batch at a time. These upper bounds cover the images in one successful batch. Retries, catalog queries and other network traffic can add to the total.
+
+| Campaign | Initial survey | Follow-up |
+| --- | ---: | ---: |
+| ZTF asteroid search | 1.92 GB | 0.96 GB for ZTF or 6.144 GB for full DECam exposures |
+| Near-Earth asteroid search | 1.92 GB | 1.28 GB |
+| TESS exoplanet search | 1.71 GB | 0.48 GB |
+| Binary Star Survey | 1.71 GB | None |
+
+The defaults allow **2 GB of temporary data per batch** and keep **2 GB free** on each drive. Allow **4 GB free** on the download drive for a full batch, plus room for results if they share the drive. CAst processes full DECam exposures one at a time, so a follow-up can transfer more than the temporary space limit. TESS reads only the requested pixel tile and metadata into memory.
+
+### What if the drive fills up or I close CAst?
+
+If space runs low, the worker stops and tries to return the unfinished batch. Closing CAst during work asks you to confirm the stop. CAst removes temporary images when a batch ends, including after a stop or failure. Saved results stay on this PC. By default CAst stops starting new downloads once saved results reach **5 GB**.
+
+After a crash, CAst checks for abandoned downloads and unfinished analysis files at startup and when you start a run. If cleanup fails after a batch, CAst stops requesting new batches. It still sends a completed report. Reconnect any missing drive, free up space if needed and select **Worker → Advanced → Clear temporary files**. This checks previous download folders too. CAst leaves active or paused batches, saved results, unrelated files and older folders it cannot verify alone.
+
+### Why did CAst return an unfinished TESS batch?
+
+CAst returns an unfinished batch so another worker can try it. In **Worker**, copy the batch ID, progress percentage and error shown after the stop. An archive connection error calls for checking internet access. A missing worker component points to the installation. For a free-space warning, look under **Advanced** at both the download drive and the results drive.
+
+If the worker says it saved measurements but could not prepare a valid TESS report, leave the saved evidence in place. Include the batch ID and error when reporting the problem. Freeing disk space will not resolve a report validation error.
 
 ## Join a campaign and start a search
 
@@ -57,8 +87,9 @@ Select **Home** to keep working in CAst. The activity bar shows the worker statu
 
 Open **My research** after a submission. It shows up to 100 recent reports across your devices. Click **Refresh** to update the figures.
 
-- **Pending checks** means the report is under review. Pending research credits (RC) do not count toward rank.
-- **Accepted** means the search passed checks. A scored search earns its listed rate even if no moving paths were detected. Practice campaigns may award no points. A **Rejected** report earns no credits.
-- An unmatched path still needs more observations. An accepted run alone does not establish a discovery. Use **Discovery credit** or **Add full name** to review the private name for attribution.
+- **RC earned** shows points for the work your computer completed. Once the server receives a valid report for a scored batch, you earn the rate shown when you claimed it. An empty search earns the same amount as a search with a candidate. Unscored pilots, interrupted runs without a report and repeat uploads earn no additional points.
+- **Under review** means scientific checks are still underway. **Accepted** means the report passed review. **Requeued** means the team needs another run. You keep the points already earned in all three cases.
+- **Research highlight** shows a recent contribution or a lead from your reports. Choose **View report** to see the observations and current checks. A possible moving object or a dip in starlight needs more evidence. The message can change or disappear as the team learns more.
+- **Discovery credit** or **Add full name** lets you review the private name used for attribution.
 
-**Rankings** lets you change the public nickname or use an anonymous handle. **Teams** lets you join one team at a time. Personal credits stay with you. Accepted work also counts toward the team you belonged to when you submitted it.
+**Rankings** lets you change the public nickname or use an anonymous handle. **Teams** lets you join one team at a time. Personal credits stay with you. Credited work also counts toward the team you belonged to when you submitted it.

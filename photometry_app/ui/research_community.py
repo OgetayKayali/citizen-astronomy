@@ -159,7 +159,8 @@ def campaign_card(c, join, expanded, start, active_campaign, *, gpu=False, gpu_n
     top.addWidget(_label(hardware,"hardware"),0,Qt.AlignmentFlag.AlignVCenter)
     is_compat = compatible(c, gpu=gpu)
     is_nea = c.get("engine_version") == "cast-nea-track-v1"
-    is_tess = c.get("engine_version") == "cast-tess-diff-v1"
+    is_binary = c.get("engine_version") == "cast-tess-eb-v1"
+    is_tess = is_binary or c.get("engine_version") == "cast-tess-diff-v1"
     can_restart = c["joined"] and c["state"] == "open" and is_compat and "members" in c
     if can_restart:
         current = active_campaign == c["id"]
@@ -181,7 +182,9 @@ def campaign_card(c, join, expanded, start, active_campaign, *, gpu=False, gpu_n
         box.addWidget(_label(reason, "negative"))
     if c.get("objective"):
         box.addWidget(_label(c["objective"],"bodyText"))
-    if is_tess and not c.get("objective"):
+    if is_binary and not c.get("objective"):
+        box.addWidget(_label("Search TESS images for repeated eclipses in binary stars.", "bodyText"))
+    elif is_tess and not c.get("objective"):
         box.addWidget(_label("Search NASA TESS full-frame image tiles for transiting exoplanets using true differential photometry, "
                              "quiet comparison ensembles, inverted-flux controls, and pixel-level centroid vetting.", "bodyText"))
     elif is_nea and not c.get("objective"):
@@ -200,13 +203,17 @@ def campaign_card(c, join, expanded, start, active_campaign, *, gpu=False, gpu_n
                 rates.append(f"ZTF follow-up {c['ztf_rc']:,} RC")
             if c["archive_mode"]=="both":
                 rates.append(f"Dark Energy Camera follow-up {c['decam_rc']:,} RC")
-        price = "Research credits per approved search   ·   "+"   ·   ".join(rates) if c["survey_rc"] else "Practice campaign without points"
+        price = "Research credits per completed search   ·   "+"   ·   ".join(rates) if c["survey_rc"] else "Practice campaign without points"
         box.addWidget(_label(price,"joined"))
         box.addLayout(metrics([("Joined now",f"{c['members']:,}"),("People who submitted",f"{c['finished']:,}"),
                                 ("Accepted runs",f"{c['accepted']:,} / {c['runs']:,}")]))
         box.addWidget(progress("Accepted runs",c["accepted"],c["runs"]))
+    # Accepted archive payloads, excluding retries and catalog queries. A TESS
+    # tile has at most 64² pixels × 50,000 cadences × 8 bytes plus FITS metadata.
+    survey_size = "1.71" if is_tess else "1.92"
+    box.addWidget(_label(f"Survey images   ·   Up to {survey_size} GB per batch before retries"))
     if c.get("archive_mode")=="both" and not is_nea and not is_tess:
-        box.addWidget(_label("A set of images from the Dark Energy Camera can download up to 6.2 GB.", "amber"))
+        box.addWidget(_label("A Dark Energy Camera follow-up can download up to 6.2 GB, one exposure at a time.", "amber"))
     if c.get("catalog_enabled"):
         if is_tess:
             box.addWidget(_label("CAst checks vetted transit candidates against NASA Exoplanet Archive, ExoFOP-TESS, "
@@ -241,7 +248,7 @@ def campaign_card(c, join, expanded, start, active_campaign, *, gpu=False, gpu_n
             if is_tess else
             "When CAst estimates an object's path, it looks for other nights when a telescope "
             "photographed that part of the sky. Each new set of images can add a follow-up task."))
-    if c.get("copies") and "pairs" in c:
+    if c.get("copies") and "pairs" in c and not is_binary:
         if is_tess:
             lay.addWidget(_label(f"Transit candidates   {c['pairs']:,}     ·     Unmatched leads   {c['fitted']:,}"
                                  f"     ·     Multi-sector confirmed   {c['refined']:,}","bodyText"))
@@ -251,13 +258,13 @@ def campaign_card(c, join, expanded, start, active_campaign, *, gpu=False, gpu_n
                                  f"     ·     Orbits updated with more observations   {c['refined']:,}","bodyText"))
     if is_compat:
         if is_nea and gpu and gpu_note:
-            lay.addWidget(_label(f"GPU worker   ·   {gpu_note}   ·   2 GB free temporary disk space"))
+            lay.addWidget(_label(f"GPU worker   ·   {gpu_note}"))
         else:
             n = available_cpus()
-            lay.addWidget(_label(f"CPU worker   ·   {n} logical CPU{'s' if n != 1 else ''} available on this PC"
-                                 "   ·   2 GB free temporary disk space"))
+            lay.addWidget(_label(f"CPU worker   ·   {n} logical CPU{'s' if n != 1 else ''} available on this PC"))
     if c["joined"] or c["my_reports"]:
-        lay.addWidget(_label(f"Your work   ·   {c['my_reports']:,} reports   ·   {c['my_rc']:,} RC earned   ·   {c['my_pending']:,} RC pending","joined"))
+        pending = f"   ·   {c['my_pending']:,} RC pending" if c["my_pending"] else ""
+        lay.addWidget(_label(f"Your work   ·   {c['my_reports']:,} reports   ·   {c['my_rc']:,} RC earned{pending}","joined"))
     lay.addWidget(_label("People who submitted includes former members. "
                          "An assigned PC may be paused. Available runs are shared across the campaign."))
     box.addWidget(details)
@@ -280,7 +287,9 @@ def personal_summary(data):
     line.addWidget(_label("YOUR RESEARCH CREDITS","eyebrow"),1)
     line.addWidget(_label(RANKS[pos][1],"joined"))
     box.addLayout(line)
-    box.addLayout(metrics([("Earned",f"{points:,} RC"),("Pending review",f"{t['pending']:,} RC"),
+    activity = (("Pending credits",f"{t['pending']:,} RC") if t["pending"]
+                else ("Reports submitted", f"{t['reports']:,}"))
+    box.addLayout(metrics([("Earned",f"{points:,} RC"),activity,
                             ("Credited runs",f"{t['credited']:,}")]))
     team = next((r["name"] for r in data["teams"] if r["mine"]),"Independent")
     standing = ("Network rank #"+str(1+sum(r["earned"]>points for r in data["people"]))
@@ -290,7 +299,7 @@ def personal_summary(data):
         target,title = RANKS[pos+1]
         box.addWidget(progress("Progress toward "+title,points,target))
         box.addWidget(_label(f"{target-points:,} RC to {title}   ·   {t['reports']:,} career reports   ·   "
-                             f"{t['followups']:,} accepted follow-ups"))
+                             f"{t['followups']:,} credited follow-ups"))
     badges = [(t["credited"]>=1, "First Light", "1 credited run"),
               (t["credited"]>=100, "Night Owl", "100 credited runs"),
               (t["credited"]>=1000, "Survey Veteran", "1,000 credited runs"),
@@ -303,7 +312,7 @@ def personal_summary(data):
         box.addLayout(earned)
     else:
         box.addWidget(_label("First Light unlocks with your first credited run.","joined"))
-    box.addWidget(_label("Every accepted scored run earns its full rate, even with no detections. Pending RC do not count toward rank."))
+    box.addWidget(_label("The credit rate is the same whether or not a search finds a candidate. Only earned RC count toward rank."))
     return card
 
 
@@ -352,7 +361,7 @@ class Community:
         box.addWidget(_label("YOUR TEAM","eyebrow"))
         box.addWidget(_label(current["name"] if current else "Independent","campaignTitle"))
         box.addWidget(_label("Join one team at a time. Your personal points stay with you. "
-                             "Accepted runs also credit the team you belonged to at submission."))
+                             "Your credits also count toward the team you belonged to at submission."))
         if current:
             box.addWidget(_button("Leave team",lambda:self.leave(current)))
         elif not any(t["founded"] for t in teams):
@@ -403,8 +412,8 @@ class Community:
                 actions.addWidget(_button("Use anonymous handle",lambda:self.send("community",body=dict(operation="hide"))))
             box.addLayout(actions)
             self.rank_rows.addWidget(card)
-        self.rank_rows.addWidget(_label("Week starts Monday at 00:00 UTC. Credits count on approval." if key=="weekly"
-                                        else "All approved credits   ·   Equal scores share a rank"))
+        self.rank_rows.addWidget(_label("Week starts Monday at 00:00 UTC. Credits count when awarded." if key=="weekly"
+                                        else "All earned credits   ·   Equal scores share a rank"))
         rank,last = 0,None
         for i,r in enumerate(ordered,1):
             if last!=r[key]:

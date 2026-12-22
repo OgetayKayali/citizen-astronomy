@@ -52,6 +52,32 @@ class JobStub(QObject):
 
 
 class TestWorkerStartup(unittest.TestCase):
+    def test_tess_failure_includes_checkpoint_and_reason_without_raw_error(self):
+        from research_server.panel_job import failure_event
+        from research_server.tess_fits import ArchiveResponseError
+
+        key = "tess_s0055_c4_d1_x0500_y0500"
+        for exc, expected in (
+            (ArchiveResponseError(403), "HTTP 403"),
+            (ArchiveResponseError(200), "full cube"),
+            (ModuleNotFoundError("private path", name="batman"), "batman"),
+            (PermissionError("private path"), "permissions"),
+            (ValueError("private path"), "metadata"),
+        ):
+            event = failure_event(exc)
+            self.assertNotIn("private path", str(event))
+            message = research_job.worker_error(event, ("Reading TESS cube metadata", 6), key)
+            self.assertIn(expected, message)
+            self.assertIn(key, message)
+            self.assertIn("6%", message)
+            self.assertNotIn("disk space", message)
+
+        report_error = research_job.worker_error(
+            failure_event(ValueError("private path")), ("Preparing TESS report", 97), key)
+        self.assertIn("saved the measurements", report_error)
+        self.assertIn("97% Preparing TESS report", report_error)
+        self.assertNotIn("private path", report_error)
+
     def test_presets_scale_with_available_processors(self):
         for count, caps in [(1,(1,1,1)), (2,(1,1,2)), (4,(1,2,4)), (8,(1,4,8)),
                             (16,(2,8,16)), (32,(4,16,32)), (64,(8,32,64))]:
@@ -160,6 +186,36 @@ class TestWorker(unittest.TestCase):
         self.reply("claim", self.lease)
         return self.run_state.job
 
+    def test_binary_claim_submission_and_history(self):
+        engine = research_job.EB_ENGINE
+        self.row.update(title="Binary Star Survey", engine_version=engine, hardware=["CPU"])
+        self.worker.update_memberships([self.row])
+        self.worker.batch_limit.setValue(1)
+        self.worker.start.click()
+        action, request = self.calls[-1]
+        self.assertEqual(action, "claim")
+        body = request["body"]
+        self.assertEqual((body["engine"], body["hardware"], body["eb_version"]), (engine, ["CPU"], 1))
+        self.assertNotIn("tess_version", body)
+        unit = dict(id="tess_s0007_c2_d1_x0100_y0100", sector=7, camera=2, ccd=1, part="",
+                    x0=100, x1=136, y0=100, y1=136, ra=108., dec=-25.,
+                    stars=[[1000+i,108.+.01*i,-25.,12.,1.,5000,.02,int(i==0)] for i in range(3)])
+        self.lease.update(engine_version=engine, science_version=4, manifest=unit)
+        self.reply("claim", self.lease)
+        self.assertEqual(self.run_state.job.lease, self.lease)
+        report = dict(tracks=0, unmatched=0, coverage=1, sample=[], shuffled=0,
+                      science=dict(version=4, engine=engine, id=unit["id"], sector=7, camera=2, ccd=1,
+                                   assignment=self.lease["id"], tile_sha256="a"*64, n_cadences_good=500,
+                                   targets_owned=1, targets_searched=1, skipped_tics=[], candidates=[]))
+        validated = research_job.validate_manifest_report(report, 3, engine=engine, science=True,
+                                                         unit=unit, assignment=self.lease["id"])
+        self.run_state.job.done.emit(validated)
+        self.assertEqual(self.calls[-1], ("submit", dict(id=self.lease["id"], body=dict(report=report))))
+        self.reply("submit", dict(verdict="pending"))
+        self.assertEqual(self.run_state.completed, 1)
+        self.assertEqual(self.calls[-1], ("catalog", {}))
+        self.assertIn("eclipses", report_summary(dict(report, engine_version=engine)))
+
     def test_pause_resume_complete_and_refresh_history(self):
         self.worker.batch_limit.setValue(1)
         self.worker.cores.setValue(1)
@@ -255,6 +311,28 @@ class TestWorker(unittest.TestCase):
         self.assertEqual(self.calls[-1][0], "claim")
         self.worker.stop.click()
         self.assertFalse(self.run_state.active)
+
+    def test_failed_cleanup_stops_continuous_downloads_after_submitting_valid_report(self):
+        job = self.launch()
+        job.cleanup_pending = True
+        job.done.emit(REPORT)
+        self.assertEqual(self.calls[-1][0], "submit")
+        self.reply("submit", dict(verdict="pending"))
+        self.assertFalse(self.run_state.active)
+        self.assertEqual(self.run_state.completed, 1)
+        self.assertIn("Cleanup pending", self.worker.status.text())
+        self.assertEqual([action for action, _ in self.calls].count("claim"), 1)
+
+    def test_archive_error_is_retained_after_release(self):
+        job = self.launch()
+        failure = research_job.worker_error({"error": "ArchiveResponseError", "http_status": 503},
+                                            ("Reading TESS cube metadata", 6), "tess_s0055_c4_d1_x0500_y0500")
+        job.failed.emit(failure)
+        self.reply("release", dict(released=True))
+        self.reply("catalog", self.catalog)
+        self.assertIn("HTTP 503", self.worker.status.text())
+        self.assertIn("6%", self.worker.status.text())
+        self.assertIn("Unfinished batch returned", self.worker.status.text())
 
     def test_join_autoregisters_then_starts_once(self):
         self.panel.tabs.setCurrentIndex(0)
@@ -382,8 +460,10 @@ class TestWorker(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.object(QFileDialog, "open"):
             store = QSettings(str(Path(directory) / "worker.ini"), QSettings.Format.IniFormat)
             load.store = store
-            load.advanced.click()
+            self.assertFalse(load.advanced.isChecked())
+            self.assertTrue(load.browse_folder.isVisible())
             self.assertTrue(load.folder_path.isVisible())
+            self.assertIn("4 GB free", load.storage_summary.text())
             self.assertFalse(load.default_folder.isEnabled())
             load.browse_folder.click()
             picker = load.findChild(QFileDialog)
@@ -621,6 +701,55 @@ class TestWorker(unittest.TestCase):
             self.reply("release", dict(released=True))
             self.assertFalse(self.run_state.active)
 
+    def test_disk_full_during_download_returns_batch_and_cleans_up_before_close(self):
+        with tempfile.TemporaryDirectory() as directory:
+            downloads = Path(directory) / "images"
+            downloads.mkdir()
+            keep = downloads / "keep.txt"
+            keep.write_bytes(b"personal")
+            self.worker.load._choose_folder(str(downloads))
+            child = Path(directory) / "offline.py"
+            child.write_text(f"""
+import errno, sys
+from pathlib import Path
+sys.path.insert(0, {str(research_job.SCRIPT.parent)!r})
+sys.path.insert(1, {str(research_job.SCRIPT.parents[1])!r})
+import panel_job, batch_compute
+from tests.research_fixtures import synthetic_archive
+from photometry_app.core import research_images
+from photometry_app.core.research_storage import StorageLimits
+original = batch_compute.compute
+def full(self, folder, used, pending):
+    if used:
+        raise OSError(errno.ENOSPC, "Disk full")
+def unexpected_retry(*args):
+    raise AssertionError("Retried a full disk")
+def compute(lease, **kwargs):
+    StorageLimits.check_write = full
+    research_images.time.sleep = unexpected_retry
+    with synthetic_archive(lease["manifest"]):
+        return original(lease, Path(__file__).parent / "results", **kwargs)
+batch_compute.compute = compute
+sys.exit(panel_job.run(sys.stdin, sys.stdout))
+""", encoding="utf8")
+            with patch("photometry_app.ui.research_storage.RESULTS", Path(directory) / "results"), \
+                    patch.object(research_job, "SCRIPT", child), patch(
+                    "photometry_app.ui.research_run.LocalJob", research_job.LocalJob):
+                job = self.launch()
+                receipt = job._scratch.record
+                self.assertTrue(QSignalSpy(self.run_state.request).wait(20000))
+                self.assertIn("Free space", self.run_state.reason)
+                self.assertEqual(self.calls[-1], ("release", {"id": self.lease["id"]}))
+                self.assertFalse(receipt.exists())
+                self.assertEqual(list(downloads.iterdir()), [keep])
+                self.assertEqual(list((Path(directory) / "results").iterdir()), [])
+                self.assertFalse(list(Path(directory).rglob("submission.json")))
+                with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+                    self.panel.close()
+                self.reply("release", dict(released=True))
+                self.assertTrue(self.connection.closed)
+                self.assertEqual(keep.read_bytes(), b"personal")
+
     def test_full_results_folder_returns_lease_without_downloading(self):
         with tempfile.TemporaryDirectory() as directory:
             self.worker.load._choose_folder(directory)
@@ -671,11 +800,12 @@ def offline(event, args):
         raise RuntimeError('Network forbidden in synthetic test')
 sys.addaudithook(offline)
 sys.path.insert(0, {str(research_job.SCRIPT.parent)!r})
+sys.path.insert(1, {str(research_job.SCRIPT.parents[1])!r})
 import panel_job, batch_compute as private_worker
-from worker_tests import Worker
+from tests.research_fixtures import synthetic_archive
 original = private_worker.compute
 def synthetic(lease, **kwargs):
-    with Worker.synthetic_archive(lease['manifest']) as search:
+    with synthetic_archive(lease['manifest']) as search:
         analyse = search.analyse
         def check_paths(batch, output, paths, **options):
             assert all(p.is_file() and p.is_relative_to(Path(__file__).parent / "CAst images Ω") for p in paths)
