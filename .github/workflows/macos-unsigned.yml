@@ -1,39 +1,38 @@
 name: macOS unsigned build
 
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and attach the macOS zip to (for example v0.1.1-alpha.16)"
+        description: "Existing beta.3 release tag"
         required: true
 
 permissions:
   contents: write
 
 concurrency:
-  group: macos-unsigned-${{ github.event.release.tag_name || inputs.tag }}
+  group: macos-unsigned-${{ inputs.tag }}
   cancel-in-progress: false
 
 env:
-  RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  RELEASE_TAG: ${{ inputs.tag }}
   ASSETS_DRAFT_TAG: macos-build-assets
   MAC_ZIP_NAME: CitizenAstronomy-macos-arm64-unsigned.zip
 
 jobs:
   build:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'v')
+    if: inputs.tag == 'v0.1.2-beta.3' && github.ref == 'refs/heads/codex/macos-beta3-photutils'
     runs-on: macos-15
     timeout-minutes: 90
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Check out release tag
+      - name: Check out the beta.3 Mac fix
         uses: actions/checkout@v5
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -91,36 +90,47 @@ jobs:
             --packaged-format-smoke \
             --packaged-format-smoke-fixtures packaging/fixtures
 
-      - name: Attach zip to release
+      - name: Check normal startup and the zipped app
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: |
           set -euo pipefail
-          zip_path="packaging/dist/macos-unsigned/$MAC_ZIP_NAME"
+          .venv/bin/python - <<'PY'
+          from pathlib import Path
+          import subprocess
+          import zipfile
+
+          exe = Path("_tmp_macos_unsigned_dist/Citizen Astronomy.app/Contents/MacOS/CitizenAstronomy").resolve()
+          log = Path.home() / ".citizen-astronomy/startup-error.log"
+          with subprocess.Popen([exe], cwd=exe.parent) as app:
+              try:
+                  code = app.wait(timeout=25)
+              except subprocess.TimeoutExpired:
+                  app.terminate()
+                  try:
+                      app.wait(timeout=10)
+                  except subprocess.TimeoutExpired:
+                      app.kill()
+              else:
+                  raise SystemExit(f"App exited during startup with code {code}")
+          if log.exists():
+              raise SystemExit(log.read_text())
+          print("Normal startup passed")
+          with zipfile.ZipFile("packaging/dist/macos-unsigned/CitizenAstronomy-macos-unsigned.zip") as archive:
+              extensions = [p for p in archive.namelist() if "/photutils/aperture/_batch_outside." in p and p.endswith(".so")]
+              assert extensions, "Missing Photutils extension in zip"
+              print(extensions)
+              assert archive.testzip() is None, "Archive failed checksum verification"
+          PY
+
+      - name: Stage only the verified Mac zip on beta.3
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" | jq -e --arg name "$MAC_ZIP_NAME" '
+            .id == 490552465 and any(.assets[]; .id == 913298026 and .name == $name)'
+          zip_path="packaging/dist/macos-unsigned/CitizenAstronomy-macos-arm64-rebuild-$GITHUB_RUN_ID.zip"
           mv packaging/dist/macos-unsigned/CitizenAstronomy-macos-unsigned.zip "$zip_path"
-          ls -lh "$zip_path"
-          gh release upload "$RELEASE_TAG" "$zip_path" --clobber
-
-          body="$(gh release view "$RELEASE_TAG" --json body --jq .body)"
-          if [[ "$body" != *"## macOS"* ]]; then
-            notes_file="$RUNNER_TEMP/release-notes.md"
-            {
-              printf '%s\n\n' "$body"
-              echo "## macOS (unsigned beta, Apple Silicon)"
-              echo
-              echo "1. Download \`$MAC_ZIP_NAME\` and unzip it."
-              echo "2. Move \`Citizen Astronomy.app\` to Applications (optional)."
-              echo "3. The first time, right-click the app, choose **Open**, then **Open** again. On macOS 15 or newer, click **Done**, then go to **System Settings > Privacy & Security** and click **Open Anyway**."
-              echo
-              echo "The Mac build is not signed or notarized and has no in-app updater. To update, download the new zip from the latest release."
-            } > "$notes_file"
-            gh release edit "$RELEASE_TAG" --notes-file "$notes_file"
-          fi
-
-      - name: Mark newest release as Latest
-        run: |
-          set -euo pipefail
-          newest_tag="$(gh release list --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName')"
-          if [[ "$newest_tag" == "$RELEASE_TAG" ]]; then
-            gh release edit "$RELEASE_TAG" --prerelease=false --latest
-          else
-            echo "$RELEASE_TAG is not the newest release ($newest_tag); leaving Latest unchanged."
-          fi
+          digest="sha256:$(shasum -a 256 "$zip_path" | cut -d' ' -f1)"
+          gh release upload "$RELEASE_TAG" "$zip_path"
+          gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" | jq -e --arg name "$(basename "$zip_path")" --arg digest "$digest" '
+            .assets[] | select(.name == $name and .state == "uploaded" and .digest == $digest) | {id, name, digest, size}'

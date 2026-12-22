@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
 import subprocess
 import tempfile
 import unittest
+from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,6 +29,17 @@ DEFAULT_EXE = next((candidate for candidate in DEFAULT_EXE_CANDIDATES if candida
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
+class PhotutilsPackagingTest(unittest.TestCase):
+    @unittest.skipUnless(find_spec("PyInstaller"), "PyInstaller is not installed")
+    def test_hook_collects_native_photutils_dependencies(self) -> None:
+        hook = runpy.run_path(str(ROOT / "packaging/hooks/hook-photutils.py"))
+        imports = hook["hiddenimports"]
+        self.assertIn("photutils.geometry.core", imports)
+        # Older supported wheels have no batch extensions.
+        if find_spec("photutils.aperture._batch_outside") is not None:
+            self.assertIn("photutils.aperture._batch_outside", imports)
+
+
 class PackagedFormatSmokeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -45,6 +58,15 @@ class PackagedFormatSmokeTest(unittest.TestCase):
         self.assertTrue(result["webp"]["success"])
         self.assertTrue(result["fits"]["success"])
         self.assertTrue(result["qt_tiff_lzw"]["success"])
+        self.assertTrue(result["aperture_photometry"]["success"])
+
+    def test_missing_photutils_aperture_fails_packaged_smoke(self) -> None:
+        with patch.dict("sys.modules", {"photutils.aperture": None}):
+            result = build_packaged_format_smoke_result(fixtures_dir=FIXTURES_DIR)
+
+        self.assertFalse(result["success"])
+        self.assertFalse(result["aperture_photometry"]["success"])
+        self.assertIn("photutils.aperture", result["aperture_photometry"]["error"])
 
     def test_about_dialog_smoke_does_not_crash(self) -> None:
         result = run_about_dialog_smoke()
@@ -97,3 +119,4 @@ class PackagedExecutableSmokeIntegrationTest(unittest.TestCase):
         self.assertTrue(payload["success"])
         self.assertTrue(payload["xisf"]["success"])
         self.assertTrue(payload["xisf_import"]["success"])
+        self.assertTrue(payload["aperture_photometry"]["success"])

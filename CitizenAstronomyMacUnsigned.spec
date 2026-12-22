@@ -115,7 +115,6 @@ hiddenimports = [
     "astropy.io.votable.tree",
     "astropy.io.votable.table",
     "scipy.special._cdflib",
-    "photutils.geometry.core",
     "sklearn.cluster",
     "sklearn.ensemble",
     "sklearn.metrics",
