@@ -2,11 +2,13 @@
 
 Version history for Citizen Astronomy (CAst), newest first. Installer releases and delta updates are published on the [Releases](https://github.com/OgetayKayali/citizen-astronomy/releases) page.
 
-Current app version: **0.1.2-beta.4**
+Current app version: **0.1.2-beta.5**
 
 This log also tracks finished fixes and features staged for the next published update. Group notes by mode (or App/Display). Prefer one short bullet per change—not intermediate debugging steps.
 
-## Pending for next release (after 0.1.2-beta.4)
+## Pending for next release (after 0.1.2-beta.5)
+
+## 0.1.2-beta.5
 
 ### Sky Atlas
 
@@ -25,6 +27,10 @@ This log also tracks finished fixes and features staged for the next published u
 
 - Redraw every star with convection-simulated granulation, temperature-true sunspots and limb color, a flowing corona, wide camera glare, adaptive exposure and a Milky Way sky, with new Look controls. Light curves are unchanged.
 
+### Black Hole
+
+- Open on a closer, tilted shot against a brighter lensed Milky Way with real stars. Bright gas now glows across the frame while the shadow stays black, and the disk runs from white-hot through gold to deep ember. The thin photon ring is now a clean line instead of dots. New controls: **Doppler contrast** and **Lens streak**.
+
 ### Research Network
 
 - Redesign **Overview**, **Campaigns** and **Worker** with campaign artwork, progress across the network, time estimates and a live activity log.
@@ -34,7 +40,8 @@ This log also tracks finished fixes and features staged for the next published u
 - Retry JPL and SkyBoT lookups more patiently when the services are busy.
 - Improve ZTF survey sensitivity (3.5σ threshold, 3,400 peaks per frame), enable cross-quadrant night-to-night candidate linking, and add automatic SkyBoT retry handling for desktop workers and held ZTF server batches.
 - Fix ZTF follow-up recovery cutouts being held by the full-quadrant unmatched-track cap.
-- Add the Variable Star O-C Analysis Engine (v2.7) and locally staged All-Sky O-C Survey campaign infrastructure—including offline `BJD_TDB` conversion, red-noise-calibrated timing and Mandel-Agol TTV/TDV extraction, correlated Gaussian Process (`Det+GP`) and survey-offset vetting, a 2.82 MiB compressed historical prior pack, and a 324,702-target / 3,325-manifest distributed queue ready for future deployment.
+- Add the Variable Star O-C Analysis Engine (v2.7) and staged All-Sky O-C Survey infrastructure.
+- Add the Multi-Observatory Solar Comet & Asteroid Survey (CPU or GPU) spanning SOHO LASCO C2/C3, GOES-19 CCOR-1, NASA PUNCH, STEREO-A/B SECCHI, Parker Solar Probe WISPR, and Solar Orbiter SoloHI, with blind moving-object search, starfield removal, offline planet and 3,480-entry Sungrazer/reported-comet screening, automatic cross-observatory follow-ups, and clickable coronagraph and blinking candidate previews in the Worker Activity log.
 
 ### Asteroid / Comet Detection
 

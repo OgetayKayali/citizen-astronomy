@@ -2,8 +2,41 @@
 from datetime import datetime
 
 
+_SOLAR_LABELS = {
+    "soho_c2": "SOHO LASCO C2",
+    "soho_c3": "SOHO LASCO C3",
+    "goes19_ccor1": "GOES-19 CCOR-1",
+    "goes19_ccor1_l3": "GOES-19 CCOR-1 L3",
+    "punch_nfi": "NASA PUNCH NFI",
+    "punch_ctm": "NASA PUNCH WFI+NFI CTM",
+    "punch_cam": "NASA PUNCH WFI+NFI CAM",
+    "stereo_a_cor2": "STEREO-A COR2",
+    "stereo_b_cor2": "STEREO-B COR2",
+    "stereo_a_hi1": "STEREO-A HI1",
+    "stereo_b_hi1": "STEREO-B HI1",
+    "stereo_a_hi2": "STEREO-A HI2",
+    "stereo_b_hi2": "STEREO-B HI2",
+    "psp_wispr": "Parker Solar Probe WISPR",
+    "solo_solohi": "Solar Orbiter SoloHI",
+}
+
+
 def observations(key):
     parts = key.split("_")
+    if parts[0] in ("sol", "solfup") and len(parts) >= 3:
+        for code, label in _SOLAR_LABELS.items():
+            prefix = f"{parts[0]}_{code}_"
+            if key.startswith(prefix):
+                rest = key[len(prefix):].split("_")
+                if parts[0] == "solfup":
+                    return f"Solar follow-up · {label}"
+                try:
+                    day = datetime.strptime(rest[0], "%Y%m%d")
+                    hhmm = rest[1] if len(rest) > 1 and len(rest[1]) == 4 else ""
+                    stamp = f"{day:%B} {day.day}, {day.year}" + (f" {hhmm[:2]}:{hhmm[2:]} UTC" if hhmm else "")
+                    return f"Solar comet & asteroid search · {label} · {stamp}"
+                except ValueError:
+                    return f"Solar comet & asteroid search · {label}"
     if parts[0] == "tess" and len(parts) == 6 and parts[1].startswith("s"):
         return f"TESS Sector {int(parts[1][1:])} · Camera {parts[2][1:]} CCD {parts[3][1:]} · Tile ({int(parts[4][1:])}, {int(parts[5][1:])})"
     if parts[0] == "tessfup" and len(parts) >= 4 and parts[1].startswith("s") and parts[2].startswith("tic"):
@@ -32,6 +65,15 @@ def observations(key):
 _STAGES = {
     "Starting local analysis": "Getting ready to compare telescope images",
     "Preparing analysis": "Preparing the search on this computer",
+    "Reading calibrated solar FITS frames": "Reading solar coronagraph and heliospheric FITS frames",
+    "Reading follow-up solar FITS frames": "Reading cross-observatory solar follow-up frames",
+    "Subtracting solar corona background": "Subtracting the solar corona glow",
+    "Removing drifting background starfield": "Removing drifting background stars",
+    "Normalizing radial coronal noise": "Normalizing noise across the solar field",
+    "Running multi-velocity blind shift-and-stack": "Scanning all speeds and directions for comets and asteroids",
+    "Running time-shuffled false-alarm control": "Checking false alarms with shuffled timestamps",
+    "Screening planets, Sungrazers and catalogs": "Checking planets, known Sungrazer comets and catalogs",
+    "Testing predicted cross-observatory path": "Checking the predicted path in a second solar observatory",
     "Checking SkyBoT coverage": "Looking up known objects in this patch of sky",
     "Aligning images": "Lining up the stars across images",
     "Aligning follow-up images": "Lining up the follow-up images",
@@ -85,6 +127,21 @@ def local_result(report, batch):
     count = report.get("unmatched", 0)
     coverage = report.get("coverage", 0)
     shuffled = report.get("shuffled", 0)
+    if version == 6:
+        obs = science.get("observatory", "")
+        inst_code = science.get("instrument", "")
+        where = f" in {obs} ({inst_code})" if obs else ""
+        if science.get("common_valid_frac", 0) < 0.08:
+            return f"Insufficient usable solar field{where}. Measurements need review."
+        if shuffled > 2 or count > 48:
+            return f"Solar search complete{where}. Control checks need review."
+        if "followup" in report:
+            if report["followup"].get("supported"):
+                return f"Independent cross-observatory signal detected{where}. Review needed."
+            return f"Checked predicted solar trajectory{where}. No supporting signal."
+        if count:
+            return f"Possible comet or asteroid candidate{where} ({count} unmatched). Review needed."
+        return f"Your computer scanned {len(science.get('hashes', [])):,} solar frames{where}. No unmatched candidates flagged."
     if version in (3, 4):
         sector = science.get("sector")
         location = f" in TESS Sector {sector}" if sector else ""
@@ -156,6 +213,12 @@ def research_finding(item):
 
 def report_summary(item):
     count, unknown = item["tracks"], item["unmatched"]
+    if item.get("engine_version") in ("cast-solar-survey-v1", "cast-solar-followup-v1"):
+        if not count:
+            return "Scanned solar observatory frames. No moving candidates flagged."
+        if unknown:
+            return f"Scanned solar observatory frames. Flagged {unknown:,} unmatched candidate{'s' if unknown != 1 else ''} for review."
+        return f"Scanned solar observatory frames. Matched {count:,} known or previously reported object{'s' if count != 1 else ''}."
     if item.get("engine_version") == "cast-tess-eb-v1":
         stars = item.get("coverage", 0)
         if not stars:

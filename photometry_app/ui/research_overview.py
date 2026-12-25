@@ -22,6 +22,8 @@ _STORIES = {
                  "Your computer compares images to find points of light that move against the background stars."),
     "near_earth": ("Looking for near-Earth\nasteroids",
                    "Your computer scans short image sequences for fast-moving asteroids that pass near Earth’s orbit."),
+    "solar": ("Hunting comets and asteroids\nnear the Sun",
+              "Your computer combines solar coronagraph and heliospheric images across SOHO, GOES-19, PUNCH, STEREO, Parker Solar Probe and Solar Orbiter to reveal faint comets and near-Sun asteroids."),
     "observatory": ("Explore the sky\nwith other volunteers",
                     "Help astronomers study telescope observations with your computer."),
 }

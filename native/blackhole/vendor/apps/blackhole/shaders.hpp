@@ -12,9 +12,8 @@ void main() {
 }
 )GLSL";
 
-inline const std::string rayFragment = std::string(R"GLSL(#version 330 core
-in vec2 uv;
-out vec4 color;
+inline const std::string fragmentHeader = "#version 330 core\nin vec2 uv;\nout vec4 color;\n";
+inline const std::string traceCode = std::string(R"GLSL(
 uniform vec2 resolution;
 uniform vec3 outward;
 uniform vec3 rightAxis;
@@ -39,7 +38,7 @@ uniform float starBrightness,starDensity,starSize,starColor,starFollow;
 uniform int starCatalog,starGrid;
 uniform float starMagnitudeLimit;
 uniform sampler2D starCells,starData,starColors;
-uniform float detailContrast;
+uniform float detailContrast,dopplerStrength;
 uniform float outerFade;
 uniform int fluidModel,fluidEnabled,fluidView,volumeModel;
 uniform float diskThickness,diskOpacity,flowRadialCells;
@@ -180,14 +179,34 @@ float fluidFrequency(vec4 gas,vec3 n,float r,float l,float pr) {
         -(r*r+spin*spin+2.0*spin*spin*r*st2/sigma)*st2*omega*omega-sigma/delta*vr*vr;
     return norm>0.0?(1.0+l*omega+pr*vr)/sqrt(norm):-1.0;
 }
-vec3 cinematicTint(float r) {
+// CAst: cinematic gas color, a heat ramp from deep ember through orange and gold
+// to white-hot. Heat follows radius, the local emission (so filaments differ in
+// color as well as brightness) and the cinematic Doppler shift.
+vec3 heatRamp(float heat) {
+    vec3 c=mix(vec3(.80,.035,.003),vec3(1.0,.17,.010),smoothstep(0.0,.34,heat));
+    c=mix(c,vec3(1.0,.42,.045),smoothstep(.28,.70,heat));
+    return mix(c,vec3(1.0,.79,.38),smoothstep(.68,1.12,heat));
+}
+// Doppler factor (observed/emitted frequency) from gas motion alone: 1 for gas
+// moving across the line of sight, above 1 approaching, below 1 receding.
+float dopplerFactor(float l,float pr,float omega,float vr) {
+    return clamp(1.0/max(1.0+l*omega+pr*vr,.05),.25,4.0);
+}
+float cinematicBeaming(float g) {
+    return pow(g,2.6*dopplerStrength);
+}
+// Approaching gas leans blue and receding gas red, at a fixed green level.
+vec3 cinematicShift(vec3 tint,float g) {
+    float s=dopplerStrength*log2(g);
+    return tint*vec3(exp2(-.22*s),1.0,exp2(.75*s));
+}
+vec3 cinematicTint(float r,float level,float g) {
     float radial=clamp((r-innerRadius)/(outerRadius-innerRadius),0.0,1.0);
-    float hot=exp(-4.5*radial);
-    vec3 warm=mix(vec3(1.0,.105,.008),vec3(1.0,.40,.045),sqrt(hot));
-    return mix(warm,vec3(1.0,.88,.36),hot*hot);
+    float heat=.72*exp(-3.2*radial)+.42*(1.0-exp(-1.3*level))+.30*dopplerStrength*log2(g);
+    return cinematicShift(heatRamp(heat),g);
 }
 float cinematicGain(float r) {
-    return .7+2.6*exp(-4.0*max(0.0,(r-innerRadius)/(outerRadius-innerRadius)));
+    return .7+4.6*exp(-4.6*max(0.0,(r-innerRadius)/(outerRadius-innerRadius)));
 }
 // Shrink the gas layer as well as its surface brightness near the outer edge.
 // A small numerical floor keeps integration well-conditioned; density and light
@@ -293,8 +312,12 @@ vec3 fluidLight(vec4 gas,vec2 p,float emissionTime,float g,float opacity,float e
     vec3 light=tint*(physical!=0?1.4*radiated*pow(g,4.0):.5*pow(emission,.85))*opacity*edge;
     if(physical==0 && fluidView==0) {
         float r=mix(flowInner,flowOuter,p.y);
-        if(cinematicGrade!=0) { tint=cinematicTint(r);light=tint*.5*pow(emission,.85)*cinematicGain(r)*opacity*edge; }
-        light+=glintColor(tint)*.65*pow(emission,.65)*fineParticles(r,p.x,emissionTime,worldHeight)*opacity*edge;
+        float level=pow(emission,.85);
+        if(cinematicGrade!=0) { tint=cinematicTint(r,level*cinematicGain(r),g);light=tint*.5*level*cinematicGain(r)*opacity*edge; }
+        else { light*=cinematicShift(vec3(1),g);tint=cinematicShift(tint,g); }
+        // CAst: g is the Doppler factor here; see dopplerFactor.
+        light*=cinematicBeaming(g);
+        light+=glintColor(tint)*.65*pow(emission,.65)*cinematicBeaming(g)*fineParticles(r,p.x,emissionTime,worldHeight)*opacity*edge;
     }
     if(fluidView==3) {
         vec3 lowerPoint,upperPoint;float blend;
@@ -311,7 +334,8 @@ vec3 fluidDisk(vec3 n,float r,float backwardLz,float delay,float radialMomentum)
     vec4 gas=flowSample(p,emissionTime);
     float edge=smoothstep(flowInner,flowInner+.15,r)*outerEnvelope(r,flowInner,flowOuter);
     float opacity=1.0-exp(-2.8*max(gas.x,0.0));
-    float g=physical!=0?1.0/(observerEnergy*fluidFrequency(gas,n,r,backwardLz,radialMomentum)):1.0;
+    float g=physical!=0?1.0/(observerEnergy*fluidFrequency(gas,n,r,backwardLz,radialMomentum))
+        :dopplerFactor(backwardLz,radialMomentum,gas.w,gas.z);
     return fluidLight(gas,p,emissionTime,g,opacity,edge,1000.0);
 }
 vec3 disk(vec3 n,float r,float backwardLz,float delay,float radialMomentum) {
@@ -328,8 +352,10 @@ vec3 disk(vec3 n,float r,float backwardLz,float delay,float radialMomentum) {
     float brightness=3.2*pow((innerRadius*4.0/3.0)/r,2.4)*edges*structure;
     if(physical==0) {
         vec3 tint=mix(vec3(1.0,.22,.035),vec3(1.0,.79,.4),clamp((20.0-r)/14.0,0.0,1.0));
-        if(cinematicGrade!=0) { tint=cinematicTint(r);brightness*=cinematicGain(r); }
-        return brightness*(tint+glintColor(tint)*fineParticles(r,atan(n.x,n.z)/(2.0*PI),emissionTime,1000.0));
+        float shift=dopplerFactor(backwardLz,0.0,omega,0.0);
+        if(cinematicGrade!=0) { brightness*=.3*cinematicGain(r);tint=cinematicTint(r,brightness,shift); }
+        else tint=cinematicShift(tint,shift);
+        return brightness*cinematicBeaming(shift)*(tint+glintColor(tint)*fineParticles(r,atan(n.x,n.z)/(2.0*PI),emissionTime,1000.0));
     }
     // Circular geodesic emitter, static local observer at the camera.
     float g=diskFrequency(r,backwardLz);
@@ -419,6 +445,93 @@ vec3 traceRay(vec2 pixel) {
     skyWeight=0.0;skyDirection=vec3(0);
     return metric==0?traceSchwarzschild(pixel):traceKerrRay(pixel);
 }
+// CAst: alpha marks the shadow (no sky and no gas), where the post pass holds
+// back the glow so the hole stays black inside its bright ring.
+float shadowMask(vec3 light) {
+    float gas=max(max(light.r,light.g),light.b);
+    return skyWeight>0.0?0.0:1.0-smoothstep(0.0,.015,gas);
+}
+)GLSL";
+// CAst: the photon ring is redrawn over the traced scene by its own program, since
+// extra tracing code in the main one slows every pixel. One instance per sample
+// lets the GPU trace a pixel's slow rays side by side.
+inline const std::string ringCode = traceCode + R"GLSL(
+// CAst: signed margin between capture and escape, zero for rays that wind onto
+// the photon orbit. It is the radial potential 1+(a^2-l^2-q)u^2+2ku^3-a^2qu^4 at
+// its minimum, smooth across the screen and found without tracing. Rays that
+// start beyond the orbit and move away from it never reach it: margin 1.
+float photonMargin(vec2 pixel) {
+    float u,inward,l=0.0,q=0.0,a=0.0;
+    if(metric==0) {
+        vec2 screen=(2.0*pixel/resolution-1.0)*vec2(resolution.x/resolution.y,1);
+        vec3 local=normalize(viewForward+tan(fov*.5)*(screen.x*viewRight+screen.y*viewUp));
+        l=distanceRg*length(local.xy)/sqrt(1.0-2.0/distanceRg);inward=local.z;
+    } else {
+        KerrState state;
+        if(!kerrLaunch(pixel,state,l,q)) return 1.0;
+        a=spin;inward=state.radial.y;
+    }
+    float k=(l+a)*(l+a)+q,c=l*l+q-a*a;
+    if(c<=0.0 || k<=0.0) return 1.0;
+    u=2.0*c/(3.0*k+sqrt(max(9.0*k*k-8.0*a*a*q*c,0.0)));
+    if((1.0/distanceRg-u)*inward>0.0) return 1.0;
+    return 1.0+u*u*(-c+u*(2.0*k-a*a*q*u));
+}
+// Margin and its change per pixel; false where a neighbor has none to compare.
+bool marginSlope(vec2 pixel,out float margin,out vec2 slope) {
+    margin=photonMargin(pixel);
+    float right=photonMargin(pixel+vec2(1,0)),above=photonMargin(pixel+vec2(0,1));
+    slope=vec2(right,above)-margin;
+    return max(margin,max(right,above))<1.0;
+}
+// Around the photon ring each successive image of the disk is about 20 times
+// thinner, so one sample per pixel breaks it into dots. Pixels within ringReach
+// of the exact critical curve average samples spread across the ring instead,
+// more of them the closer they are, because these rays are slow to trace.
+uniform float ringReach,ringSamples;
+)GLSL";
+// Covers only the tiles the ring crosses; the rest collapse to nothing.
+inline const std::string ringVertex = "#version 330 core\nout vec2 uv;\nvec4 color;\n" + ringCode + R"GLSL(
+uniform ivec2 tiles;
+uniform float tileSize;
+uniform int firstSample;
+flat out float ringIndex;
+bool crossed(vec2 pixel) {
+    float margin;vec2 slope;
+    if(!marginSlope(pixel,margin,slope)) return false;
+    // Twice the distance to the farthest pixel this probe stands for.
+    return abs(margin)<2.0*length(slope)*(ringReach+tileSize*.5);
+}
+void main() {
+    int tile=gl_VertexID/6,corner=gl_VertexID%6;
+    vec2 base=vec2(tile%tiles.x,tile/tiles.x);
+    bool visible=false;
+    for(int i=0;i<9;++i) visible=visible || crossed((base+.5*vec2(i%3,i/3))*tileSize);
+    vec2 p=(base+vec2(corner==1||corner==2||corner==4,corner==2||corner==4||corner==5))*tileSize;
+    uv=p/resolution;ringIndex=float(firstSample+gl_InstanceID);
+    gl_Position=visible?vec4(uv*2.0-1.0,0,1):vec4(2,2,2,1);
+}
+)GLSL";
+inline const std::string ringFragment = fragmentHeader + ringCode + R"GLSL(
+flat in float ringIndex;
+bool nearPhotonRing(vec2 pixel,out vec2 across,out float offset) {
+    float margin;
+    if(!marginSlope(pixel,margin,across)) return false;
+    float slope=length(across);
+    across/=max(slope,1e-12);offset=abs(margin)/max(slope,1e-12);
+    return slope>0.0 && offset<ringReach;
+}
+void main() {
+    vec2 p=uv*resolution,across;float offset;
+    if(!nearPhotonRing(p,across,offset)) discard;
+    float count=max(ceil(ringSamples/max(offset,1.0)),float(samples));
+    if(ringIndex>=count) discard;
+    float n=(ringIndex+.5)/count-.5,t=fract(ringIndex*.618034+.5)-.5;
+    vec3 light=traceRay(p+n*across+t*vec2(-across.y,across.x));
+    color=vec4(light,shadowMask(light))/count;
+}
+)GLSL";
+inline const std::string rayFragment = fragmentHeader + traceCode + R"GLSL(
 // CAst: decorative stars over the Milky Way, drawn after tracing. Each star is
 // a point on the lensed sky: screen derivatives of the escaped direction map
 // its offset into pixels, so it is drawn about one pixel wide wherever lensing
@@ -551,37 +664,107 @@ void main() {
         if(skyWeight>0.0 && edge<.5)
             result+=skyWeight*(1.0-2.0*edge)*starOverlay(skyDirection,dx,dy,skyPanorama,unlensedArea);
     }
-    color=vec4(result,1);
+    color=vec4(result,shadowMask(result));
 }
 )GLSL";
 
-inline constexpr char blurFragment[] = R"GLSL(#version 330 core
+// CAst: wide glow. The bright part of the scene is halved repeatedly down to a
+// few pixels, then summed back up, so light spreads from a tight core to most of
+// the frame at little cost. Alpha carries the shadow mask through the same blur.
+inline constexpr char glowDownFragment[] = R"GLSL(#version 330 core
 in vec2 uv; out vec4 color;
 uniform sampler2D source;
-uniform vec2 direction;
+uniform vec2 texel;
 uniform int extractBright;
-vec3 sampleLight(vec2 p) {
-    vec3 v=texture(source,p).rgb;
-    return extractBright!=0?max(v-vec3(.8),vec3(0)):v;
+vec3 fetch(vec2 offset) {
+    vec3 v=min(texture(source,uv+offset*texel).rgb,vec3(64));
+    if(extractBright==0) return v;
+    // Soft knee: gas glows, the Milky Way does not.
+    float peak=max(max(v.r,v.g),v.b),knee=clamp(peak-.35,0.0,.9);
+    return v*max(knee*knee/1.8,peak-.8)/max(peak,1e-4);
+}
+// On the first pass, weigh boxes by inverse brightness so single-pixel glints
+// and the thin photon ring do not make the glow flicker.
+vec4 box(vec3 a,vec3 b,vec3 c,vec3 d,float weight) {
+    vec3 v=(a+b+c+d)*.25;
+    if(extractBright!=0) weight/=1.0+max(max(v.r,v.g),v.b);
+    return vec4(v,1)*weight;
 }
 void main() {
-    vec3 v=sampleLight(uv)*.227027;
-    v+=(sampleLight(uv+direction*1.384615)+sampleLight(uv-direction*1.384615))*.316216;
-    v+=(sampleLight(uv+direction*3.230769)+sampleLight(uv-direction*3.230769))*.070270;
-    color=vec4(v,1);
+    vec3 a=fetch(vec2(-2,-2)),b=fetch(vec2(0,-2)),c=fetch(vec2(2,-2));
+    vec3 d=fetch(vec2(-2,0)),e=fetch(vec2(0,0)),f=fetch(vec2(2,0));
+    vec3 g=fetch(vec2(-2,2)),h=fetch(vec2(0,2)),i=fetch(vec2(2,2));
+    vec3 j=fetch(vec2(-1,-1)),k=fetch(vec2(1,-1)),l=fetch(vec2(-1,1)),m=fetch(vec2(1,1));
+    vec4 sum=box(j,k,l,m,.5)+box(a,b,d,e,.125)+box(b,c,e,f,.125)+box(d,e,g,h,.125)+box(e,f,h,i,.125);
+    float shadow=(texture(source,uv+vec2(-1,-1)*texel).a+texture(source,uv+vec2(1,-1)*texel).a
+        +texture(source,uv+vec2(-1,1)*texel).a+texture(source,uv+vec2(1,1)*texel).a)*.25;
+    color=vec4(sum.rgb/sum.a,shadow);
+}
+)GLSL";
+// Tent-filtered upsample, blended onto the next finer level.
+inline constexpr char glowUpFragment[] = R"GLSL(#version 330 core
+in vec2 uv; out vec4 color;
+uniform sampler2D source;
+uniform vec2 texel;
+uniform float weight;
+vec4 at(float x,float y) {return texture(source,uv+vec2(x,y)*texel);}
+void main() {
+    vec4 v=at(0,0)*4.0+(at(-1,0)+at(1,0)+at(0,-1)+at(0,1))*2.0+at(-1,-1)+at(1,-1)+at(-1,1)+at(1,1);
+    color=v*weight/16.0;
+}
+)GLSL";
+// Horizontal lens streak from the hottest gas only: one vertical pass softens its
+// edges, then three horizontal passes of growing stride make one long tail.
+inline constexpr char streakFragment[] = R"GLSL(#version 330 core
+in vec2 uv; out vec4 color;
+uniform sampler2D source;
+uniform vec2 stride;
+uniform int extractBright;
+void main() {
+    vec3 sum=vec3(0);float total=0.0;
+    for(int i=-6;i<=6;++i) {
+        vec3 v=texture(source,uv+float(i)*stride).rgb;
+        if(extractBright!=0) {float peak=max(max(v.r,v.g),v.b);v*=max(peak-1.8,0.0)/max(peak,1e-4);}
+        float w=exp(-.09*float(i*i));
+        sum+=v*w;total+=w;
+    }
+    color=vec4(sum/total,1);
 }
 )GLSL";
 inline constexpr char postFragment[] = R"GLSL(#version 330 core
 in vec2 uv; out vec4 color;
-uniform sampler2D scene,bloomTexture;
-uniform float exposure,bloom;
+uniform sampler2D scene,bloomTexture,streakTexture;
+uniform float exposure,bloom,streak;
 uniform int diagnostic;
+// CAst: filmic curve on the brightest channel, keeping hue. The shoulder reaches
+// white at 24 instead of clipping near 4, so the inner disk keeps its detail.
+// Color then bleeds to white channel by channel: ember, gold, white-hot.
+vec3 toneMap(vec3 v) {
+    const float a=1.42,shoulder=.985,white=20.0,midIn=.18,midOut=.24;
+    float wa=pow(white,a),wd=pow(white,a*shoulder),ma=pow(midIn,a),md=pow(midIn,a*shoulder);
+    float b=(-ma+wa*midOut)/((wd-md)*midOut),c=(wd*ma-wa*md*midOut)/((wd-md)*midOut);
+    float peak=max(max(v.r,v.g),max(v.b,1e-6)),x=min(peak,white);
+    float y=clamp(pow(x,a)/(pow(x,a*shoulder)*b+c),0.0,1.0);
+    vec3 ratio=mix(v/peak,vec3(1),pow(vec3(y),vec3(12.0,9.0,14.0)));
+    return y*ratio;
+}
+float hash(vec2 p) {
+    vec3 q=fract(vec3(p.xyx)*.1031);q+=dot(q,q.yzx+33.33);
+    return fract((q.x+q.y)*q.z);
+}
 void main() {
     vec3 v=texture(scene,uv).rgb;
     if(diagnostic==0) {
-        v=(v+bloom*texture(bloomTexture,uv).rgb)*exposure;
-        v=(v*(2.51*v+.03))/(v*(2.43*v+.59)+.14);
-        v=pow(clamp(v,0.0,1.0),vec3(1.0/2.2));
+        vec4 wide=texture(bloomTexture,uv);
+        vec3 glow=bloom*wide.rgb+streak*texture(streakTexture,uv).rgb*vec3(1.0,.72,.50);
+        // Hold the glow back over the shadow. The blurred mask has no hard edge
+        // and covers the sliver of sky inside the disk too.
+        float shield=smoothstep(.04,.30,wide.a);
+        v=(v+glow*(1.0-.94*shield))*exposure;
+        v=pow(clamp(toneMap(v),0.0,1.0),vec3(1.0/2.2));
+        // Triangular dither of one 8-bit step hides banding; black stays black.
+        float noise=hash(gl_FragCoord.xy)+hash(gl_FragCoord.xy+vec2(71.3,19.7))-1.0;
+        v+=noise/255.0*smoothstep(vec3(0),vec3(3.0/255.0),v);
     }
     color=vec4(v,1);
 }

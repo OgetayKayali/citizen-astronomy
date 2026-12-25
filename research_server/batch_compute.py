@@ -8,18 +8,20 @@ from uuid import UUID
 from photometry_app.core.research_storage import RESULTS as OUTPUT, prepare_results
 if __package__:
     from .ztf_work import ENGINE, RECOVERY, validate_report
-    from .nea_work import (NEA_ENGINE, NEA_FOLLOWUP, OC_ENGINE, OC_FOLLOWUP,
+    from .nea_work import (NEA_ENGINE, NEA_FOLLOWUP, OC_ENGINE, OC_FOLLOWUP, SOLAR_ENGINE, SOLAR_FOLLOWUP,
                            TESS_ENGINE, TESS_FOLLOWUP, expand_any, is_nea_followup, is_nea_manifest,
                            validate_any_report, validate_nea_report)
     from .oc_work import OC_ENGINES, OC_VERSION, is_oc_followup, is_oc_manifest
+    from .solar_work import (SOLAR_ENGINES, SOLAR_VERSION, build_solar_report, is_solar_followup, is_solar_manifest)
     from .tess_work import (EB_ENGINE, EB_VERSION, eb_report, is_tess_followup, is_tess_manifest,
                             tess_candidate_in_range, tess_followup_in_range, validate_tess_report)
 else:
     from ztf_work import ENGINE, RECOVERY, validate_report
-    from nea_work import (NEA_ENGINE, NEA_FOLLOWUP, OC_ENGINE, OC_FOLLOWUP,
+    from nea_work import (NEA_ENGINE, NEA_FOLLOWUP, OC_ENGINE, OC_FOLLOWUP, SOLAR_ENGINE, SOLAR_FOLLOWUP,
                           TESS_ENGINE, TESS_FOLLOWUP, expand_any, is_nea_followup, is_nea_manifest,
                           validate_any_report, validate_nea_report)
     from oc_work import OC_ENGINES, OC_VERSION, is_oc_followup, is_oc_manifest
+    from solar_work import (SOLAR_ENGINES, SOLAR_VERSION, build_solar_report, is_solar_followup, is_solar_manifest)
     from tess_work import (EB_ENGINE, EB_VERSION, eb_report, is_tess_followup, is_tess_manifest,
                            tess_candidate_in_range, tess_followup_in_range, validate_tess_report)
 
@@ -210,7 +212,7 @@ def _saved_tess_report(path, unit, batch, engine):
     return tess_report(result, followup=followup)
 
 
-def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None, gpu_pace=None, oc_provider=None):
+def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None, gpu_pace=None, oc_provider=None, on_preview=None):
     import requests
     from photometry_app.core import research_images as store
 
@@ -225,19 +227,24 @@ def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None
     assignment = str(UUID(lease["id"]))
     unit = lease["manifest"]
     engine = lease.get("engine_version")
-    oc = (engine in OC_ENGINES or is_oc_manifest(unit))
-    oc_fup = (engine == OC_FOLLOWUP or is_oc_followup(unit))
+    solar = engine in SOLAR_ENGINES or is_solar_manifest(unit)
+    solar_fup = engine == SOLAR_FOLLOWUP or is_solar_followup(unit)
+    if solar and lease.get("science_version") not in (None, SOLAR_VERSION):
+        raise ValueError("Incompatible solar survey lease")
+    oc = (not solar) and (engine in OC_ENGINES or is_oc_manifest(unit))
+    oc_fup = (not solar) and (engine == OC_FOLLOWUP or is_oc_followup(unit))
     if oc and lease.get("science_version") not in (None, OC_VERSION):
         raise ValueError("Incompatible O-C survey lease")
-    binary = (not oc) and engine == EB_ENGINE
+    binary = (not solar) and (not oc) and engine == EB_ENGINE
     if binary != (lease.get("science_version") == EB_VERSION):
         raise ValueError("Incompatible binary survey lease")
-    tess = (not oc) and (binary or engine in (TESS_ENGINE, TESS_FOLLOWUP) or is_tess_manifest(unit))
-    tess_fup = (not oc) and (engine == TESS_FOLLOWUP or is_tess_followup(unit))
-    nea = (not oc) and (not tess) and (engine in (NEA_ENGINE, NEA_FOLLOWUP) or is_nea_manifest(unit))
-    nea_fup = (not oc) and (not tess) and (engine == NEA_FOLLOWUP or is_nea_followup(unit))
-    recovery = (not oc) and (not tess) and (not nea) and ("station" in unit)
+    tess = (not solar) and (not oc) and (binary or engine in (TESS_ENGINE, TESS_FOLLOWUP) or is_tess_manifest(unit))
+    tess_fup = (not solar) and (not oc) and (engine == TESS_FOLLOWUP or is_tess_followup(unit))
+    nea = (not solar) and (not oc) and (not tess) and (engine in (NEA_ENGINE, NEA_FOLLOWUP) or is_nea_manifest(unit))
+    nea_fup = (not solar) and (not oc) and (not tess) and (engine == NEA_FOLLOWUP or is_nea_followup(unit))
+    recovery = (not solar) and (not oc) and (not tess) and (not nea) and ("station" in unit)
     resolved_engine = (
+        (SOLAR_FOLLOWUP if solar_fup else SOLAR_ENGINE) if solar else
         (OC_FOLLOWUP if oc_fup else OC_ENGINE) if oc else
         EB_ENGINE if binary else
         (TESS_FOLLOWUP if tess_fup else TESS_ENGINE) if tess else
@@ -245,7 +252,7 @@ def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None
         (RECOVERY if recovery else ENGINE)
     )
     batch = expand_any(unit, resolved_engine)
-    science = lease.get("science_version") in (1, 2, 3, EB_VERSION, OC_VERSION)
+    science = lease.get("science_version") in (1, 2, 3, EB_VERSION, OC_VERSION, SOLAR_VERSION)
     fingerprint = hashlib.sha256(json.dumps(unit,sort_keys=True).encode()).hexdigest()
     destination = output / assignment
     saved = destination / "submission.json"
@@ -340,7 +347,7 @@ def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None
                 if checkpoint:
                     checkpoint(f"Downloading image {i+1} of {total}", 4 + 44*i//total)
                 url = frame["url"]
-                path = Path(temp) / (f"frame_{i}.fits" if (recovery or nea) else url.rsplit("/",1)[1])
+                path = Path(temp) / (f"frame_{i}.fits" if (recovery or nea or solar) else url.rsplit("/",1)[1])
                 print("Fetching",path.name,flush=True)
                 if recovery and batch["observer"]=="W84":
                     hashes[path.name]=decam_cutout(session,frame,path,before_write=guard)
@@ -350,7 +357,21 @@ def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None
                 paths.append(path)
             if storage:
                 storage.check_free(output)
-            if nea:
+            if solar:
+                from photometry_app.core import solar_survey
+                hash_list = [hashes[p.name] for p in paths]
+                pv_dir = destination / "preview"
+                if solar_fup:
+                    result = solar_survey.analyse_solar_followup(
+                        batch, paths, hash_list, checkpoint=checkpoint,
+                        preview_dir=pv_dir, on_preview=on_preview,
+                    )
+                else:
+                    result = solar_survey.analyse_solar_batch(
+                        batch, paths, hash_list, backend="auto", gpu_pace=gpu_pace,
+                        checkpoint=checkpoint, preview_dir=pv_dir, on_preview=on_preview,
+                    )
+            elif nea:
                 from photometry_app.core import nea_pipeline
                 from photometry_app.core.research_cpu import frame_workers
                 if nea_fup:
@@ -385,7 +406,8 @@ def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None
                      dict(engine=resolved_engine, manifest=unit, sha256=hashes, result=result), storage=storage)
     if checkpoint and tess and not binary:
         checkpoint("Preparing TESS report", 97)
-    report = (eb_report(result, unit, assignment) if binary else
+    report = (build_solar_report(result, assignment, followup=solar_fup) if solar else
+              eb_report(result, unit, assignment) if binary else
               tess_report(result, followup=tess_fup) if tess else
               nea_report(result, list(hashes.values()), followup=nea_fup) if nea else
               recovery_report(result,list(hashes.values())) if recovery else

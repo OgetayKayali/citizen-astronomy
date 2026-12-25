@@ -40,6 +40,7 @@ $RequiredPaths = @(
     "research_server\ztf_work.py",
     "research_server\nea_work.py",
     "research_server\oc_work.py",
+    "research_server\solar_work.py",
     "research_server\tess_work.py",
     "research_server\tess_fits.py",
     "packaging\hooks",

@@ -348,7 +348,8 @@ def campaign_card(c, join, start, active_campaign, show_details, *, detail=False
     is_nea = c.get("engine_version") == "cast-nea-track-v1"
     is_binary = c.get("engine_version") == "cast-tess-eb-v1"
     is_tess = is_binary or c.get("engine_version") == "cast-tess-diff-v1"
-    size = "1.71" if is_tess else "1.92"
+    is_solar = c.get("engine_version") == "cast-solar-survey-v1"
+    size = "0.25" if is_solar else "1.71" if is_tess else "1.92"
     size_label = (f"{size} GB max" if "members" in c and not detail else f"Up to {size} GB per batch")
     subtitle = _label(f"{status} · {hardware} · {size_label}", "joined" if current else "subtle")
     subtitle.setToolTip(f"Up to {size} GB per survey batch, excluding retries")
@@ -431,7 +432,7 @@ def campaign_card(c, join, start, active_campaign, show_details, *, detail=False
     else:
         name.addStretch()
         box.addWidget(_CampaignRow(title, values, top, captions, art))
-    if c.get("archive_mode") == "both" and not is_nea and not is_tess:
+    if c.get("archive_mode") == "both" and not is_nea and not is_tess and not is_solar:
         box.addWidget(_label("DECam follow-up · Up to 6.2 GB, one exposure at a time.", "amber"))
     if not is_compat:
         reason = gpu_note or "These tasks require a compatible NVIDIA GPU with CUDA driver support."
@@ -456,12 +457,18 @@ def campaign_card(c, join, start, active_campaign, show_details, *, detail=False
     elif is_nea and not c.get("objective"):
         box.addWidget(_label("Search high-cadence DECam and ZTF telescope sequences for fast-moving near-Earth asteroids "
                              "using GPU synthetic tracking. Your computer checks multiple speed bands and time-shuffled controls.", "bodyText"))
-    elif (not is_nea) and (not is_tess) and ("ZTF" in c["title"] or c.get("copies")) and "Zwicky Transient Facility" not in (c.get("objective") or ""):
+    elif is_solar and not c.get("objective"):
+        box.addWidget(_label("Scan SOHO, GOES-19 CCOR-1, NASA PUNCH, STEREO, Parker Solar Probe and Solar Orbiter "
+                             "sequences for near-Sun comets and inner-heliosphere asteroids.", "bodyText"))
+    elif (not is_nea) and (not is_tess) and (not is_solar) and ("ZTF" in c["title"] or c.get("copies")) and "Zwicky Transient Facility" not in (c.get("objective") or ""):
         box.addWidget(_label("Help look for asteroids in images from the Zwicky Transient Facility (ZTF). "
                              "Your computer looks for objects that move against the background stars.","bodyText"))
     if "members" in c:
         rates = [f"Initial search {c['survey_rc']:,} RC"]
-        if is_tess:
+        if is_solar:
+            if c["archive_mode"] != "off":
+                rates.append(f"Cross-observatory follow-up {c.get('tess_rc', 80):,} RC")
+        elif is_tess:
             if c["archive_mode"] != "off":
                 rates.append(f"TESS follow-up {c.get('tess_rc', 50):,} RC")
         else:
@@ -475,7 +482,9 @@ def campaign_card(c, join, start, active_campaign, show_details, *, detail=False
                                 ("Accepted runs",f"{c['accepted']:,} / {c['runs']:,}")]))
         box.addWidget(progress("Accepted runs",c["accepted"],c["runs"]))
     if c.get("catalog_enabled"):
-        if is_tess:
+        if is_solar:
+            box.addWidget(_label("CAst screens moving candidates against JPL planet ephemerides and known Sungrazer comet catalogs."))
+        elif is_tess:
             box.addWidget(_label("CAst checks vetted transit candidates against NASA Exoplanet Archive, ExoFOP-TESS, "
                                  "eclipsing binary catalogs, and Gaia DR3."))
         else:
@@ -497,7 +506,10 @@ def campaign_card(c, join, start, active_campaign, show_details, *, detail=False
             "When CAst estimates an object's path, it looks for other nights when a telescope "
             "photographed that part of the sky. Each new set of images can add a follow-up task."))
     if c.get("copies") and "pairs" in c and not is_binary:
-        if is_tess:
+        if is_solar:
+            lay.addWidget(_label(f"Solar candidates   {c['pairs']:,}     ·     Unmatched leads   {c['fitted']:,}"
+                                 f"     ·     Cross-observatory links   {c['refined']:,}", "bodyText"))
+        elif is_tess:
             lay.addWidget(_label(f"Transit candidates   {c['pairs']:,}     ·     Unmatched leads   {c['fitted']:,}"
                                  f"     ·     Multi-sector confirmed   {c['refined']:,}","bodyText"))
         else:
@@ -505,8 +517,9 @@ def campaign_card(c, join, start, active_campaign, show_details, *, detail=False
             lay.addWidget(_label(f"{lead_caption}   {c['pairs']:,}     ·     First estimates of an orbit   {c['fitted']:,}"
                                  f"     ·     Orbits updated with more observations   {c['refined']:,}","bodyText"))
     if is_compat:
-        if is_nea and gpu and gpu_note:
-            lay.addWidget(_label(f"GPU worker   ·   {gpu_note}"))
+        if (is_nea or is_solar) and gpu and gpu_note:
+            label = "GPU/CPU worker" if is_solar else "GPU worker"
+            lay.addWidget(_label(f"{label}   ·   {gpu_note}"))
         else:
             n = available_cpus()
             lay.addWidget(_label(f"CPU worker   ·   {n} logical CPU{'s' if n != 1 else ''} available on this PC"))

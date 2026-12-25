@@ -11,7 +11,7 @@ import tempfile
 
 from PySide6.QtCore import QDir, QFileDevice, QObject, QProcess, QSaveFile, QIODevice, Signal
 
-from photometry_app.core.research_storage import GB, StorageLimits, is_disk_full
+from photometry_app.core.research_storage import GB, RESULTS, StorageLimits, is_disk_full
 from photometry_app.ui.research_language import stage_text
 from photometry_app.ui.research_storage import Scratch
 
@@ -65,6 +65,21 @@ def _load_oc_protocol():
     return module
 
 
+def _load_solar_protocol():
+    path = SCRIPT.with_name("solar_work.py")
+    if getattr(sys, "frozen", False):
+        from research_server import solar_work
+        return solar_work
+    if not SCRIPT.is_file() or not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("_cast_solar_work", path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _load_nea_protocol(ztf_mod, tess_mod=None):
     path = SCRIPT.with_name("nea_work.py")
     if getattr(sys, "frozen", False):
@@ -76,12 +91,16 @@ def _load_nea_protocol(ztf_mod, tess_mod=None):
         tess_mod = _load_tess_protocol()
     # The shared codec imports its siblings by bare name outside a package.
     oc_mod = _load_oc_protocol()
+    solar_mod = _load_solar_protocol()
     prev_ztf = sys.modules.get("ztf_work")
     prev_tess = sys.modules.get("tess_work")
     prev_oc = sys.modules.get("oc_work")
+    prev_solar = sys.modules.get("solar_work")
     sys.modules["ztf_work"] = ztf_mod
     if oc_mod is not None:
         sys.modules["oc_work"] = oc_mod
+    if solar_mod is not None:
+        sys.modules["solar_work"] = solar_mod
     if tess_mod is not None:
         sys.modules["tess_work"] = tess_mod
     try:
@@ -104,16 +123,22 @@ def _load_nea_protocol(ztf_mod, tess_mod=None):
             sys.modules.pop("oc_work", None)
         else:
             sys.modules["oc_work"] = prev_oc
+        if prev_solar is None:
+            sys.modules.pop("solar_work", None)
+        else:
+            sys.modules["solar_work"] = prev_solar
 
 
 protocol = _load_protocol()
 tess_protocol = _load_tess_protocol()
+solar_protocol = _load_solar_protocol()
 nea_protocol = _load_nea_protocol(protocol, tess_protocol)
 ENGINE = protocol.ENGINE if protocol else None
 NEA_ENGINE = nea_protocol.NEA_ENGINE if nea_protocol else None
 TESS_ENGINE = tess_protocol.TESS_ENGINE if tess_protocol else None
 EB_ENGINE = tess_protocol.EB_ENGINE if tess_protocol else None
-SUPPORTED_ENGINES = tuple(e for e in (ENGINE, NEA_ENGINE, TESS_ENGINE, EB_ENGINE) if e)
+SOLAR_ENGINE = solar_protocol.SOLAR_ENGINE if solar_protocol else None
+SUPPORTED_ENGINES = tuple(e for e in (ENGINE, NEA_ENGINE, TESS_ENGINE, EB_ENGINE, SOLAR_ENGINE) if e)
 WORKER_UNAVAILABLE = "Research worker unavailable. Repair or reinstall CAst to restore it."
 LOW_SPACE = "Free space is low. Check the download and results drives in Worker → Advanced before restarting."
 
@@ -167,6 +192,11 @@ def expand_manifest(manifest, engine=None):
 
 def validate_manifest_report(report, frames, *, engine=None, science=False, recovery=False,
                              unit=None, assignment=None):
+    if solar_protocol is not None and engine in solar_protocol.SOLAR_ENGINES:
+        return solar_protocol.validate_solar_report(
+            report, frames, unit=unit, assignment=assignment,
+            followup=(engine == solar_protocol.SOLAR_FOLLOWUP),
+        )
     if EB_ENGINE and engine == EB_ENGINE:
         return tess_protocol.validate_eb_report(report, unit, assignment)
     if tess_protocol is not None and engine in (tess_protocol.TESS_ENGINE, tess_protocol.TESS_FOLLOWUP):
@@ -202,6 +232,7 @@ def resources_ready(folder: str = "", reserve: int = 2) -> str:
 
 class LocalJob(QObject):
     progress = Signal(str, int, bool)
+    preview = Signal(dict)
     done = Signal(dict)
     failed = Signal(str)
 
@@ -291,9 +322,13 @@ class LocalJob(QObject):
                 if "report" in event:
                     self._report = validate_manifest_report(
                         event["report"], self._frames, engine=self._engine,
-                        science=self._science in (1, 2, 3, 4), recovery=self._recovery,
+                        science=self._science in (1, 2, 3, 4, 6), recovery=self._recovery,
                         unit=self._unit, assignment=self._assignment,
                     )
+                elif "preview" in event:
+                    clean = self._validate_preview(event["preview"])
+                    if clean is not None:
+                        self.preview.emit(clean)
                 elif "error" in event:
                     self._error_text = worker_error(event, self._stage, self._batch)
                 else:
@@ -304,6 +339,41 @@ class LocalJob(QObject):
                     self._advance()
         except (KeyError, TypeError, ValueError):
             self._finish("The worker returned an invalid message.")
+
+    def _validate_preview(self, raw):
+        """Accept only local PNG preview files inside this assignment's private preview directory."""
+        if not isinstance(raw, dict):
+            return None
+        kind = raw.get("kind")
+        if kind not in ("field", "candidate"):
+            return None
+        root = (RESULTS / str(self._assignment) / "preview").resolve()
+
+        def _safe_png(val):
+            if not isinstance(val, str) or not val:
+                return None
+            try:
+                p = Path(val).resolve()
+            except OSError:
+                return None
+            if p.suffix.lower() != ".png" or not p.is_file() or not p.is_relative_to(root):
+                return None
+            return str(p)
+
+        main_path = _safe_png(raw.get("path"))
+        if not main_path:
+            return None
+        frames = [fp for fp in (_safe_png(x) for x in (raw.get("frames") or [])[:24]) if fp]
+        labels = [str(x)[:120] for x in (raw.get("frame_labels") or [])[:len(frames)]]
+        return {
+            "kind": kind,
+            "path": main_path,
+            "title": str(raw.get("title") or "")[:120],
+            "caption": str(raw.get("caption") or "")[:200],
+            "batch": str(raw.get("batch") or self._batch)[:80],
+            "frames": frames,
+            "frame_labels": labels,
+        }
 
     def _error(self, error):
         if error == QProcess.ProcessError.FailedToStart:

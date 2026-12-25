@@ -57,7 +57,7 @@ Click the view, then use the mouse and keys:
 | Wheel | Move closer or farther |
 | W A S D, Q E | Fly; hold Shift for three times the speed |
 | Space | Pause or play |
-| R | Reset the scene |
+| R | Reset the scene to the opening shot |
 | F1 | Hide or show the controls |
 
 Movement slows near the horizon. **Smoothing** under **Camera** sets how quickly the view follows; zero is immediate.
@@ -78,7 +78,7 @@ Under **Video export**, choose a **Camera preset**, then **Resolution**, **Frame
 - **Spin**: dimensionless spin a*, 0 to 0.9, for a prograde disk. **Cinematic 0.6** restores the default spin and cinematic colors.
 - **Horizon / ISCO**: the horizon radius and the innermost stable circular orbit, in rg (GM/c²).
 - **Pause / Play** and **Reset scene**.
-- **Physical appearance**: adds gravitational redshift, gas Doppler shifts, and g⁴ brightness. Off is **cinematic color / balanced brightness**.
+- **Physical appearance**: adds gravitational redshift, gas Doppler shifts, and g⁴ brightness. Off is **cinematic color**, where **Doppler contrast** sets how lopsided the disk's brightness is.
 
 ### Camera
 
@@ -100,7 +100,8 @@ Under **Video export**, choose a **Camera preset**, then **Resolution**, **Frame
   - **Star overlay**: adds sharp, colored stars over the Milky Way. Each star stays a point about one pixel wide wherever lensing moves it, and stars near the black hole brighten with the lensing magnification. By default the stars are decorative, at random positions. Its controls are **Star brightness**, **Star density** (how many stars, at unchanged brightness), **Star size**, **Star color** (0 is all white), and **Follow Milky Way** (0 spreads stars evenly; 1 crowds them into the bright galactic band).
   - **Real catalog stars**: replaces the random stars with real Hipparcos stars (about 99,000 to magnitude 9.5) at their true positions behind the Milky Way, colored by their measured B-V color. It reads the catalog Sky Atlas has already saved. If there is none yet, random stars stay on screen and **Download star catalog** fetches it into Sky Atlas's catalog folder. **Faintest star** hides stars fainter than the chosen magnitude; about 6.5 matches a dark naked-eye sky. Brightness is compressed for display: each magnitude steps by 1.585× instead of the real 2.512×, so faint stars stay visible. Lensed images that the black hole stretches too far fade out rather than being drawn wrong. Density and Follow Milky Way don't apply here, because real stars already follow the galaxy.
 - **Space blending**: lets the lensed sky show through dim gas. Volumetric cinematic emission with the star background only.
-- **Golden inner disk**: golden-yellow inner gas fading to orange outskirts.
+- **Golden inner disk**: white-hot inner gas fading through gold and orange to deep ember outskirts. Brighter filaments are also hotter in color.
+- **Doppler contrast**: brightens gas moving toward you and dims gas moving away, with a slight blue and red lean, while keeping the golden palette. 0 is balanced. It is an artistic strength, not a calibrated one; **Physical appearance** uses the full calculated shift instead.
 - **Fine orbiting particles**: tiny hot glints in the disk's own color that ride the orbiting gas and flare like Iridium satellites, brightening quickly and then fading out. Some last much longer than others. They are purely decorative and are not simulated particles. When they are on, these controls appear:
   - **Particle amount**: how many glints flare at once. Brightness stays the same.
   - **Particle brightness**: peak brightness of each glint relative to the gas around it.
@@ -128,7 +129,9 @@ These effects apply only to cinematic emission view.
 ### Appearance & quality
 
 - **Background**: Stars, Lensing grid, or Black.
-- **Exposure** and **Bloom**.
+- **Exposure**.
+- **Bloom**: glow that spreads from the brightest gas across the frame. It is held back over the shadow so the hole stays black.
+- **Lens streak**: a soft horizontal streak from the hottest gas, like a cinema lens. 0 turns it off.
 - **Ray accuracy**: Preview, Standard, or Fine integration steps.
 - **Render scale**: draws the view at a fraction of the window size. **Save PNG...** uses it too; movie exports always render at full resolution.
 - **4 samples per pixel**: antialiasing.

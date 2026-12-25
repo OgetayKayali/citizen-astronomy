@@ -46,9 +46,10 @@ char const* const skyCredit="Milky Way: ESA Gaia Sky 2020";
 std::string skyCreditDetail="CAst Milky Way texture";
 std::string starCatalogNote;
 struct Settings {
-    float distance=60, inclination=80, yaw=0, fov=45, outer=20;
-    float pan=0,tilt=0,roll=0,cameraSmoothing=.18f,moveSpeed=15;
-    float mass=100, speed=1200, temperature=6500, exposure=1.0f, bloom=.18f;
+    // CAst: the opening shot sits close and low, tilted, with the hole off-center.
+    float distance=30, inclination=84, yaw=0, fov=55, outer=24;
+    float pan=-5,tilt=0,roll=-14,cameraSmoothing=.18f,moveSpeed=15;
+    float mass=100, speed=1200, temperature=6500, exposure=1.0f, bloom=.6f, streak=.35f;
     float scale=.75f, orbitSpeed=3;
     float uiScale=1;
     float spin=.6f;
@@ -60,16 +61,16 @@ struct Settings {
     int flowGrid=128,flowView=0;
     int flowBackend=0;
     float viscosity=.08f,stirring=.4f;
-    float detailContrast=2.f;
+    float detailContrast=2.f,doppler=.5f;
     float outerFade=.35f;
     bool milkyWay=true,cinematicGrade=true,particles=true;
-    float skyBrightness=.10f,skyRotation=-65.f,particleStrength=1.f;
+    float skyBrightness=.48f,skyRotation=-65.f,particleStrength=1.f;
     float particleBrightness=1.f,particleSize=1.f,particleSizeVariety=1.f,particleLifetime=1.f,particleWhiteness=0.f;
-    float skyContrast=1.f,skySaturation=1.f,skyBlackPoint=0.f,skyWarmth=0.f;
-    bool stars=false;
-    float starBrightness=1.f,starDensity=1.f,starSize=1.f,starColor=.7f,starFollow=.5f;
-    bool starCatalog=false;
-    float starMagnitudeLimit=8.f;
+    float skyContrast=1.6f,skySaturation=1.6f,skyBlackPoint=.04f,skyWarmth=0.f;
+    bool stars=true;
+    float starBrightness=1.6f,starDensity=1.f,starSize=.85f,starColor=.7f,starFollow=.5f;
+    bool starCatalog=true;
+    float starMagnitudeLimit=7.f;
     float spaceBlend=1.f;
     bool physical=false, disk=true, delays=true, play=true, orbit=false;
 };
@@ -89,8 +90,8 @@ GLuint shader(GLenum type,char const* text) {
     if(!ok) { char log[8192]{}; gl_get_shader_info_log(s,sizeof(log),nullptr,log); gl_delete_shader(s); throw std::runtime_error(log); }
     return s;
 }
-GLuint program(char const* fragment) {
-    GLuint v=shader(GL_VERTEX_SHADER,blackhole_view::vertex),f=shader(GL_FRAGMENT_SHADER,fragment),p=gl_create_program();
+GLuint program(char const* fragment,char const* vertexSource=blackhole_view::vertex) {
+    GLuint v=shader(GL_VERTEX_SHADER,vertexSource),f=shader(GL_FRAGMENT_SHADER,fragment),p=gl_create_program();
     gl_attach_shader(p,v); gl_attach_shader(p,f); gl_link_program(p); gl_delete_shader(v); gl_delete_shader(f);
     GLint ok=0; gl_get_program_iv(p,GL_LINK_STATUS,&ok);
     if(!ok) { char log[8192]{}; gl_get_program_info_log(p,sizeof(log),nullptr,log); gl_delete_program(p); throw std::runtime_error(log); }
@@ -194,8 +195,10 @@ public:
     void bind() const { for(int i=0;i<3;++i) texture(textures_[i],6+i); gl_active_texture(0x84C0); }
 };
 struct Renderer {
-    GLuint ray=program(blackhole_view::rayFragment.c_str()),blur=program(blackhole_view::blurFragment),post=program(blackhole_view::postFragment),vao=0;
-    Target scene,glowA,glowB;
+    GLuint ray=program(blackhole_view::rayFragment.c_str()),ring=program(blackhole_view::ringFragment.c_str(),blackhole_view::ringVertex.c_str()),glowDown=program(blackhole_view::glowDownFragment),glowUp=program(blackhole_view::glowUpFragment),
+        streak=program(blackhole_view::streakFragment),post=program(blackhole_view::postFragment),vao=0;
+    static constexpr int glowLevels=9;
+    Target scene,glow[glowLevels],streakA,streakB;
     CastSky sky;
     StarCatalog stars;
     std::unique_ptr<blackhole_view::FlowTexture> flow;
@@ -210,72 +213,134 @@ struct Renderer {
         flow->update(config,time,synchronous,time<lastFlowTime,s.flowBackend);lastFlowTime=time;
     }
     Renderer() { gl_gen_vertex_arrays(1,&vao); }
-    ~Renderer() { gl_delete_vertex_arrays(1,&vao); gl_delete_program(ray); gl_delete_program(blur); gl_delete_program(post); }
-    void draw(Settings const& s,double time,int width,int height,int x=0,int diagnostic=0,GLuint output=0) {
-        int w=std::max(1,static_cast<int>(width*s.scale)),h=std::max(1,static_cast<int>(height*s.scale));
-        gl_active_texture(0x84C0); scene.resize(w,h); glowA.resize(std::max(1,w/4),std::max(1,h/4)); glowB.resize(std::max(1,w/4),std::max(1,h/4));
-        glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST); gl_bind_vertex_array(vao);
-        scene.bind(); gl_use_program(ray);
+    ~Renderer() { gl_delete_vertex_arrays(1,&vao); gl_delete_program(ray); gl_delete_program(ring); gl_delete_program(glowDown); gl_delete_program(glowUp); gl_delete_program(streak); gl_delete_program(post); }
+    // Uniforms shared by the scene pass and the photon ring pass; p must be in use.
+    void setTraceUniforms(GLuint p,Settings const& s,double time,int w,int h,int diagnostic) {
         float yaw=s.yaw*pi/180,inc=s.inclination*pi/180;
-        vector(ray,"outward",blackhole::cameraOutward(yaw,inc));
-        vector(ray,"rightAxis",{std::cos(yaw),0,-std::sin(yaw)});
-        vector(ray,"upAxis",{-std::cos(inc)*std::sin(yaw),std::sin(inc),-std::cos(inc)*std::cos(yaw)});
+        vector(p,"outward",blackhole::cameraOutward(yaw,inc));
+        vector(p,"rightAxis",{std::cos(yaw),0,-std::sin(yaw)});
+        vector(p,"upAxis",{-std::cos(inc)*std::sin(yaw),std::sin(inc),-std::cos(inc)*std::cos(yaw)});
         auto view=blackhole_view::cameraFrame(cameraPose(s));
-        vector(ray,"viewForward",{view.forward.x,view.forward.y,view.forward.z});
-        vector(ray,"viewRight",{view.right.x,view.right.y,view.right.z});
-        vector(ray,"viewUp",{view.up.x,view.up.y,view.up.z});
-        gl_uniform_2f(gl_get_uniform_location(ray,"resolution"),static_cast<float>(w),static_cast<float>(h));
-        uniform(ray,"distanceRg",s.distance); uniform(ray,"fov",s.fov*pi/180); uniform(ray,"outerRadius",s.outer);
+        vector(p,"viewForward",{view.forward.x,view.forward.y,view.forward.z});
+        vector(p,"viewRight",{view.right.x,view.right.y,view.right.z});
+        vector(p,"viewUp",{view.up.x,view.up.y,view.up.z});
+        gl_uniform_2f(gl_get_uniform_location(p,"resolution"),static_cast<float>(w),static_cast<float>(h));
+        uniform(p,"distanceRg",s.distance); uniform(p,"fov",s.fov*pi/180); uniform(p,"outerRadius",s.outer);
         double a=s.metric==1?static_cast<double>(s.spin):0;
-        uniform(ray,"metric",s.metric); uniform(ray,"spin",static_cast<float>(a));
-        uniform(ray,"innerRadius",static_cast<float>(blackhole::kerrIsco(a)));
-        uniform(ray,"cameraLapse",static_cast<float>(std::sqrt(std::max(1e-8,1-2*s.distance/(s.distance*s.distance+a*a*std::cos(inc)*std::cos(inc))))));
-        uniform(ray,"timeRg",static_cast<float>(time)); uniform(ray,"temperature",s.temperature);
-        uniform(ray,"stepSize",s.quality==0?.04f:s.quality==1?.02f:.01f);
-        uniform(ray,"physical",static_cast<int>(s.physical)); uniform(ray,"backgroundMode",s.background);
-        uniform(ray,"diskEnabled",static_cast<int>(s.disk)); uniform(ray,"delays",static_cast<int>(s.delays));
-        uniform(ray,"samples",s.samples); uniform(ray,"diagnostic",diagnostic);
-        uniform(ray,"fluidModel",s.fluid?1:0);uniform(ray,"fluidEnabled",0);
-        uniform(ray,"radialProfile",4);uniform(ray,"fluidHistory",2);uniform(ray,"tracerHistory",3);
-        uniform(ray,"detailContrast",s.detailContrast);
-        uniform(ray,"outerFade",s.outerFade);
+        uniform(p,"metric",s.metric); uniform(p,"spin",static_cast<float>(a));
+        uniform(p,"innerRadius",static_cast<float>(blackhole::kerrIsco(a)));
+        uniform(p,"cameraLapse",static_cast<float>(std::sqrt(std::max(1e-8,1-2*s.distance/(s.distance*s.distance+a*a*std::cos(inc)*std::cos(inc))))));
+        uniform(p,"timeRg",static_cast<float>(time)); uniform(p,"temperature",s.temperature);
+        uniform(p,"stepSize",s.quality==0?.04f:s.quality==1?.02f:.01f);
+        uniform(p,"physical",static_cast<int>(s.physical)); uniform(p,"backgroundMode",s.background);
+        uniform(p,"diskEnabled",static_cast<int>(s.disk)); uniform(p,"delays",static_cast<int>(s.delays));
+        uniform(p,"samples",s.samples); uniform(p,"diagnostic",diagnostic);
+        uniform(p,"fluidModel",s.fluid?1:0);uniform(p,"fluidEnabled",0);
+        uniform(p,"radialProfile",4);uniform(p,"fluidHistory",2);uniform(p,"tracerHistory",3);
+        uniform(p,"detailContrast",s.detailContrast);uniform(p,"dopplerStrength",s.doppler);
+        uniform(p,"outerFade",s.outerFade);
         bool useSky=s.milkyWay && s.background==0 && diagnostic==0 && sky.ready();
-        uniform(ray,"milkyWayTexture",5);uniform(ray,"milkyWayEnabled",useSky?1:0);
+        uniform(p,"milkyWayTexture",5);uniform(p,"milkyWayEnabled",useSky?1:0);
         if(useSky) { gl_active_texture(0x84C5); texture(sky.get(),5); }
-        uniform(ray,"skyBrightness",s.skyBrightness);uniform(ray,"skyRotation",s.skyRotation*pi/180);
-        uniform(ray,"skyWidth",sky.width());
-        uniform(ray,"skyContrast",s.skyContrast);uniform(ray,"skySaturation",s.skySaturation);
-        uniform(ray,"skyBlackPoint",s.skyBlackPoint);uniform(ray,"skyWarmth",s.skyWarmth);
-        uniform(ray,"starsEnabled",s.stars?1:0);uniform(ray,"starBrightness",s.starBrightness);
-        uniform(ray,"starDensity",s.starDensity);uniform(ray,"starSize",s.starSize);
-        uniform(ray,"starColor",s.starColor);uniform(ray,"starFollow",s.starFollow);
+        uniform(p,"skyBrightness",s.skyBrightness);uniform(p,"skyRotation",s.skyRotation*pi/180);
+        uniform(p,"skyWidth",sky.width());
+        uniform(p,"skyContrast",s.skyContrast);uniform(p,"skySaturation",s.skySaturation);
+        uniform(p,"skyBlackPoint",s.skyBlackPoint);uniform(p,"skyWarmth",s.skyWarmth);
+        uniform(p,"starsEnabled",s.stars?1:0);uniform(p,"starBrightness",s.starBrightness);
+        uniform(p,"starDensity",s.starDensity);uniform(p,"starSize",s.starSize);
+        uniform(p,"starColor",s.starColor);uniform(p,"starFollow",s.starFollow);
         bool catalog=useSky && s.stars && s.starCatalog && stars.ready();
-        uniform(ray,"starCatalog",catalog?1:0);uniform(ray,"starGrid",stars.grid());
-        uniform(ray,"starMagnitudeLimit",s.starMagnitudeLimit);
-        uniform(ray,"starCells",6);uniform(ray,"starData",7);uniform(ray,"starColors",8);
+        uniform(p,"starCatalog",catalog?1:0);uniform(p,"starGrid",stars.grid());
+        uniform(p,"starMagnitudeLimit",s.starMagnitudeLimit);
+        uniform(p,"starCells",6);uniform(p,"starData",7);uniform(p,"starColors",8);
         if(catalog) stars.bind();
-        uniform(ray,"cinematicGrade",s.cinematicGrade?1:0);
-        uniform(ray,"spaceBlend",s.spaceBlend);
-        uniform(ray,"particlesEnabled",s.particles?1:0);uniform(ray,"particleStrength",s.particleStrength);
-        uniform(ray,"particleBrightness",s.particleBrightness);uniform(ray,"particleSize",s.particleSize);
-        uniform(ray,"particleSizeVariety",s.particleSizeVariety);uniform(ray,"particleLifetime",s.particleLifetime);
-        uniform(ray,"particleWhiteness",s.particleWhiteness);
-        uniform(ray,"volumeModel",s.volume && (!s.fluid || flowReady(time))?1:0);uniform(ray,"diskThickness",s.thickness);
-        uniform(ray,"diskOpacity",s.opacity);uniform(ray,"flowRadialCells",static_cast<float>(s.flowGrid));
-        if(flow && s.fluid) flow->bind(ray,s.flowView,time);
-        glDrawArrays(GL_TRIANGLES,0,3);
-        gl_use_program(blur); uniform(blur,"source",0);
-        for(int pass=0;pass<6;++pass) {
-            bool horizontal=pass%2==0;
-            auto& dst=horizontal?glowA:glowB; dst.bind();
-            texture(pass==0?scene.texture:(horizontal?glowB.texture:glowA.texture),0);
-            uniform(blur,"extractBright",pass==0?1:0);
-            gl_uniform_2f(gl_get_uniform_location(blur,"direction"),horizontal?1.5f/glowA.width:0,horizontal?0:1.5f/glowA.height);
+        uniform(p,"cinematicGrade",s.cinematicGrade?1:0);
+        uniform(p,"spaceBlend",s.spaceBlend);
+        uniform(p,"particlesEnabled",s.particles?1:0);uniform(p,"particleStrength",s.particleStrength);
+        uniform(p,"particleBrightness",s.particleBrightness);uniform(p,"particleSize",s.particleSize);
+        uniform(p,"particleSizeVariety",s.particleSizeVariety);uniform(p,"particleLifetime",s.particleLifetime);
+        uniform(p,"particleWhiteness",s.particleWhiteness);
+        uniform(p,"volumeModel",s.volume && (!s.fluid || flowReady(time))?1:0);uniform(p,"diskThickness",s.thickness);
+        uniform(p,"diskOpacity",s.opacity);uniform(p,"flowRadialCells",static_cast<float>(s.flowGrid));
+        if(flow && s.fluid) flow->bind(p,s.flowView,time);
+    }
+    // CAst: halve the bright scene into glow[0..last], then sum it back into glow[0].
+    // Level weights are a bell curve over size relative to the frame, so the glow
+    // looks the same at any resolution. Returns the coarsest level used.
+    int drawGlow(int w,int h,bool withStreak) {
+        int last=0;float weights[glowLevels]{},total=0;
+        for(int i=0;i<glowLevels;++i) {
+            int lw=w>>(i+1),lh=h>>(i+1);
+            if(i>0 && std::min(lw,lh)<4) break;
+            glow[i].resize(std::max(1,lw),std::max(1,lh));last=i;
+            float octave=std::log2(1080.f/glow[i].height);
+            weights[i]=std::exp(-.5f*std::pow((octave-3.9f)/1.7f,2.f));total+=weights[i];
+        }
+        gl_use_program(glowDown);uniform(glowDown,"source",0);
+        for(int i=0;i<=last;++i) {
+            Target const& src=i==0?scene:glow[i-1];
+            glow[i].bind();texture(src.texture,0);uniform(glowDown,"extractBright",i==0?1:0);
+            gl_uniform_2f(gl_get_uniform_location(glowDown,"texel"),1.f/src.width,1.f/src.height);
             glDrawArrays(GL_TRIANGLES,0,3);
         }
+        if(withStreak) {
+            int from=0;while(from<last && glow[from].height>150) ++from;
+            streakA.resize(glow[from].width,glow[from].height);streakB.resize(glow[from].width,glow[from].height);
+            gl_use_program(streak);uniform(streak,"source",0);
+            float aspect=static_cast<float>(h)/w;
+            Target* out[]={&streakA,&streakB,&streakA,&streakB};GLuint in[]={glow[from].texture,streakA.texture,streakB.texture,streakA.texture};
+            float const strides[]={.007f,.007f,.026f,.09f}; // Fractions of the frame height.
+            for(int pass=0;pass<4;++pass) {
+                out[pass]->bind();texture(in[pass],0);uniform(streak,"extractBright",pass==0?1:0);
+                
+                gl_uniform_2f(gl_get_uniform_location(streak,"stride"),pass==0?0:strides[pass]*aspect,pass==0?strides[0]:0);glDrawArrays(GL_TRIANGLES,0,3);
+            }
+        }
+        // glow[i] = weight[i]*glow[i] + sum of coarser levels, coarsest first.
+        gl_use_program(glowUp);uniform(glowUp,"source",0);
+        glEnable(GL_BLEND);
+        using BlendColor=void(APIENTRY*)(GLfloat,GLfloat,GLfloat,GLfloat);
+        static auto blendColor=reinterpret_cast<BlendColor>(glfwGetProcAddress("glBlendColor"));
+        if(!blendColor) throw std::runtime_error("Blend color unavailable.");
+        for(int i=last;i>0;--i) {
+            float keep=weights[i-1]/total;
+            blendColor(keep,keep,keep,keep);glBlendFunc(GL_ONE,0x8001); // GL_CONSTANT_COLOR
+            glow[i-1].bind();texture(glow[i].texture,0);
+            uniform(glowUp,"weight",i==last?weights[last]/total:1.f);
+            gl_uniform_2f(gl_get_uniform_location(glowUp,"texel"),1.f/glow[i].width,1.f/glow[i].height);
+            glDrawArrays(GL_TRIANGLES,0,3);
+        }
+        glDisable(GL_BLEND);
+        return last;
+    }
+    void draw(Settings const& s,double time,int width,int height,int x=0,int diagnostic=0,GLuint output=0) {
+        int w=std::max(1,static_cast<int>(width*s.scale)),h=std::max(1,static_cast<int>(height*s.scale));
+        gl_active_texture(0x84C0); scene.resize(w,h);
+        glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST); gl_bind_vertex_array(vao);
+        scene.bind(); gl_use_program(ray);
+        setTraceUniforms(ray,s,time,w,h,diagnostic);
+        glDrawArrays(GL_TRIANGLES,0,3);
+        if(diagnostic==0) {
+            gl_use_program(ring);setTraceUniforms(ring,s,time,w,h,diagnostic);
+            // CAst: 3 pixels either side, up to 8 samples, costs about 3 ms at 1600x900.
+            constexpr float ringReach=3;constexpr int ringSamples=8;
+            uniform(ring,"ringReach",ringReach);uniform(ring,"ringSamples",static_cast<float>(ringSamples));
+            constexpr int tile=16;int tilesX=(w+tile-1)/tile,tilesY=(h+tile-1)/tile;
+            static auto uniform2i=reinterpret_cast<void(APIENTRY*)(GLint,GLint,GLint)>(glfwGetProcAddress("glUniform2i"));
+            static auto drawInstanced=reinterpret_cast<void(APIENTRY*)(GLenum,GLint,GLsizei,GLsizei)>(glfwGetProcAddress("glDrawArraysInstanced"));
+            if(!uniform2i || !drawInstanced) throw std::runtime_error("Instanced drawing unavailable.");
+            uniform2i(gl_get_uniform_location(ring,"tiles"),tilesX,tilesY);uniform(ring,"tileSize",static_cast<float>(tile));
+            // The first sample replaces the pixel; the rest add to it.
+            uniform(ring,"firstSample",0);drawInstanced(GL_TRIANGLES,0,6*tilesX*tilesY,1);
+            glEnable(GL_BLEND);glBlendFunc(GL_ONE,GL_ONE);
+            uniform(ring,"firstSample",1);drawInstanced(GL_TRIANGLES,0,6*tilesX*tilesY,ringSamples-1);
+            glDisable(GL_BLEND);
+        }
+        int last=drawGlow(w,h,s.streak>0);
         gl_bind_framebuffer(GL_FRAMEBUFFER,output); glViewport(x,0,width,height); gl_use_program(post);
-        texture(scene.texture,0); texture(glowB.texture,1);
+        texture(scene.texture,0); texture(glow[0].texture,1); texture(s.streak>0?streakB.texture:glow[last].texture,2);
         uniform(post,"scene",0); uniform(post,"bloomTexture",1); uniform(post,"exposure",s.exposure); uniform(post,"bloom",s.bloom);
+        uniform(post,"streakTexture",2); uniform(post,"streak",s.streak);
         uniform(post,"diagnostic",diagnostic); glDrawArrays(GL_TRIANGLES,0,3);
     }
 };
@@ -298,7 +363,7 @@ void metadata(std::string const& path,Settings const& s,double time,std::string 
         <<"Mass_solar="<<s.mass*1e6<<" Time_rg="<<time<<" Physical_seconds_per_playback_second="<<s.speed<<"\n"
         <<"Distance_rg="<<s.distance<<" Inclination_deg="<<s.inclination<<" Yaw_deg="<<s.yaw<<" Vertical_FOV_deg="<<s.fov<<"\n"
         <<"Pan_deg="<<s.pan<<" Tilt_deg="<<s.tilt<<" Roll_deg="<<s.roll<<" CameraSmoothing_seconds="<<s.cameraSmoothing<<"\n"
-        <<"Temperature_K="<<s.temperature<<" Exposure="<<s.exposure<<" Bloom="<<s.bloom<<"\n"
+        <<"Temperature_K="<<s.temperature<<" Exposure="<<s.exposure<<" Bloom="<<s.bloom<<" LensStreak="<<s.streak<<"\n"
         <<"Quality="<<s.quality<<" Samples="<<s.samples<<" Scale="<<s.scale<<" Background="<<s.background<<" Disk="<<s.disk<<" Delays="<<s.delays<<"\n";
     out<<"DiskModel="<<(s.fluid?"effective-potential fluid":"procedural reference")<<" Grid="<<s.flowGrid<<"x"<<s.flowGrid*2
         <<" Backend="<<backend<<" BackendRequested="<<s.flowBackend<<" Alpha="<<s.viscosity<<" Stirring="<<s.stirring<<" FlowView="<<s.flowView<<" History=512tg at 4tg spacing; seed=7\n";
@@ -307,7 +372,7 @@ void metadata(std::string const& path,Settings const& s,double time,std::string 
         <<" StarOverlay="<<s.stars<<" StarBrightness="<<s.starBrightness<<" StarDensity="<<s.starDensity<<" StarSize="<<s.starSize
         <<" StarColor="<<s.starColor<<" StarFollowMilkyWay="<<s.starFollow
         <<" StarCatalog="<<(s.starCatalog && !starCatalogNote.empty())<<" StarMagnitudeLimit="<<s.starMagnitudeLimit<<"\n"
-        <<" SpaceBlend="<<s.spaceBlend<<" CinematicGrade="<<s.cinematicGrade<<" FineParticles="<<s.particles<<" ParticleAmount="<<s.particleStrength
+        <<" SpaceBlend="<<s.spaceBlend<<" CinematicDoppler="<<(s.physical?0.f:s.doppler)<<" CinematicGrade="<<s.cinematicGrade<<" FineParticles="<<s.particles<<" ParticleAmount="<<s.particleStrength
         <<" ParticleBrightness="<<s.particleBrightness<<" ParticleSize="<<s.particleSize<<" ParticleSizeVariety="<<s.particleSizeVariety
         <<" ParticleLifetime="<<s.particleLifetime<<" ParticleWhiteness="<<s.particleWhiteness<<"\n";
     out<<"Decorative disk effects apply only to cinematic emission. Particles are orbiting emissivity details, not simulated matter.\n";
@@ -517,11 +582,11 @@ Value field(Session& session,std::string const& name) {
 #define CAST_BOOL(n) if(name==#n) return {&s.n,2};
     CAST_FLOAT(distance) CAST_FLOAT(inclination) CAST_FLOAT(yaw) CAST_FLOAT(fov) CAST_FLOAT(outer)
     CAST_FLOAT(pan) CAST_FLOAT(tilt) CAST_FLOAT(roll) CAST_FLOAT(cameraSmoothing) CAST_FLOAT(moveSpeed)
-    CAST_FLOAT(mass) CAST_FLOAT(speed) CAST_FLOAT(temperature) CAST_FLOAT(exposure) CAST_FLOAT(bloom)
+    CAST_FLOAT(mass) CAST_FLOAT(speed) CAST_FLOAT(temperature) CAST_FLOAT(exposure) CAST_FLOAT(bloom) CAST_FLOAT(streak)
     CAST_FLOAT(scale) CAST_FLOAT(orbitSpeed) CAST_FLOAT(uiScale) CAST_FLOAT(spin) CAST_INT(metric)
     CAST_INT(quality) CAST_INT(samples) CAST_INT(background) CAST_BOOL(fluid) CAST_BOOL(volume)
     CAST_FLOAT(thickness) CAST_FLOAT(opacity) CAST_INT(flowGrid) CAST_INT(flowView) CAST_INT(flowBackend)
-    CAST_FLOAT(viscosity) CAST_FLOAT(stirring) CAST_FLOAT(detailContrast) CAST_FLOAT(outerFade)
+    CAST_FLOAT(viscosity) CAST_FLOAT(stirring) CAST_FLOAT(detailContrast) CAST_FLOAT(doppler) CAST_FLOAT(outerFade)
     CAST_BOOL(milkyWay) CAST_BOOL(cinematicGrade) CAST_BOOL(particles)
     CAST_FLOAT(skyBrightness) CAST_FLOAT(skyRotation) CAST_FLOAT(particleStrength) CAST_FLOAT(spaceBlend)
     CAST_FLOAT(particleBrightness) CAST_FLOAT(particleSize) CAST_FLOAT(particleSizeVariety)

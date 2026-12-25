@@ -12,7 +12,8 @@ from photometry_app.core.research_cpu import available_cpus
 from photometry_app.core.research_storage import StorageLimits
 from photometry_app.ui.research_language import local_result, log_step, observations
 from photometry_app.ui.research_job import (
-    EB_ENGINE, ENGINE, LocalJob, NEA_ENGINE, SUPPORTED_ENGINES, TESS_ENGINE, expand_manifest, protocol, resources_ready,
+    EB_ENGINE, ENGINE, LocalJob, NEA_ENGINE, SOLAR_ENGINE, SUPPORTED_ENGINES, TESS_ENGINE,
+    expand_manifest, protocol, resources_ready, solar_protocol,
 )
 
 CLEANUP_PENDING = "Cleanup pending. Check Worker → Advanced → Clear temporary files before starting again."
@@ -65,6 +66,7 @@ class WorkerRun(QObject):
         self.paused_seconds = 0
         self._pause_start = None
         self._steps = set()
+        self._pending_media = None
         self.batch_started = 0
         self.last_batch = ""
         self.deadline = self.started = self.due = self.next_claim = 0
@@ -95,9 +97,22 @@ class WorkerRun(QObject):
         self._log("Session started")
         self._claim()
 
-    def _log(self, text):
-        if not self.activity or self.activity[-1][1] != text:
+    def _log(self, text, media=None):
+        if media is not None:
+            self.activity.append((datetime.now().strftime("%H:%M:%S"), text, media))
+        elif not self.activity or self.activity[-1][1] != text:
             self.activity.append((datetime.now().strftime("%H:%M:%S"), text))
+
+    def _preview(self, payload):
+        if not self.active or not isinstance(payload, dict):
+            return
+        kind = payload.get("kind")
+        if kind == "field":
+            title = payload.get("title") or observations(self.batch)
+            self._log(f"Scanning {title}", media=payload)
+            self.changed.emit()
+        elif kind == "candidate":
+            self._pending_media = payload
 
     def finish_current(self):
         """Toggle a graceful stop without changing the configured limits or interrupting a submission."""
@@ -145,7 +160,14 @@ class WorkerRun(QObject):
         self.percent = 0
         self.batch = ""
         body = {"device": self.device, "engine": ENGINE, "science_version": 1, "recovery_version": 1}
-        if EB_ENGINE and self.campaign_engine == EB_ENGINE:
+        if SOLAR_ENGINE and self.campaign_engine == SOLAR_ENGINE:
+            body.update(
+                engine=SOLAR_ENGINE,
+                engines=list(SUPPORTED_ENGINES),
+                hardware=["CPU", "GPU"] if self.gpu_available else ["CPU"],
+                solar_version=1,
+            )
+        elif EB_ENGINE and self.campaign_engine == EB_ENGINE:
             body.update(engine=EB_ENGINE, engines=[EB_ENGINE], hardware=["CPU"], eb_version=1)
         elif NEA_ENGINE and self.campaign_engine == NEA_ENGINE:
             body.update(
@@ -222,15 +244,19 @@ class WorkerRun(QObject):
             try:
                 version = data.get("science_version", 0)
                 binary = bool(EB_ENGINE and self.campaign_engine == EB_ENGINE)
-                if (data["campaign_id"] != self.campaign or version not in (0, 1, 2, 3, 4)
+                solar = bool(SOLAR_ENGINE and self.campaign_engine == SOLAR_ENGINE)
+                if (data["campaign_id"] != self.campaign or version not in (0, 1, 2, 3, 4, 6)
                         or (version == 4) != binary
-                        or bool(EB_ENGINE and data.get("engine_version") == EB_ENGINE) != binary):
+                        or bool(EB_ENGINE and data.get("engine_version") == EB_ENGINE) != binary
+                        or (version == 6) != solar
+                        or bool(solar_protocol and data.get("engine_version") in solar_protocol.SOLAR_ENGINES) != solar):
                     raise ValueError()
                 self.lease = str(UUID(data["id"]))
                 self.batch_started = monotonic()
                 self.paused_seconds = 0
                 self._pause_start = None
                 self._steps.clear()
+                self._pending_media = None
                 self.due = monotonic() + seconds_left(data["expires_at"])
                 self.batch = expand_manifest(data["manifest"], data.get("engine_version"))["id"]
                 self.batch_kind = self.batch.split("_", 1)[0]
@@ -242,6 +268,8 @@ class WorkerRun(QObject):
             elif not self._expired():
                 self.job = LocalJob(self)
                 self.job.progress.connect(self._progress)
+                if hasattr(self.job, "preview"):
+                    self.job.preview.connect(self._preview)
                 self.job.done.connect(self._submit)
                 self.job.failed.connect(self.stop)
                 if self.policy and hasattr(self.job, "set_policy"):
@@ -326,7 +354,9 @@ class WorkerRun(QObject):
         self.job = None
         self.pausing = self.held = False
         if not self._expired():
-            self._log(local_result(report, self.batch))
+            media = self._pending_media
+            self._pending_media = None
+            self._log(local_result(report, self.batch), media=media)
             self._log("Sending measurements for review")
             self.percent = 99
             self._send("submit", "Submitting results", id=self.lease, body={"report": report})

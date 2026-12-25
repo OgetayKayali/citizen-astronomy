@@ -90,7 +90,7 @@ void volumeSample(vec3 n,float r,float l,float pr,float delay,float dlambda,
     if(frequency<=0.0) {light+=transmission*vec3(4,0,4);transmission=0.0;return;}
     float tau=diskOpacity*density*frequency*dlambda;
     // Stable for both small and large optical depths; no step-dependent alpha.
-    float g=physical!=0?1.0/(observerEnergy*frequency):1.0;
+    float g=physical!=0?1.0/(observerEnergy*frequency):dopplerFactor(l,pr,gas.w,gas.z);
     // An optically thick column stays bright until its last cells if only
     // density is tapered. Fade its source as well for a soft emitting boundary.
     vec3 source=fluidLight(gas,p,emissionTime,g,1.0,envelope,r*n.y);

@@ -90,7 +90,8 @@ def failure_event(exc):
     while trace:
         name = Path(trace.tb_frame.f_code.co_filename).stem
         if name in ("panel_job", "batch_compute", "tess_fits", "tess_pipeline", "tess_work",
-                    "research_images", "research_ztf", "research_storage", "nea_pipeline"):
+                    "research_images", "research_ztf", "research_storage", "nea_pipeline",
+                    "solar_survey", "solar_instruments", "solar_catalogs", "solar_work"):
             event["location"] = f"{name}:{trace.tb_lineno}"
         trace = trace.tb_next
     return event
@@ -138,6 +139,8 @@ def run(stream, output):
             params = inspect.signature(compute).parameters
             if "gpu_pace" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
                 kwargs["gpu_pace"] = lambda: gpu_pace_for_priority(live_gpu[0])
+            if "on_preview" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                kwargs["on_preview"] = lambda payload: emit(preview=payload)
             try:
                 report = compute(request["lease"], **kwargs)
             except OSError as exc:

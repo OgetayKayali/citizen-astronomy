@@ -22,7 +22,10 @@ KerrState kerrStep(KerrState s,float l,float q,float h) {
     KerrState c=kerrRhs(kerrAdd(s,b,h*.5),l,q),d=kerrRhs(kerrAdd(s,c,h),l,q);
     return kerrAdd(kerrAdd(kerrAdd(kerrAdd(s,a,h/6.0),b,h/3.0),c,h/3.0),d,h/6.0);
 }
-vec3 traceKerrRay(vec2 pixel) {
+// CAst: ray launch, split from traceKerrRay so photonMargin can use it. Returns
+// false for rays that connect to neither the sky nor the disk.
+bool kerrLaunch(vec2 pixel,out KerrState state,out float l,out float q) {
+    state=KerrState(vec2(0),vec3(0),vec3(0),0.0);l=0.0;q=0.0;
     vec2 screen=(2.0*pixel/resolution-1.0)*vec2(resolution.x/resolution.y,1)*tan(fov*.5);
     vec3 local=normalize(viewForward+screen.x*viewRight+screen.y*viewUp);
     float r=distanceRg;
@@ -31,7 +34,7 @@ vec3 traceKerrRay(vec2 pixel) {
     float delta=r*r-2.0*r+spin*spin,f=1.0-2.0*r/sigma;
     float gtphi=-2.0*spin*r*st2/sigma;
     float gphi=(r*r+spin*spin+2.0*spin*spin*r*st2/sigma)*st2;
-    float l,pt,radial;
+    float pt,radial;
     if(r>=6.0) {
         l=-gtphi/f+local.x*sqrt((gphi+gtphi*gtphi/f)/f);
         pt=-local.y*sqrt(sigma/f);
@@ -47,14 +50,19 @@ vec3 traceKerrRay(vec2 pixel) {
         observerEnergy=alpha*gamma*(1.0-v*local.x)-omega*sqrt(gphi)*azimuth;
         // Nonpositive Killing energy cannot connect to the sky or our disk,
         // whose ISCO is outside the ergosphere for the supported spins <= .9.
-        if(observerEnergy<=1e-7)return vec3(0);
+        if(observerEnergy<=1e-7)return false;
         l=sqrt(gphi)*azimuth/observerEnergy;
         pt=-local.y*sqrt(sigma)/observerEnergy;
         radial=local.z*sqrt(sigma*delta)/(observerEnergy*r*r);
     }
-    float q=pt*pt+n.z*n.z*(l*l/st2-spin*spin);
-    KerrState state=KerrState(vec2(1.0/r,radial),n,
+    q=pt*pt+n.z*n.z*(l*l/st2-spin*spin);
+    state=KerrState(vec2(1.0/r,radial),n,
         pt*phiAxis-l/sqrt(st2)*theta,0.0);
+    return true;
+}
+vec3 traceKerrRay(vec2 pixel) {
+    KerrState state;float l,q;
+    if(!kerrLaunch(pixel,state,l,q)) return vec3(0);
     float horizon=1.0+sqrt(1.0-spin*spin),capture=1.0/(horizon+.005);
     bool volume=volumeActive();vec3 light=vec3(0);float transmission=1.0;
     int skySteps=0;

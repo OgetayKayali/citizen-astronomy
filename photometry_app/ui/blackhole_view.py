@@ -1145,7 +1145,7 @@ class BlackHolePanel(QWidget):
             scene, "physical", "Physical appearance",
             "Includes gravitational redshift, gas-velocity Doppler shifts and g^4 bolometric brightness. Emission and RGB colors remain illustrative.",
         )
-        self._cinematic_note = _note("Cinematic color / balanced brightness", parent)
+        self._cinematic_note = _note("Cinematic color", parent)
         scene.addWidget(self._cinematic_note)
         self._status = _note("", parent, dim=False)
         scene.addWidget(self._status)
@@ -1277,7 +1277,11 @@ class BlackHolePanel(QWidget):
             ce, "spaceBlend", "Space blending", 0.0, 1.0, "%.2f",
             tooltip="Lets the lensed star field show through dim gas, so the outskirts blend into space. Bright gas stays opaque. 0 restores density-based absorption. Cinematic volumetric emission with a star background only.",
         )
-        self._check(ce, "cinematicGrade", "Golden inner disk", "Bright golden-yellow inner gas, fading through amber to dim orange outskirts.")
+        self._check(ce, "cinematicGrade", "Golden inner disk", "White-hot inner gas, fading through gold and orange to deep ember outskirts.")
+        self._slider(
+            ce, "doppler", "Doppler contrast", 0.0, 1.0, "%.2f",
+            tooltip="Brightens gas moving toward you and dims gas moving away, with a slight blue and red lean, while keeping the golden palette. 0 is balanced. Physical appearance uses the full calculated shift instead.",
+        )
         self._check(
             ce, "particles", "Fine orbiting particles",
             "Tiny hot glints in the disk's own color ride the orbiting gas and flare like satellite flares: a quick brighten, then a fade. Some last much longer than others. Purely decorative; gravitational lensing still applies.",
@@ -1389,7 +1393,8 @@ class BlackHolePanel(QWidget):
         q = quality.body_layout
         self._combo(q, "background", "Background", ("Stars", "Lensing grid", "Black"))
         self._slider(q, "exposure", "Exposure", 0.1, 5.0, "%.3f")
-        self._slider(q, "bloom", "Bloom", 0.0, 1.0, "%.3f")
+        self._slider(q, "bloom", "Bloom", 0.0, 1.0, "%.3f", tooltip="Glow that spreads from the brightest gas across the frame.")
+        self._slider(q, "streak", "Lens streak", 0.0, 1.0, "%.2f", tooltip="A soft horizontal streak from the brightest gas, like a cinema lens. 0 turns it off.")
         self._combo(q, "quality", "Ray accuracy", ("Preview", "Standard", "Fine"))
         self._slider(q, "scale", "Render scale", 0.3, 1.0, "%.2f")
         self._samples = QCheckBox("4 samples per pixel", parent)

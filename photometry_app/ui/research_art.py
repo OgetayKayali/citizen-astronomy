@@ -13,6 +13,7 @@ _SCENES = {
     "near_earth": ("Near-Earth asteroid survey", .73),
     "exoplanet": ("Exoplanet survey", .78),
     "binary": ("Eclipsing binary survey", .77),
+    "solar": ("Multi-observatory solar comet & asteroid survey", .76),
     "observatory": ("Observatory", .88),
 }
 
@@ -20,12 +21,14 @@ _SCENES = {
 def campaign_kind(campaign):
     """Prefer the actual search engine. Older catalog and history rows may lack one."""
     engine = campaign.get("engine_version") or ""
-    for prefix, kind in (("cast-tess-eb", "binary"), ("cast-tess", "exoplanet"),
+    for prefix, kind in (("cast-solar", "solar"), ("cast-tess-eb", "binary"), ("cast-tess", "exoplanet"),
                          ("cast-nea", "near_earth"), ("cast-ztf", "asteroid")):
         if engine.startswith(prefix):
             return kind
     title = campaign.get("title", "").lower().replace("-", " ")
     key = campaign.get("batch_key", "")
+    if "solar" in title or "soho" in title or "comet" in title or key.startswith(("sol_", "solfup_")):
+        return "solar"
     if "binary" in title or "eclipsing" in title:
         return "binary"
     if "near earth" in title or "nea" in title.split() or key.startswith(("neafup_", "decam_")):
@@ -39,9 +42,7 @@ def campaign_kind(campaign):
 
 @lru_cache(maxsize=len(_SCENES))
 def _picture(kind):
-    data_dir = Path(__file__).resolve().parents[1] / "data"
-    path = data_dir / f"research_{kind}.webp"
-    return QImage(str(path))
+    return QImage(str(Path(__file__).resolve().parents[1] / "data" / f"research_{kind}.webp"))
 
 
 class TransitExample(QWidget):

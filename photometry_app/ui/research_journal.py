@@ -16,6 +16,7 @@ _SUBJECT = {
     "binary": ("Binary stars", "Your computer searched for repeating eclipses as two stars orbit each other."),
     "near_earth": ("Near-Earth asteroids", "You helped check telescope images for fast-moving objects near Earth’s orbit."),
     "asteroid": ("Asteroids", "You helped compare images for points of light moving against the background stars."),
+    "solar": ("Solar comets & asteroids", "Your computer scanned solar coronagraph and heliospheric images for comets and near-Sun asteroids."),
     "observatory": ("Survey", "Your reports help the team keep track of observations that have been checked."),
 }
 _LEADS = {
@@ -95,7 +96,7 @@ def journal_entries(rows):
             continue
         title = _reports(count) + " submitted"
         heading = "You sent " + _reports(count) + " for review"
-        description = _SUBJECT[campaign_kind(row)][1]
+        description = _SUBJECT.get(campaign_kind(row), _SUBJECT["observatory"])[1]
         if closed:
             title = "Campaign closed"
             heading = "You contributed " + _reports(total) + " to this campaign"
@@ -321,7 +322,7 @@ class ObservingJournal(QWidget):
             art.set_campaign(row)
             day = _day(row)
             when = {0: "Today", 1: "Yesterday"}.get((today-day).days, day.strftime("%d %b %Y"))
-            date.setText(when + "   ·   " + _SUBJECT[art.kind][0])
+            date.setText(when + "   ·   " + _SUBJECT.get(art.kind, _SUBJECT["observatory"])[0])
             title.setText(entry.title)
             button.setAccessibleName(f"{when}, {row['title']}, {entry.title}")
             button.setToolTip(row["title"])

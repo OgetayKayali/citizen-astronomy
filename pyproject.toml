@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "citizen-photometry"
-version = "0.1.2b4"
+version = "0.1.2b5"
 description = "Desktop tool for citizen-science photometry from FITS image series."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -75,6 +75,8 @@ photometry_app = [
     "data/research_exoplanet.webp",
     "data/research_near_earth.webp",
     "data/research_observatory.webp",
+    "data/research_solar.webp",
+    "data/solar_known_comets.json",
     "data/sky_atlas_bright_objects.json",
     "data/sky_atlas_de440s.bsp",
     "data/sky_atlas_comet_1000012.npz",

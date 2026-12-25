@@ -102,6 +102,26 @@ def check(exe):
     ))
     _run_case(app, exe, eb, eb_report)
     _run_case(app, exe, eb)
+    solar_batch = dict(
+        id="sol_soho_c2_20250503_1600_w01",
+        instrument="soho_c2",
+        frames=[[f"250503/{22987900 + i}", round(2460799.10 + i * 0.01, 6), 25.0] for i in range(6)],
+    )
+    solar_id = str(uuid4())
+    solar_lease = dict(id=solar_id, engine_version="cast-solar-survey-v1", science_version=6, manifest=solar_batch)
+    solar_report = dict(
+        tracks=0, unmatched=0, coverage=1, shuffled=0, sample=[],
+        science=dict(
+            version=6, engine="cast-solar-survey-v1", assignment=solar_id, id=solar_batch["id"],
+            observatory="SOHO", instrument="soho_c2", backend="cpu",
+            coarse_factor=2, n_velocities=100, grid_hash="0" * 16,
+            hashes=[f"{i:064x}" for i in range(1, 7)],
+            epoch_start_jd=2460799.10, epoch_end_jd=2460799.15,
+            center_ra_deg=41.0, center_dec_deg=15.5, scale_as=11.9,
+            common_valid_frac=0.65, star_subtracted=True, raw_shuffled=0, candidates=[],
+        ),
+    )
+    _run_case(app, exe, solar_lease, solar_report)
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ research_binary.webp
 research_exoplanet.webp
 research_near_earth.webp
 research_observatory.webp
+research_solar.webp
 sky_atlas_bright_objects.json
 sky_atlas_de440s.bsp
 sky_atlas_comet_1000012.npz
@@ -81,3 +82,4 @@ sky_atlas_ura182.bsp
 transit_limb_darkening.csv
 stellar_convection.jpg
 stellar_sky.jpg
+solar_known_comets.json

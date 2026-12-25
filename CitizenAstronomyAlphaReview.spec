@@ -123,6 +123,7 @@ hiddenimports = [
     "research_server.ztf_work",
     "research_server.nea_work",
     "research_server.oc_work",
+    "research_server.solar_work",
     "research_server.tess_work",
     "research_server.batch_compute",
     "research_server.panel_job",
@@ -133,6 +134,10 @@ hiddenimports = [
     "photometry_app.core.nea_tracking_v3_ptx",
     "photometry_app.core.tracking_cuda_driver",
     "photometry_app.core.research_gpu",
+    "photometry_app.core.solar_survey",
+    "photometry_app.core.solar_instruments",
+    "photometry_app.core.solar_catalogs",
+    "photometry_app.core.solar_preview",
 ]
 
 for package_name in ("lz4", "zstandard", "pyqtgraph", "imageio_ffmpeg", "velopack", "rawpy", "batman"):
