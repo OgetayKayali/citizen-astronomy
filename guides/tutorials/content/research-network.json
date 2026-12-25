@@ -58,9 +58,9 @@
           "actions": [
             "On **Sign in**, enter your email address and password.",
             "On a trusted Windows account, you can select **Remember sign-in on this PC**. Click **Sign in**. Next time, click **Sign in with saved password**. Signing out clears the saved password.",
-            "If you forgot the password, select **Forgot password?** and request a code. Contact the administrator privately for it. Codes expire after 15 minutes and are not emailed automatically."
+            "If you forgot your password, select **Forgot password?** and request a code. Check your inbox and spam folder. Enter the emailed code and your new password in CAst within 15 minutes of your request."
           ],
-          "check": "Overview opens with your account name and contribution. If your application is pending, wait for approval.",
+          "check": "Overview opens with your contribution. Select Account for your profile. If your application is pending, wait for approval.",
           "image": "sign-in.webp",
           "alt": "Sign in with fields for email and password, Remember sign-in on this PC and Forgot password.",
           "links": [
@@ -78,14 +78,15 @@
         {
           "id": "overview",
           "title": "Find your first campaign",
+          "upcoming": "**Available in the next CAst update.** This lesson shows the new Research Network screens. The current version has a different layout.",
           "requires": "Start on **Overview** after signing in.",
           "actions": [
-            "Check the status under **Research on this computer**. An idle PC shows **No active campaign**.",
-            "Review **Available campaigns**. Before joining, choose **Worker settings** or the **Worker** tab to limit the first run."
+            "Read about the featured search. **Open** or **Joined** means you can review it before starting. **Across the network** shows completed batches and how many have been verified.",
+            "Select any card under **Explore campaigns** to see that search. Click **Across the network** to check campaign progress. Before joining, choose **Worker settings** or the **Worker** tab to limit the first run."
           ],
           "check": "The Worker page shows the campaign selector and Computer load controls. Start can be disabled until you join.",
           "image": "overview.webp",
-          "alt": "The idle Overview displays Worker settings, Your contribution and Browse campaigns.",
+          "alt": "Overview with the asteroid survey, Worker settings, volunteer contributions, network progress and illustrated campaign choices.",
           "links": [
             {
               "id": "limits",
@@ -100,15 +101,16 @@
         {
           "id": "limits",
           "title": "Choose a light workload",
+          "upcoming": "**Available in the next CAst update.** This lesson shows the new Research Network screens. The current version has a different layout.",
           "requires": "Open **Worker** before starting a campaign.",
           "actions": [
-            "Under **Computer load**, select **Light**. Check the CPU count shown for your PC.",
-            "Open **Advanced**. Set **Max batches** to **1**. Check the download folder and free space. You can also set **Max minutes**.",
+            "Choose **Worker settings**. In a narrow window, scroll down to find this panel. Select **Light** under **Computer load** and check the CPU count.",
+            "Under **Limits**, set **Max batches** to **1**. Leave **Max minutes** at **Unlimited** so the time limit won’t interrupt the batch. Check the download folder and free space.",
             "Leave the idle boost unchecked for a steady load. Return to **Campaigns**."
           ],
           "check": "Max batches shows 1. With both limits set to Unlimited, CAst can keep requesting work until you stop it.",
           "image": "limits.webp",
-          "alt": "Advanced Worker controls with Light selected, Max batches at 1 and Max minutes at Unlimited.",
+          "alt": "Worker controls with Light selected, Max batches at 1 and Max minutes at Unlimited.",
           "links": [
             {
               "id": "campaigns",
@@ -119,15 +121,16 @@
         {
           "id": "campaigns",
           "title": "Join and start a search",
+          "upcoming": "**Available in the next CAst update.** This lesson shows the new Research Network screens. The current version has a different layout.",
           "requires": "Open **Campaigns** after [setting your limits](#limits).",
           "actions": [
-            "Clear **Joined** to see new campaigns. Choose **CPU compatible** or **Compatible** on a supported GPU system. For this exercise, pick an **Open** CPU campaign with runs available.",
-            "Read the objective and credit rates. Choose **Details** to inspect progress. Campaigns and download sizes vary.",
+            "Open **Campaigns** to see the full list. Choose **CPU compatible** or **Compatible** on a supported GPU system. For this exercise, pick an **Open** CPU campaign with runs available.",
+            "The **Completed batches** bar shows verified batches in teal and those awaiting verification in lilac. **Finished** means no current batches remain for you. Open **Details** in **Worker** for the maps, science objective, credit rates and participants.",
             "When ready to download telescope images and use this PC, click **Join & start**. CAst registers the PC if needed. For an existing membership, use **Start**."
           ],
           "check": "Worker shows the selected campaign and its progress. If no work is available, the continuous worker checks again every 30 seconds.",
           "image": "campaigns.webp",
-          "alt": "An open CPU campaign with six available runs, credit rates, Details and Join & start.",
+          "alt": "Campaign list with completed and verified batches, estimated time left, personal reports, Details and Join & start.",
           "links": [
             {
               "id": "worker",
@@ -138,15 +141,17 @@
         {
           "id": "worker",
           "title": "Follow, pause or stop work",
+          "upcoming": "**Available in the next CAst update.** This lesson shows the new Research Network screens. The current version has a different layout.",
           "requires": "Open **Worker** or use **View worker** on the current campaign.",
           "actions": [
-            "Check the selected campaign. If it shows **Ready to start**, click **Start**. If processing is already underway, follow the stage and progress.",
-            "Use **Pause** to pause after the current step and **Resume** to continue. **Stop** returns unfinished work. To finish the one-batch exercise, let it submit.",
+            "Follow the current batch on the campaign image. CAst times the first batch before estimating similar work. Select **Whole campaign** to see the network’s progress. You can browse other campaigns in **Details** while the session runs. Choose **Back to session** to return.",
+            "Read **Activity** from the top for the latest updates. Possible candidates still need review. Switch to **Worker settings** to adjust the load while work continues.",
+            "Use **Pause** and **Resume** for a break. Let the single batch submit. On longer runs, **Finish after this batch** ends the session after submission. **Stop** returns unfinished work.",
             "Return to **Home** to monitor progress from the activity bar, or use **Pop out window** to keep Research Network beside a workspace."
           ],
           "check": "After submission, check My research. If Start is disabled, refresh the catalog and check that the campaign is open, joined and CPU compatible. Reinstall CAst if the worker is missing.",
           "image": "worker.webp",
-          "alt": "Worker ready to start a joined ZTF campaign, with Start, Pause and Stop below its status.",
+          "alt": "Worker processing a single batch, with pause and finish controls, network progress and a timestamped activity log.",
           "links": [
             {
               "id": "results",
@@ -166,15 +171,17 @@
         {
           "id": "results",
           "title": "Read your first report",
+          "upcoming": "**Available in the next CAst update.** This lesson shows the new Research Network screens. The current version has a different layout.",
           "requires": "Open **My research** after a batch finishes.",
           "actions": [
-            "Click **Refresh** and locate your campaign in the recent submissions. Compare **Pending checks**, **Accepted** or **Rejected** with the credit totals.",
+            "Choose a **Journal** entry to read about your contribution. Daily summaries combine reports by campaign and UTC day. Possible findings can change as more evidence arrives.",
+            "Select **View report** or **View latest report**. Use **Reports** to see recent submissions, their review status and credits.",
             "In this example the accepted search earned 100 research credits (RC) with no moving paths detected. Rates vary. Practice campaigns may award no points.",
             "Use **Rankings** to see your standing and **Teams** to join a group. Pending RC do not count toward your rank."
           ],
           "check": "An accepted scored search earns its listed rate even if it finds nothing. A path without a catalog match needs more observations before a discovery can be confirmed.",
           "image": "results.webp",
-          "alt": "My research showing an accepted example report with 100 RC earned and no moving paths.",
+          "alt": "The Reports view in My research shows an accepted example report with 100 RC earned and no moving paths.",
           "links": [
             {
               "id": "campaigns",

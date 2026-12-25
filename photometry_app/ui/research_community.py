@@ -1,12 +1,14 @@
 """Campaign participation, personal research credits and private community views."""
-import random
-from PySide6.QtCore import Qt, QPointF
-from PySide6.QtGui import QColor, QPainter, QRadialGradient
+import math
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QFrame, QLabel, QPushButton, QScrollArea, QProgressBar, QWidget, QGridLayout, QHBoxLayout,
+    QBoxLayout, QFrame, QLabel, QPushButton, QScrollArea, QSizePolicy, QProgressBar, QWidget, QGridLayout, QHBoxLayout,
     QVBoxLayout, QComboBox, QInputDialog, QMessageBox,
 )
 from photometry_app.core.research_cpu import available_cpus
+from photometry_app.ui.research_art import CampaignArt
+from photometry_app.ui.research_progress import campaign_finished, completed_batches, pace_hint, percent
+from photometry_app.ui.research_visuals import BatchMap, BatchProgress, LILAC, TEAL
 
 
 def _label(text: str, style: str = "subtle", *, wrap: bool = True) -> QLabel:
@@ -52,6 +54,124 @@ def clear_rows(layout):
             item.deleteLater()
 
 
+class ResearchCard(QPushButton):
+    """One accessible action for the whole card, including artwork and text."""
+
+    def __init__(self, slot):
+        super().__init__()
+        self.setObjectName("researchCard")
+        self.setAutoDefault(False)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.clicked.connect(slot)
+        shell = QVBoxLayout(self)
+        shell.setContentsMargins(1, 1, 1, 1)
+        content = QWidget()
+        content.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        shell.addWidget(content)
+        self.box = QVBoxLayout(content)
+        self.box.setContentsMargins(15, 13, 15, 13)
+        self.box.setSpacing(9)
+
+    def sizeHint(self):
+        return self.layout().sizeHint()
+
+    def minimumSizeHint(self):
+        return self.layout().minimumSize()
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if not event.isAutoRepeat():
+                self.click()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+
+# Keep the same visual scale as the Worker on a wide desktop. Qt measures in logical pixels.
+WIDE_WIDTH = 1480
+WIDE_STYLE = """
+    QLabel#title {font-size:34px;}
+    QLabel#heading, QLabel#number {font-size:24px;}
+    QLabel#campaignTitle {font-size:20px;}
+    QLabel#bodyText, QLabel#subtle, QLabel#positive, QLabel#joined, QLabel#amber {font-size:16px;}
+    QLabel#eyebrow {font-size:14px;}
+    QPushButton, QComboBox, QLineEdit {font-size:16px; padding:11px 18px;}
+    QPushButton#researchCard {padding:0;}
+"""
+
+
+class _SummaryLayout(QBoxLayout):
+    """Follow scrolling and layout changes without reserving space above the list."""
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self.pin_summary()
+
+    def pin_summary(self):
+        if not self.count():
+            return
+        # Only pin a column that fits. Tall summaries must scroll with the list.
+        content = self.parentWidget()
+        viewport = content.parentWidget()
+        summary = self.itemAt(0).widget()
+        pin = (self.direction() == self.Direction.LeftToRight and viewport is not None
+               and summary.height() <= viewport.height())
+        summary.move(0, max(0, -content.y()) if pin else 0)
+
+
+class ResearchColumns(QWidget):
+    """Keep the summary and list together in one scroll area, stacking on smaller screens."""
+
+    def __init__(self):
+        super().__init__()
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.columns = _SummaryLayout(QBoxLayout.Direction.TopToBottom, self)
+        self.columns.setContentsMargins(0, 0, 6, 0)
+        self.summary = self._column()
+        self.rows = self._column()
+
+    def _column(self):
+        body = QWidget()
+        body.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.columns.addWidget(body, 0, Qt.AlignmentFlag.AlignTop)
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+        return layout
+
+    def clear(self):
+        clear_rows(self.summary)
+        clear_rows(self.rows)
+        self.summary.parentWidget().hide()
+
+    def add_summary(self, card):
+        self.summary.addWidget(card)
+        card.show()
+        self.summary.parentWidget().show()
+
+    def add_row(self, card):
+        # A refresh replaces the rows at once. Do not let the scroll range briefly
+        # collapse to zero while Qt waits to show newly inserted child widgets.
+        self.rows.addWidget(card)
+        card.show()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        self.columns.pin_summary()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        split = self.width() >= 1180
+        self.columns.setDirection(QBoxLayout.Direction.LeftToRight if split else QBoxLayout.Direction.TopToBottom)
+        self.columns.setStretch(0, 2 if split else 0)
+        self.columns.setStretch(1, 3 if split else 0)
+        self.columns.setSpacing(20 if split else 12)
+        self.rows.setSpacing(14 if split else 8)
+        self.summary.setSpacing(16 if split else 10)
+
+
 def panel():
     widget = QFrame()
     widget.setObjectName("campaign")
@@ -82,48 +202,6 @@ def metrics(items, columns=3):
     return grid
 
 
-class FieldIcon(QWidget):
-    """A small decorative star field, stable for a given campaign."""
-    def __init__(self, key, *, banner=False):
-        super().__init__()
-        self.key = key
-        self.banner = banner
-        if banner:
-            self.setMinimumHeight(44)
-            self.setMaximumHeight(280)
-        else:
-            self.setFixedSize(46, 46)
-
-    def paintEvent(self,event):
-        rng = random.Random(self.key)
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        width, height = self.width(), self.height()
-        shade = (QRadialGradient(width * .42, height * .6, width * .65)
-                 if self.banner else QRadialGradient(20, 24, 33))
-        shade.setColorAt(0,QColor(rng.choice(["#29577a","#245e65","#514578"])))
-        shade.setColorAt(1,QColor("#0a1422"))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(shade)
-        p.drawRoundedRect(self.rect(),7,7)
-        for _ in range(400 if self.banner else 94):
-            x = rng.uniform(3, width - 3)
-            y = rng.uniform(3, height - 3)
-            if self.banner and rng.random() < .55:
-                y = rng.gauss(height * (.85 - .7 * x / width), 12)
-            center = QPointF(x, y)
-            size = rng.random() ** (12 if self.banner else 6)
-            if size>.75:
-                glow = QRadialGradient(center,5)
-                glow.setColorAt(0,QColor("#c9ebff"))
-                glow.setColorAt(1,QColor(120,190,255,0))
-                p.setBrush(glow)
-                p.drawEllipse(center,5.,5.)
-            p.setBrush(QColor(221,242,255,round(100+155*size)))
-            p.drawEllipse(center,.34+size,.34+size)
-        p.end()
-
-
 def compatible(c, *, gpu=False):
     hw = set(c.get("hardware", ["CPU"]))
     if hw & {"CPU", "CPU_OR_GPU"}:
@@ -141,28 +219,153 @@ def _hardware_label(items):
     return " / ".join(fmt(h) for h in items)
 
 
-def campaign_card(c, join, expanded, start, active_campaign, *, gpu=False, gpu_note=""):
+ROW_WIDTH = 880
+_COLUMNS = (("Completed batches", 136), ("Est. time left", 90), ("My reports", 76))
+
+
+def campaign_headings():
+    title, values = QHBoxLayout(), QHBoxLayout()
+    title.addWidget(_label("Campaign"))
+    values.setSpacing(18)
+    for caption, width in _COLUMNS:
+        label = _label(caption)
+        label.setMinimumWidth(width)
+        values.addWidget(label)
+    header = _CampaignRow(title, values, QHBoxLayout(), [])
+    header.row.setContentsMargins(16, 2, 16, 0)
+    return header
+
+
+class _CampaignRow(QWidget):
+    """The shared header and rows use the same proportions, including the action column."""
+    def __init__(self, title, values, actions, captions, art=None):
+        super().__init__()
+        self.captions = captions
+        self.art = art
+        self.values = values
+        self.row = QBoxLayout(QBoxLayout.Direction.LeftToRight, self)
+        self.row.setContentsMargins(0, 0, 0, 0)
+        self.row.setSpacing(14)
+        self.row.addLayout(title, 1)
+        self.row.addLayout(values)
+        self.buttons = QWidget()
+        actions.setContentsMargins(0, 0, 0, 0)
+        self.buttons.setLayout(actions)
+        self.buttons.setMinimumWidth(182)
+        self.row.addWidget(self.buttons)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        width = self.row.contentsRect().width()
+        stacked = width < ROW_WIDTH
+        for label in self.captions:
+            label.setVisible(stacked)
+        self.row.setDirection(QBoxLayout.Direction.TopToBottom if stacked else QBoxLayout.Direction.LeftToRight)
+        if self.values.count():
+            # Grow the progress bar with the window. Keep actions and counts aligned.
+            roomy = width >= 1140
+            self.row.setStretch(0, 5 if roomy else 1)
+            self.row.setStretch(1, 5 if roomy else 0)
+            self.buttons.setMinimumWidth(260 if width >= 1400 else 202 if roomy else 182)
+            self.values.setStretch(0, 5 if roomy else 1)
+            self.values.setStretch(1, 3 if roomy else 0)
+            self.values.setStretch(2, 2 if roomy else 0)
+        if self.art:
+            edge = max(46, min(116, width // 16)) if not stacked else 46
+            self.art.setFixedSize(edge * 4 // 3 if edge > 60 else edge, edge)
+
+
+def campaign_map(c, box):
+    total, done, verified = c["units"], completed_batches(c), c["verified"]
+    fup, checked = c["followups"], c["verified_followups"]
+    head = QHBoxLayout()
+    head.addWidget(_label(percent(done, total), "bigProgress", wrap=False))
+    head.addLayout(metrics([("Completed batches", f"{done:,} / {total:,}"),
+                            ("Verified", f"{verified:,}"),
+                            ("Est. time left", c.get("estimate", "—"))]), 1)
+    box.addLayout(head)
+    bar = BatchProgress()
+    bar.sync(c)
+    box.addWidget(bar)
+    key = QHBoxLayout()
+    for color, text in ((TEAL, f"{verified:,} verified"), (LILAC, f"{done-verified:,} awaiting verification")):
+        label = _label("■  " + text, wrap=False)
+        label.setStyleSheet(f"color:{color}")
+        key.addWidget(label)
+    key.addStretch()
+    box.addLayout(key)
+    group = max(1, math.ceil(total / 300))
+    # Older servers do not split unverified reports by survey and follow-up.
+    split_known = not fup or "completed_followups" in c or done == total
+    follow_done = c.get("completed_followups", fup if done == total else checked)
+    survey_done = done - follow_done if split_known else verified - checked
+    for label, completed, confirmed, count in (("Survey", survey_done, verified-checked, total-fup),
+                                                ("Follow-ups", follow_done, checked, fup)):
+        if not count:
+            continue
+        line = QHBoxLayout()
+        line.addWidget(_label(label, "campaignTitle"), 1)
+        unit = "completed" if split_known else "verified"
+        line.addWidget(_label(f"{completed:,} / {count:,} {unit}    ·    {percent(completed, count)}",
+                              "bodyText", wrap=False))
+        box.addLayout(line)
+        box.addWidget(BatchMap(label, completed, confirmed, count, group))
+    legend = _label(f"Each block represents up to {group:,} {'batch' if group == 1 else 'batches'}."
+                    "   New follow-ups can add work.")
+    legend.setToolTip(pace_hint(c))
+    box.addWidget(legend)
+
+
+class _Cover(CampaignArt):
+    def __init__(self, campaign=None):
+        super().__init__(campaign, session=True)
+        self.setToolTip("Artist’s impression")
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.setMinimumHeight(max(194, min(390, self.width() // 2)))
+
+
+def campaign_card(c, join, start, active_campaign, show_details, *, detail=False, gpu=False, gpu_note=""):
     frame, box = panel()
-    top = QHBoxLayout()
-    top.setSpacing(12)
-    top.addWidget(FieldIcon(c["id"]))
+    current = active_campaign == c["id"]
+    frame.setProperty("running", current)
+    frame.setProperty("summary", "members" in c and not detail)
+    captions = []
+    title = QHBoxLayout()
+    art = _Cover(c) if detail else CampaignArt(c)
+    if not detail:
+        title.addWidget(art)
     name = QVBoxLayout()
-    name.setSpacing(3)
-    name.addWidget(_label(c["title"],"campaignTitle"))
-    status = c["state"].capitalize() + ("   ·   Joined" if c["joined"] else "")
+    name.setSpacing(6)
+    if not detail:
+        name.addStretch()
+    name.addWidget(_label(c["title"], "title" if detail else "campaignTitle"))
+    status = "Active" if current else "Joined" if c["joined"] and c["state"] == "open" else c["state"].capitalize()
     units = c["units"]
-    name.addWidget(_label(f"{status}   ·   {units:,} {'batch' if units == 1 else 'batches'}",
-                          "joined" if c["joined"] else "subtle"))
-    top.addLayout(name,1)
-    hw_list = c.get("hardware", ["CPU"])
-    hardware = _hardware_label(hw_list)
-    top.addWidget(_label(hardware,"hardware"),0,Qt.AlignmentFlag.AlignVCenter)
+    hardware = _hardware_label(c.get("hardware", ["CPU"]))
     is_compat = compatible(c, gpu=gpu)
     is_nea = c.get("engine_version") == "cast-nea-track-v1"
-    is_tess = c.get("engine_version") == "cast-tess-diff-v1"
+    is_binary = c.get("engine_version") == "cast-tess-eb-v1"
+    is_tess = is_binary or c.get("engine_version") == "cast-tess-diff-v1"
+    size = "1.71" if is_tess else "1.92"
+    size_label = (f"{size} GB max" if "members" in c and not detail else f"Up to {size} GB per batch")
+    subtitle = _label(f"{status} · {hardware} · {size_label}", "joined" if current else "subtle")
+    subtitle.setToolTip(f"Up to {size} GB per survey batch, excluding retries")
+    name.addWidget(subtitle)
+    title.addLayout(name, 1)
+    values = QHBoxLayout()
+    values.setSpacing(18)
+    top = QHBoxLayout()
+    top.setSpacing(5)
     can_restart = c["joined"] and c["state"] == "open" and is_compat and "members" in c
-    if can_restart:
-        current = active_campaign == c["id"]
+    finished = campaign_finished(c)
+    if finished and not current:
+        if detail and c["joined"]:
+            leave = _button("Leave", lambda: join(c), "segment")
+            leave.setEnabled(not active_campaign)
+            top.addWidget(leave)
+    elif can_restart:
         button = _button("View worker" if current else "Start", lambda:start(c["id"]), "primary")
         button.setEnabled(not active_campaign or current)
         top.addWidget(button)
@@ -175,13 +378,79 @@ def campaign_card(c, join, expanded, start, active_campaign, *, gpu=False, gpu_n
             button.setToolTip("Stop the worker before changing campaigns.")
         button.setAccessibleName(f"{caption} {c['title']}")
         top.addWidget(button)
-    box.addLayout(top)
+    if "members" in c:
+        if not detail:
+            details_button = _button("Details", lambda: show_details(c["id"]), "segment")
+            details_button.setAccessibleName("Details for " + c["title"])
+            top.addWidget(details_button)
+            done = completed_batches(c)
+            block = QVBoxLayout()
+            block.setSpacing(8)
+            block.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+            line = QHBoxLayout()
+            line.addWidget(_label(f"{done:,} / {units:,}", "bodyText", wrap=False), 1)
+            line.addWidget(_label(percent(done, units), "joined", wrap=False))
+            block.addLayout(line)
+            bar = BatchProgress()
+            bar.sync(c)
+            bar.setMinimumWidth(_COLUMNS[0][1])
+            block.addWidget(bar)
+            block.addWidget(_label(f"■  {c['verified']:,} verified", "positive"))
+            captions.append(_label(_COLUMNS[0][0]))
+            block.addWidget(captions[-1])
+            values.addLayout(block, 1)
+            for text, (caption, width) in zip((c.get("estimate", "—"), f"{c['my_reports']:,}"), _COLUMNS[1:]):
+                column = QVBoxLayout()
+                value = _label(text, "positive" if text == "Finished" else "bodyText")
+                value.setMinimumWidth(width)
+                if caption == "Est. time left":
+                    value.setToolTip(pace_hint(c))
+                column.addWidget(value)
+                value.setAccessibleName(f"{caption} · {text}")
+                captions.append(_label(caption))
+                column.addWidget(captions[-1])
+                values.addLayout(column)
+        elif can_restart and not active_campaign and not finished:
+            top.addWidget(_button("Leave", lambda: join(c), "segment"))
+    else:
+        name.addWidget(_label(f"{units:,} batches"))
+    if detail:
+        columns = ResearchColumns()
+        box.addWidget(columns)
+        hero = QVBoxLayout(art)
+        hero.setContentsMargins(22, 24, 22, 22)
+        hero.setSpacing(16)
+        title.addStretch(1)
+        title.setStretch(0, 2)
+        hero.addLayout(title)
+        hero.addStretch()
+        top.addStretch()
+        hero.addLayout(top)
+        columns.add_summary(art)
+        box = columns.rows
+    else:
+        name.addStretch()
+        box.addWidget(_CampaignRow(title, values, top, captions, art))
+    if c.get("archive_mode") == "both" and not is_nea and not is_tess:
+        box.addWidget(_label("DECam follow-up · Up to 6.2 GB, one exposure at a time.", "amber"))
     if not is_compat:
         reason = gpu_note or "These tasks require a compatible NVIDIA GPU with CUDA driver support."
         box.addWidget(_label(reason, "negative"))
+    if "members" in c:
+        if not detail:
+            return frame
+        campaign_map(c, box)
+        columns.summary.addLayout(metrics([("Your reports", f"{c['my_reports']:,}"),
+                                            ("Open to others" if finished else "Open runs across network", f"{c['available']:,}"),
+                                            ("Runs under review", f"{c['pending']:,}")]))
+        if finished:
+            columns.add_summary(_label(pace_hint(c), "positive"))
+        box.addWidget(_label("Science, credits and participants", "campaignTitle"))
     if c.get("objective"):
         box.addWidget(_label(c["objective"],"bodyText"))
-    if is_tess and not c.get("objective"):
+    if is_binary and not c.get("objective"):
+        box.addWidget(_label("Search TESS images for repeated eclipses in binary stars.", "bodyText"))
+    elif is_tess and not c.get("objective"):
         box.addWidget(_label("Search NASA TESS full-frame image tiles for transiting exoplanets using true differential photometry, "
                              "quiet comparison ensembles, inverted-flux controls, and pixel-level centroid vetting.", "bodyText"))
     elif is_nea and not c.get("objective"):
@@ -200,13 +469,11 @@ def campaign_card(c, join, expanded, start, active_campaign, *, gpu=False, gpu_n
                 rates.append(f"ZTF follow-up {c['ztf_rc']:,} RC")
             if c["archive_mode"]=="both":
                 rates.append(f"Dark Energy Camera follow-up {c['decam_rc']:,} RC")
-        price = "Research credits per approved search   ·   "+"   ·   ".join(rates) if c["survey_rc"] else "Practice campaign without points"
+        price = "Research credits per completed search   ·   "+"   ·   ".join(rates) if c["survey_rc"] else "Practice campaign without points"
         box.addWidget(_label(price,"joined"))
         box.addLayout(metrics([("Joined now",f"{c['members']:,}"),("People who submitted",f"{c['finished']:,}"),
                                 ("Accepted runs",f"{c['accepted']:,} / {c['runs']:,}")]))
         box.addWidget(progress("Accepted runs",c["accepted"],c["runs"]))
-    if c.get("archive_mode")=="both" and not is_nea and not is_tess:
-        box.addWidget(_label("A set of images from the Dark Energy Camera can download up to 6.2 GB.", "amber"))
     if c.get("catalog_enabled"):
         if is_tess:
             box.addWidget(_label("CAst checks vetted transit candidates against NASA Exoplanet Archive, ExoFOP-TESS, "
@@ -216,32 +483,20 @@ def campaign_card(c, join, expanded, start, active_campaign, *, gpu=False, gpu_n
                                  "and the Minor Planet Center to check for known objects."))
     if "members" not in c:
         return frame
-    bottom = QHBoxLayout()
-    slots = c["available"]
-    bottom.addWidget(_label(f"{slots:,} {'run' if slots==1 else 'runs'} available   ·   {c['pending']:,} under review"),1)
-    if can_restart and not active_campaign:
-        bottom.addWidget(_button("Leave",lambda:join(c),"segment"))
-    more = _button("Details",None,"segment")
-    more.setCheckable(True)
-    more.setAccessibleName("Details for "+c["title"])
-    bottom.addWidget(more)
-    box.addLayout(bottom)
     details = QWidget()
     lay = QVBoxLayout(details)
     lay.setContentsMargins(0,4,0,2)
     lay.setSpacing(7)
     lay.addLayout(metrics([("People assigned",f"{c['holders']:,}"),("Assigned PCs",f"{c['devices']:,}"),
-                            ("Verified batches",f"{c['verified']:,} / {c['units']:,}")]))
+                            ("Awaiting verification",f"{completed_batches(c) - c['verified']:,}")]))
     lay.addWidget(_label("Two independent runs per batch" if c.get("copies")==2 else "One run per batch","bodyText"))
     if c["archive_mode"]!="off":
-        lay.addWidget(_label(f"Survey verified   {c['verified']-c['verified_followups']:,} / {c['units']-c['followups']:,}"
-                             f"     ·     Follow-up verified   {c['verified_followups']:,} / {c['followups']:,}"))
         lay.addWidget(_label(
             "When CAst finds an unmatched transit candidate, it checks other TESS sectors that observed the same star and queues compact follow-up cutouts."
             if is_tess else
             "When CAst estimates an object's path, it looks for other nights when a telescope "
             "photographed that part of the sky. Each new set of images can add a follow-up task."))
-    if c.get("copies") and "pairs" in c:
+    if c.get("copies") and "pairs" in c and not is_binary:
         if is_tess:
             lay.addWidget(_label(f"Transit candidates   {c['pairs']:,}     ·     Unmatched leads   {c['fitted']:,}"
                                  f"     ·     Multi-sector confirmed   {c['refined']:,}","bodyText"))
@@ -251,23 +506,16 @@ def campaign_card(c, join, expanded, start, active_campaign, *, gpu=False, gpu_n
                                  f"     ·     Orbits updated with more observations   {c['refined']:,}","bodyText"))
     if is_compat:
         if is_nea and gpu and gpu_note:
-            lay.addWidget(_label(f"GPU worker   ·   {gpu_note}   ·   2 GB free temporary disk space"))
+            lay.addWidget(_label(f"GPU worker   ·   {gpu_note}"))
         else:
             n = available_cpus()
-            lay.addWidget(_label(f"CPU worker   ·   {n} logical CPU{'s' if n != 1 else ''} available on this PC"
-                                 "   ·   2 GB free temporary disk space"))
+            lay.addWidget(_label(f"CPU worker   ·   {n} logical CPU{'s' if n != 1 else ''} available on this PC"))
     if c["joined"] or c["my_reports"]:
-        lay.addWidget(_label(f"Your work   ·   {c['my_reports']:,} reports   ·   {c['my_rc']:,} RC earned   ·   {c['my_pending']:,} RC pending","joined"))
+        pending = f"   ·   {c['my_pending']:,} RC pending" if c["my_pending"] else ""
+        lay.addWidget(_label(f"Your work   ·   {c['my_reports']:,} reports   ·   {c['my_rc']:,} RC earned{pending}","joined"))
     lay.addWidget(_label("People who submitted includes former members. "
-                         "An assigned PC may be paused. Available runs are shared across the campaign."))
+                         "An assigned PC may be paused. Open runs are shared across the campaign."))
     box.addWidget(details)
-    def toggle(on):
-        (expanded.add if on else expanded.discard)(c["id"])
-        details.setVisible(on)
-        more.setText("Less" if on else "Details")
-    more.toggled.connect(toggle)
-    details.hide()
-    more.setChecked(c["id"] in expanded)
     return frame
 
 
@@ -280,7 +528,9 @@ def personal_summary(data):
     line.addWidget(_label("YOUR RESEARCH CREDITS","eyebrow"),1)
     line.addWidget(_label(RANKS[pos][1],"joined"))
     box.addLayout(line)
-    box.addLayout(metrics([("Earned",f"{points:,} RC"),("Pending review",f"{t['pending']:,} RC"),
+    activity = (("Pending credits",f"{t['pending']:,} RC") if t["pending"]
+                else ("Reports submitted", f"{t['reports']:,}"))
+    box.addLayout(metrics([("Earned",f"{points:,} RC"),activity,
                             ("Credited runs",f"{t['credited']:,}")]))
     team = next((r["name"] for r in data["teams"] if r["mine"]),"Independent")
     standing = ("Network rank #"+str(1+sum(r["earned"]>points for r in data["people"]))
@@ -289,8 +539,10 @@ def personal_summary(data):
     if pos+1<len(RANKS):
         target,title = RANKS[pos+1]
         box.addWidget(progress("Progress toward "+title,points,target))
-        box.addWidget(_label(f"{target-points:,} RC to {title}   ·   {t['reports']:,} career reports   ·   "
-                             f"{t['followups']:,} accepted follow-ups"))
+        reports = "report" if t["reports"] == 1 else "reports"
+        followups = "follow-up" if t["followups"] == 1 else "follow-ups"
+        box.addWidget(_label(f"{target-points:,} RC to {title}   ·   {t['reports']:,} career {reports}   ·   "
+                             f"{t['followups']:,} credited {followups}"))
     badges = [(t["credited"]>=1, "First Light", "1 credited run"),
               (t["credited"]>=100, "Night Owl", "100 credited runs"),
               (t["credited"]>=1000, "Survey Veteran", "1,000 credited runs"),
@@ -303,14 +555,48 @@ def personal_summary(data):
         box.addLayout(earned)
     else:
         box.addWidget(_label("First Light unlocks with your first credited run.","joined"))
-    box.addWidget(_label("Every accepted scored run earns its full rate, even with no detections. Pending RC do not count toward rank."))
+    box.addWidget(_label("The credit rate is the same whether or not a search finds a candidate. Only earned RC count toward rank."))
     return card
+
+
+class _CommunityCover(_Cover):
+    """Member context sits next to the directory on wide screens."""
+
+    def __init__(self, caption, title, detail):
+        super().__init__()
+        box = QVBoxLayout(self)
+        box.setContentsMargins(24, 22, 24, 24)
+        box.setSpacing(10)
+        box.addWidget(_label(caption, "eyebrow"))
+        box.addStretch()
+        box.addWidget(_label(title, "title"))
+        box.addWidget(_label(detail, "bodyText"))
+
+
+
+class _RankBanner(CampaignArt):
+    def __init__(self, caption, title, detail):
+        super().__init__(banner=True)
+        box = QVBoxLayout(self)
+        box.setContentsMargins(28, 23, 24, 24)
+        box.setSpacing(6)
+        tagline = _label(caption, "eyebrow")
+        tagline.setStyleSheet("color:#ffda98;")
+        box.addWidget(tagline)
+        self.title = _label(title)
+        box.addWidget(self.title)
+        box.addWidget(_label(detail, "bodyText"))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        size = max(26, min(54 if self.width() >= WIDE_WIDTH else 42, self.width() // 24))
+        self.title.setStyleSheet(f"font-family: Georgia, serif; font-size:{size}px; color:#fffaf1;")
+        self.setMinimumHeight(max(146, min(310, self.width() // 6)))
 
 
 class Community:
     def __init__(self,tabs,send):
         self.send = send
-        self.nickname = ""
         self.data = {}
         self.board,self.team_page = QWidget(), QWidget()
         board = QVBoxLayout(self.board)
@@ -322,17 +608,21 @@ class Community:
         self.period.addItems(["All time","This week"])
         self.period.setAccessibleName("Ranking period")
         controls = QHBoxLayout()
-        controls.addWidget(self.scope,1)
-        controls.addWidget(self.period,1)
+        for control in (self.scope, self.period):
+            control.setMaximumWidth(280)
+            controls.addWidget(control, 1)
+        controls.addStretch()
         board.addLayout(controls)
-        for page,outer,attr in ((self.board,board,"rank_rows"),(self.team_page,team,"team_rows")):
-            outer.setContentsMargins(0,14,0,0)
-            content = QWidget()
-            rows = QVBoxLayout(content)
-            rows.setContentsMargins(0,0,6,0)
-            rows.setSpacing(8)
-            setattr(self,attr,rows)
-            outer.addWidget(_scroll(content),1)
+        self.rank_view = QWidget()
+        self.rank_view.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.ranks = QVBoxLayout(self.rank_view)
+        self.ranks.setContentsMargins(0, 0, 6, 12)
+        self.ranks.setSpacing(12)
+        self.ranks.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.team_view = ResearchColumns()
+        for outer, view in ((board, self.rank_view), (team, self.team_view)):
+            outer.setContentsMargins(0, 14, 0, 0)
+            outer.addWidget(_scroll(view), 1)
         tabs.addTab(self.board,"Rankings")
         tabs.addTab(self.team_page,"Teams")
         self.scope.currentIndexChanged.connect(self.rankings)
@@ -341,26 +631,29 @@ class Community:
     def update(self,data):
         self.data = data
         self.rankings()
-        clear_rows(self.team_rows)
+        self.team_view.clear()
         if not data:
             self.period.setCurrentIndex(0)
             self.scope.setCurrentIndex(0)
             return
         teams = data["teams"]
         current = next((t for t in teams if t["mine"]),None)
-        header,box = panel()
-        box.addWidget(_label("YOUR TEAM","eyebrow"))
-        box.addWidget(_label(current["name"] if current else "Independent","campaignTitle"))
+        name = current["name"] if current else "Independent"
+        stats = (f"{current['members']:,} {'member' if current['members']==1 else 'members'}   ·   {current['earned']:,} RC earned"
+                 if current else "You’re contributing on your own.")
+        self.team_view.add_summary(_CommunityCover("YOUR TEAM", name, stats))
+        header, box = panel()
+        box.addWidget(_label("Team membership", "campaignTitle"))
         box.addWidget(_label("Join one team at a time. Your personal points stay with you. "
-                             "Accepted runs also credit the team you belonged to at submission."))
+                             "Your credits also count toward the team you belonged to at submission."))
         if current:
-            box.addWidget(_button("Leave team",lambda:self.leave(current)))
+            box.addWidget(_button("Leave team", lambda: self.leave(current)), 0, Qt.AlignmentFlag.AlignLeft)
         elif not any(t["founded"] for t in teams):
-            box.addWidget(_button("Create team",lambda:self.name(True),"primary"))
+            box.addWidget(_button("Create team", self.create_team, "primary"), 0, Qt.AlignmentFlag.AlignLeft)
         else:
             box.addWidget(_label("You can rejoin your team or join another. Each member may found one team."))
-        self.team_rows.addWidget(header)
-        self.team_rows.addWidget(_label(f"Private network   ·   {len(teams):,} {'team' if len(teams)==1 else 'teams'}","campaignTitle"))
+        self.team_view.add_summary(header)
+        self.team_view.add_row(_label(f"Private network   ·   {len(teams):,} {'team' if len(teams)==1 else 'teams'}","campaignTitle"))
         for t in teams:
             count = t["members"]
             card,line = self.row(t["name"],f"{count:,} {'member' if count==1 else 'members'}   ·   {t['earned']:,} RC",t["mine"])
@@ -368,15 +661,16 @@ class Community:
                 line.addWidget(_button("Join",lambda checked=False,tid=t["id"]:self.send("community",body=dict(operation="join",team=tid))))
             elif t["mine"]:
                 line.addWidget(_label("Your team","joined"))
-            self.team_rows.addWidget(card)
-        self.team_rows.addStretch()
+            self.team_view.add_row(card)
+        if not teams:
+            self.team_view.add_row(_label("No teams yet. Create a team to get started."))
 
     @staticmethod
     def row(name,sub,mine):
         card = QFrame()
         card.setObjectName("highlight" if mine else "campaign")
         line = QHBoxLayout(card)
-        line.setContentsMargins(14,10,14,10)
+        line.setContentsMargins(18, 15, 18, 15)
         text = QVBoxLayout()
         text.setSpacing(2)
         text.addWidget(_label(name,"campaignTitle"))
@@ -384,27 +678,32 @@ class Community:
         line.addLayout(text,1)
         return card,line
 
+    def _rank_row(self, widget):
+        self.ranks.addWidget(widget)
+        widget.show()
+
     def rankings(self):
-        clear_rows(self.rank_rows)
+        clear_rows(self.ranks)
         if not self.data:
             return
         teams = self.scope.currentIndex()==1
         key = "weekly" if self.period.currentIndex() else "earned"
         rows = self.data["teams" if teams else "people"]
         ordered = sorted(rows,key=lambda r:(-r[key],r["name"].casefold()))
-        if not teams:
-            me = next((r for r in rows if r["mine"]),None)
-            card,box = panel()
-            box.addWidget(_label("Your ranking name   ·   "+me["name"] if me else "Network rankings","campaignTitle"))
-            box.addWidget(_label("All members appear here. Use a nickname or an anonymous handle. Your credits stay the same."))
-            actions = QHBoxLayout()
-            actions.addWidget(_button("Change nickname",lambda:self.name(False)))
-            if me and not me.get("anonymous"):
-                actions.addWidget(_button("Use anonymous handle",lambda:self.send("community",body=dict(operation="hide"))))
-            box.addLayout(actions)
-            self.rank_rows.addWidget(card)
-        self.rank_rows.addWidget(_label("Week starts Monday at 00:00 UTC. Credits count on approval." if key=="weekly"
-                                        else "All approved credits   ·   Equal scores share a rank"))
+        me = next((r for r in rows if r["mine"]), None)
+        period = "this week" if key == "weekly" else "all time"
+        if me:
+            place = 1 + sum(r[key] > me[key] for r in rows)
+            position = f"Rank #{place}" if me[key] else "Unranked"
+            title = me["name"]
+            detail = f"{position}   ·   {me[key]:,} RC {period}"
+        else:
+            title = "Team rankings" if teams else "Researcher rankings"
+            detail = f"{len(rows):,} {'teams' if teams else 'researchers'}   ·   {period.capitalize()}"
+        caption = "YOUR TEAM" if teams else "YOUR RANKING"
+        self._rank_row(_RankBanner(caption if me else "ACROSS THE NETWORK", title, detail))
+        self._rank_row(_label("Week starts Monday at 00:00 UTC. Credits count when awarded." if key=="weekly"
+                              else "All earned credits   ·   Equal scores share a rank"))
         rank,last = 0,None
         for i,r in enumerate(ordered,1):
             if last!=r[key]:
@@ -412,17 +711,15 @@ class Community:
             suffix = ("   ·   Your team" if teams else "   ·   You") if r["mine"] else ""
             card,line = self.row(r["name"],(f"#{rank}" if last else "Unranked")+suffix,r["mine"])
             line.addWidget(_label(f"{last:,} RC","number"))
-            self.rank_rows.addWidget(card)
+            self._rank_row(card)
         if not rows:
-            self.rank_rows.addWidget(_label("No teams yet." if teams else "No scores available."))
-        self.rank_rows.addStretch()
+            self._rank_row(_label("No teams yet." if teams else "No scores available."))
 
-    def name(self,team):
-        title = "Create and join a team" if team else "Publish a ranking nickname"
-        label = ("Team name (2–48 characters)" if team else "Nickname (2–32 characters)") + " visible to private members"
-        name,ok = QInputDialog.getText(self.team_page if team else self.board,title,label,text="" if team else self.nickname)
+    def create_team(self):
+        name, ok = QInputDialog.getText(self.team_page, "Create and join a team",
+                                        "Team name (2–48 characters) visible to private members")
         if ok:
-            self.send("community",body=dict(operation="create" if team else "publish", name=name.strip()))
+            self.send("community", body=dict(operation="create", name=name.strip()))
 
     def leave(self,team):
         if QMessageBox.question(self.team_page,"Leave team","Leave this team? Earlier submissions keep their original team.",

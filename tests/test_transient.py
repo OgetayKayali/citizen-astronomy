@@ -1,17 +1,22 @@
 from __future__ import annotations
 
+import csv
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
+from astropy.coordinates import SkyCoord
 from astropy.io import fits
 from astropy.wcs import WCS
 
 from photometry_app.core.models import CatalogStar, PlateSolveResult, WcsStatus
 from photometry_app.core.settings import AppSettings
-from photometry_app.core.transient import search_transients_in_folder
+from photometry_app.core.transient_export import export_transient_curves
+from photometry_app.core.transient import (
+    TransientSourceDetection, _contrasts, _gaia_offset_warning, _group_detections, search_transients_in_folder,
+)
 from photometry_app.core.wcs import extract_solved_field
 
 
@@ -49,6 +54,19 @@ class FakeAstrometryClient:
 
 
 class TransientFinderTest(unittest.TestCase):
+    def test_coordinate_warning_requires_a_coherent_shift_and_distinct_bright_stars(self):
+        sky = SkyCoord(ra=(359.9998 + np.arange(16) / 100) % 360, dec=np.full(16, 60.), unit="deg")
+        ref = SkyCoord(ra=sky.ra.deg + 6 / 3600, dec=sky.dec.deg, unit="deg")
+        ids = np.arange(len(sky))
+        distances = sky.separation(ref).arcsec
+        snr = np.full(len(sky), 20.)
+        self.assertAlmostEqual(_gaia_offset_warning(sky, ref, ids, distances, snr), 3., places=4)
+        self.assertIsNone(_gaia_offset_warning(sky, ref, ids % 5, distances, snr))
+        self.assertIsNone(_gaia_offset_warning(sky, ref, ids, distances, snr / 2))
+        self.assertIsNone(_gaia_offset_warning(sky, sky, ids, distances * 0, snr))
+        scatter = SkyCoord(ra=sky.ra.deg, dec=sky.dec.deg + np.linspace(-3, 4, len(sky))/3600, unit="deg")
+        self.assertIsNone(_gaia_offset_warning(sky, scatter, ids, sky.separation(scatter).arcsec, snr))
+
     def test_search_retains_variable_uncataloged_source_and_suppresses_static_sources(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root_path = Path(temp_dir)
@@ -145,6 +163,142 @@ class TransientFinderTest(unittest.TestCase):
             )
 
             self.assertEqual(len(result.candidates), 0)
+
+    def _series(self, folder: Path, amplitudes, *, bands=None, exposures=None, edit=None, **options):
+        start = datetime(2026, 4, 27, 3, 0, tzinfo=UTC)
+        for i, amplitude in enumerate(amplitudes):
+            header = self._wcs_header(start + timedelta(minutes=i))
+            header["FWHM"] = (2.71, "PSF width in pixels")
+            if bands is not None:
+                header["FILTER"] = bands[i]
+            if exposures is not None:
+                header["EXPTIME"] = exposures[i]
+            data = self._image_with_sources([(32, 32, amplitude)], seed=i+40)
+            if edit:
+                edit(i, data, header)
+            fits.writeto(folder / f"{i}.fits", data, header)
+        return search_transients_in_folder(folder, self._settings(folder),
+                                           catalog_service=FakeCatalogService([]), **options)
+
+    def test_forced_curve_keeps_nondetections_and_dimmer_epochs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._series(Path(tmp), [4, 0, 0, 0], min_frame_count=4)
+            self.assertEqual(len(result.candidates), 1)
+            candidate = result.candidates[0]
+            self.assertEqual(candidate.frame_count, 1)
+            self.assertEqual(candidate.filter_name, "L")
+            self.assertGreaterEqual(candidate.confirmation_snr, 3)
+            self.assertEqual([m.source_path for m in candidate.measurements], list(candidate.blink_paths))
+            self.assertEqual(len(candidate.measurements), 4)
+            self.assertGreater(candidate.measurements[0].flux, 20)
+            self.assertTrue(all(m.flux_uncertainty > 0 for m in candidate.measurements))
+            self.assertTrue(all(m.snr < 5 for m in candidate.measurements[1:]))
+
+    def test_export_includes_every_forced_epoch_and_calibration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = self._series(root, [0, 200, 0])
+            result.frame_results[1].gaia_offset_arcsec = 3.21
+            target = root / "measurements.csv"
+            self.assertEqual(export_transient_curves(result, target), 3)
+            with target.open(encoding="utf-8-sig") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual([r["file"] for r in rows], ["0.fits", "1.fits", "2.fits"])
+            self.assertEqual([r["peak_detected"] for r in rows], ["0", "1", "0"])
+            self.assertEqual([r["gaia_offset_warning_arcsec"] for r in rows], ["", "3.21", ""])
+            self.assertEqual(float(rows[1]["relative_flux"]), result.candidates[0].measurements[1].flux)
+            self.assertEqual(float(rows[1]["fwhm_px"]), 2.71)
+            self.assertTrue(rows[0]["date_obs_utc"].endswith("+00:00"))
+
+    def test_high_detection_threshold_does_not_cap_flash_snr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._series(Path(tmp), [0, 300], detection_sigma=50)
+            self.assertEqual(len(result.candidates), 1)
+            self.assertEqual(result.candidates[0].frame_count, 1)
+
+    def test_no_comparison_across_filters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._series(Path(tmp), [20, 300, 20, 300], bands=["g", "r"]*2)
+            self.assertFalse(result.candidates)
+            self.assertIn("filters separately", result.report_text)
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._series(Path(tmp), [0, 300, 20, 300], bands=["g", "r"]*2)
+            self.assertEqual([c.filter_name for c in result.candidates], ["g"])
+            self.assertEqual([p.name for p in result.candidates[0].blink_paths], ["0.fits", "2.fits"])
+
+    def test_sparse_exposure_scaling_handles_unknown_and_count_rates(self):
+        for flux, exposures, rate in [([40, 120], [10, 30], False),
+                                      ([40, 40], [60, None], False),
+                                      ([40, 40], [60, 5], True)]:
+            with self.subTest(exposures=exposures), tempfile.TemporaryDirectory() as tmp:
+                def edit(i, data, header):
+                    if rate:
+                        header["BUNIT"] = "ADU/s"
+
+                result = self._series(Path(tmp), flux, exposures=exposures, edit=edit)
+                self.assertFalse(result.candidates, result.report_text)
+                self.assertAlmostEqual(result.frame_results[1].relative_scale, flux[1]/flux[0])
+
+    def test_ensemble_corrects_transparency_without_hiding_a_real_change(self):
+        def edit(i, data, header):
+            yy, xx = np.indices(data.shape)
+            for x, y in [(14, 14), (49, 14), (14, 49), (49, 49)]:
+                data += (1 + i) * 100 * np.exp(-((xx-x)**2 + (yy-y)**2) / (2 * 1.15**2))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._series(Path(tmp), [0, 100, 150], edit=edit)
+            self.assertEqual(len(result.candidates), 1)
+            self.assertGreaterEqual(result.frame_results[2].comparison_count, 4)
+            self.assertAlmostEqual(result.frame_results[2].relative_scale /
+                                   result.frame_results[0].relative_scale, 3, delta=.05)
+
+    def test_bad_pixels_saturation_and_impulses_are_not_flux_changes(self):
+        for kind in ["nan", "column", "saturated", "impulse"]:
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                def edit(i, data, header):
+                    if i != 1:
+                        return
+                    if kind == "nan":
+                        data[32, 32] = np.nan
+                    elif kind == "column":
+                        data[:, 32] = 0
+                    elif kind == "saturated":
+                        header["SATURATE"] = 300
+                        data[31:34, 31:34] = 350
+                    else:
+                        data[32, 32] += 2000
+                        data[18, 18] += 4000
+
+                result = self._series(Path(tmp), [30, 30, 30], edit=edit)
+                self.assertFalse(result.candidates, result.report_text)
+                self.assertFalse(any(n.startswith("Skipped") for n in result.notes))
+
+    def test_minimum_counts_usable_frames_and_cancel_during_measurement(self):
+        def edit(i, data, header):
+            if i == 2:
+                data[32, 32] = np.nan
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._series(Path(tmp), [0, 100, 0], edit=edit, min_frame_count=3)
+            self.assertFalse(result.candidates)
+        messages = []
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(RuntimeError, "cancelled"):
+            self._series(Path(tmp), [0, 100, 0], progress_callback=messages.append,
+                         cancel_callback=lambda: any("[Measure" in s for s in messages))
+
+    def test_change_contrasts_have_sign_and_use_a_disjoint_reference(self):
+        flux = np.array([[0., 20.], [0., np.nan], [10., 0.], [10., 0.]])
+        scores = _contrasts(flux, np.ones_like(flux))
+        self.assertAlmostEqual(scores[-1, 0], -10)
+        self.assertAlmostEqual(scores[0, 1], 20/np.sqrt(1.5))
+        self.assertEqual(scores[1, 1], 0)
+
+    def test_grouping_wraps_ra_and_does_not_chain_a_trail(self):
+        detections = [TransientSourceDetection(Path(str(i)), None, 0, 0, (359.9999+i/3600) % 360,
+                                              0, 20-i, 1, 1) for i in range(4)]
+        groups = _group_detections(detections, grouping_radius_arcsec=1.1)
+        self.assertEqual([len(group.detections) for group in groups], [2, 2])
+        self.assertLess(groups[0].center()[0], .001)
 
     def _settings(self, root_path: Path) -> AppSettings:
         settings = AppSettings.from_root(root_path)

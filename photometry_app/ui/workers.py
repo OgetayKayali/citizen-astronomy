@@ -3859,6 +3859,20 @@ class TransientSearchWorker(QThread):
 
         edge_margin_fraction: float = 0.0,
 
+        use_subtraction: bool = True,
+
+        spatial_psf: bool = True,
+
+        reference_frame_count: int = 0,
+
+        joint_fit: bool = True,
+
+        covariance_fit: bool = True,
+
+        field_calibration: bool = True,
+
+        field_photometry: bool = True,
+
         parent: object | None = None,
 
     ) -> None:
@@ -3874,6 +3888,20 @@ class TransientSearchWorker(QThread):
         self._detection_sigma = max(0.5, float(detection_sigma))
 
         self._edge_margin_fraction = max(0.0, min(0.45, float(edge_margin_fraction)))
+
+        self._use_subtraction = use_subtraction
+
+        self._spatial_psf = spatial_psf
+
+        self._reference_frame_count = reference_frame_count
+
+        self._joint_fit = joint_fit and use_subtraction and reference_frame_count >= 3
+
+        self._covariance_fit = covariance_fit and self._joint_fit
+
+        self._field_calibration = field_calibration and self._covariance_fit
+
+        self._field_photometry = field_photometry and self._field_calibration
 
         self._cancel_requested = Event()
 
@@ -3906,6 +3934,20 @@ class TransientSearchWorker(QThread):
                 detection_sigma=self._detection_sigma,
 
                 edge_margin_fraction=self._edge_margin_fraction,
+
+                use_subtraction=self._use_subtraction,
+
+                spatial_psf=self._spatial_psf,
+
+                reference_frame_count=self._reference_frame_count,
+
+                joint_fit=self._joint_fit,
+
+                covariance_fit=self._covariance_fit,
+
+                field_calibration=self._field_calibration,
+
+                field_photometry=self._field_photometry,
 
                 progress_callback=self.progress_updated.emit,
 

@@ -6,7 +6,7 @@ from PySide6.QtCore import QDir, Qt, QSettings, QThreadPool, Signal, Slot
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout,
-    QFileDialog, QLineEdit, QMenu, QSpinBox, QSystemTrayIcon, QVBoxLayout, QWidget,
+    QFileDialog, QLineEdit, QMenu, QSizePolicy, QSpinBox, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
 from photometry_app.core.research_cpu import available_cpus, preset_limits
@@ -85,11 +85,32 @@ class LoadControls(QWidget):
         self.summary = _label("")
         box.addWidget(self.summary)
         self.boost = QCheckBox("Use Heavy when this PC is idle")
+        self.boost.setToolTip("Return to the selected load when you use this PC again.")
         self.boost.setChecked(self.read("boost", "0") == "1" and os.name == "nt")
         self.boost.setVisible(os.name == "nt")
         box.addWidget(self.boost)
+        box.addWidget(_label("Download folder", "campaignTitle"))
+        location = QHBoxLayout()
+        location.setSpacing(6)
+        self.folder_path = QLineEdit()
+        self.folder_path.setReadOnly(True)
+        self.folder_path.setAccessibleName("Download folder")
+        self.browse_folder = _button("Browse…", self._browse_folder)
+        self.browse_folder.setAccessibleName("Browse for a download folder")
+        self.default_folder = _button("Use default", lambda: self._choose_folder(""), "segment")
+        location.addWidget(self.folder_path, 1)
+        location.addWidget(self.browse_folder)
+        location.addWidget(self.default_folder)
+        box.addLayout(location)
+        self.folder_warning = _label("", "negative")
+        self.folder_warning.hide()
+        box.addWidget(self.folder_warning)
+        self.storage_summary = _label("")
+        box.addWidget(self.storage_summary)
         self.options = QFrame()
         self.options.setObjectName("campaign")
+        # Measure wrapped help at the actual sidebar width, even below the grid's size hint.
+        self.options.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.options.hide()
         self.advanced.toggled.connect(self.options.setVisible)
         grid = QGridLayout(self.options)
@@ -107,32 +128,21 @@ class LoadControls(QWidget):
         self.idle.setEnabled(os.name == "nt")
         self.batches = number("Max batches", 0, 20, 0)
         self.minutes = number("Max minutes", 0, 240, 0)
+        compute = QGridLayout()
+        compute.setHorizontalSpacing(12)
+        compute.setVerticalSpacing(6)
+        grid.addLayout(compute, 0, 0, 1, 3)
         for i, (name, edit) in enumerate((
-                ("Logical CPUs", self.cores), ("CPU priority", self.cpu), ("GPU priority", self.gpu),
-                ("Idle after", self.idle), ("Max batches", self.batches), ("Max minutes", self.minutes))):
+                ("Logical CPUs", self.cores), ("Idle after", self.idle),
+                ("CPU priority", self.cpu), ("GPU priority", self.gpu))):
             edit.setAccessibleName(name)
-            row, col = divmod(i, 3)
-            grid.addWidget(_label(name), row * 2, col)
-            grid.addWidget(edit, row * 2 + 1, col)
-            grid.setColumnStretch(col, 1)
+            row, col = divmod(i, 2)
+            compute.addWidget(_label(name), row * 2, col)
+            compute.addWidget(edit, row * 2 + 1, col)
+            compute.setColumnStretch(col, 1)
         grid.addWidget(_label("Windows priorities apply to the worker while you use this PC. "
-                              "GPU priority applies only to GPU work. Idle boost uses normal priority. "
-                              "Optional stop limits apply to this run."), 4, 0, 1, 3)
-        grid.addWidget(_label("Download folder", "campaignTitle"), 5, 0, 1, 3)
-        location = QHBoxLayout()
-        location.setSpacing(6)
-        self.folder_path = QLineEdit()
-        self.folder_path.setReadOnly(True)
-        self.folder_path.setAccessibleName("Download folder")
-        self.browse_folder = _button("Browse…", self._browse_folder)
-        self.default_folder = _button("Use default", lambda: self._choose_folder(""), "segment")
-        location.addWidget(self.folder_path, 1)
-        location.addWidget(self.browse_folder)
-        location.addWidget(self.default_folder)
-        grid.addLayout(location, 6, 0, 1, 3)
-        self.folder_warning = _label("", "negative")
-        self.folder_warning.hide()
-        grid.addWidget(self.folder_warning, 7, 0, 1, 3)
+                              "GPU priority applies only to GPU work. Idle boost uses normal priority."), 1, 0, 1, 3)
+        grid.addWidget(_label("Storage limits", "campaignTitle"), 2, 0, 1, 3)
         defaults = StorageLimits()
         self.space_limits = {}
         for col, (key, title) in enumerate((("temporary", "Temporary space per batch"),
@@ -140,30 +150,31 @@ class LoadControls(QWidget):
                                             ("results", "Saved results limit"))):
             spin = number(title, 1, 1000, self.integer(key + "_gb", getattr(defaults, key)), " GB")
             self.space_limits[key] = spin
-            grid.addWidget(_label(title), 8, col)
-            grid.addWidget(spin, 9, col)
+            grid.setColumnStretch(col, 1)
+            grid.addWidget(_label(title), 3, col)
+            grid.addWidget(spin, 4, col)
             spin.valueChanged.connect(self._save_storage)
         self._save_storage()
-        grid.addWidget(_label("Changes apply to the next batch. CAst removes images after each batch "
-                              "and checks for interrupted downloads at startup. When saved results reach "
-                              "the limit, CAst finishes the current batch and stops before new downloads."), 10, 0, 1, 3)
-        grid.addWidget(_label("Disk usage on this PC", "campaignTitle"), 11, 0, 1, 3)
+        grid.addWidget(_label("Total downloads can exceed temporary space. CAst removes images after each "
+                              "batch and checks for interrupted downloads at startup. When saved results reach "
+                              "the limit, CAst finishes the current batch and stops before new downloads."), 5, 0, 1, 3)
+        grid.addWidget(_label("Disk usage on this PC", "campaignTitle"), 6, 0, 1, 3)
         self._scan = None
         self.disk_usage = _label("Checking disk usage…")
         self.disk_usage.setToolTip(f"Saved results are in {RESULTS}")
-        grid.addWidget(self.disk_usage, 12, 0, 1, 3)
+        grid.addWidget(self.disk_usage, 7, 0, 1, 3)
         actions = QHBoxLayout()
         self.refresh_disk = _button("Refresh usage", self._scan_storage, "segment")
         self.clear_temp = _button("Clear temporary files", lambda: self._scan_storage(True))
         actions.addWidget(self.refresh_disk)
         actions.addWidget(self.clear_temp)
         actions.addStretch()
-        grid.addLayout(actions, 13, 0, 1, 3)
-        grid.addWidget(_label("Clears interrupted CAst downloads across folders. Active and paused "
-                              "batches, saved results and other files are kept."), 14, 0, 1, 3)
+        grid.addLayout(actions, 8, 0, 1, 3)
+        grid.addWidget(_label("Clears interrupted downloads and unfinished analysis files. Active and paused "
+                              "batches, saved results and other files are kept."), 9, 0, 1, 3)
         self.cleanup_status = _label("")
         self.cleanup_status.hide()
-        grid.addWidget(self.cleanup_status, 15, 0, 1, 3)
+        grid.addWidget(self.cleanup_status, 10, 0, 1, 3)
         self.advanced.toggled.connect(lambda opened: opened and self._scan_storage())
         self.run.download_folder = self.read("download_folder", "")
         self._show_folder()
@@ -210,6 +221,11 @@ class LoadControls(QWidget):
     def _save_storage(self):
         values = {key: spin.value() for key, spin in self.space_limits.items()}
         self.run.storage = StorageLimits(**values)
+        limits = self.run.storage
+        self.storage_summary.setText(
+            f"Allow {limits.temporary + limits.reserve} GB free for {limits.temporary} GB of temporary "
+            f"images and a {limits.reserve} GB reserve. Folder and storage changes apply to the next batch."
+        )
         for key, value in values.items():
             self.save(key + "_gb", value)
 
@@ -296,7 +312,7 @@ class LoadControls(QWidget):
         self.summary.setText(f"{self.mode}   ·   Up to {n} of {self.max_cpu} logical CPU{'s' if self.max_cpu != 1 else ''}   ·   "
                              + (self.cpu.itemText(policy[1]) + " priority" if os.name == "nt" else "CPU worker")
                              + gpu_suffix)
-        self.boost.setText(f"Use Heavy after {idle} min idle and scale back when I return")
+        self.boost.setText(f"Use Heavy after {idle} min of inactivity")
         self.run.set_policy(policy)
         self.changed.emit()
 
@@ -321,6 +337,7 @@ class WorkerTray(QSystemTrayIcon):
         self.menu.addSeparator()
         self.start = self.menu.addAction("Start", self.worker.start.click)
         self.pause = self.menu.addAction("Pause", self.worker.pause.click)
+        self.finish = self.menu.addAction("Finish after this batch", self.worker.finish.click)
         self.stop = self.menu.addAction("Stop", self.worker.stop.click)
         self.setContextMenu(self.menu)
         self.menu.aboutToShow.connect(self.sync)
@@ -365,19 +382,23 @@ class WorkerTray(QSystemTrayIcon):
         worker = self.worker
         run = worker.run
         state = ("ready" if not run.active else "paused" if run.pausing else
-                 "waiting" if run.next_claim else "working")
+                 "waiting" if run.waiting else "working")
         self._icon(state)
         title = worker.campaign.currentText() or "CAst Research Network"
         stage = worker.status.text()
         if run.active and run.job:
             stage = f"{stage} · {run.percent}%"
-        note = f"{worker.load.mode} · {run.completed} submitted"
+        note = worker.check_summary() if run.checking_for_work else f"{worker.load.mode} · {run.completed} submitted"
         if run.last_batch:
             note += f" · Last batch {run.last_batch}"
         for action, text in ((self.title, title), (self.stage, stage), (self.note, note)):
             action.setText(text.replace("&", "&&"))
         self.setToolTip(f"CAst · {title[:42]}\n{stage[:46]}\n{note}"[:126])
         self.pause.setText(worker.pause.text())
+        self.stop.setText(worker.stop.text())
+        self.finish.setVisible(not worker.finish.isHidden())
+        self.finish.setEnabled(worker.finish.isEnabled())
+        self.finish.setText(worker.finish.text())
         for source, target in ((worker.start, self.start), (worker.pause, self.pause), (worker.stop, self.stop)):
             target.setEnabled(source.isEnabled())
 

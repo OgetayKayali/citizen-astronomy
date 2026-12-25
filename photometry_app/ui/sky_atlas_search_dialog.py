@@ -26,6 +26,8 @@ from photometry_app.core.sky_atlas import (
     SKY_ATLAS_MARKER_COLORS, SkyAtlasObject, format_sky_atlas_search_result_title,
     search_hash_pn_online, sky_atlas_marker_color, sky_atlas_search_catalog_caption,
 )
+from photometry_app.core.sky_atlas_bodies import BODIES, atlas_body, comet_body
+from photometry_app.ui.sky_atlas_comet_dialog import CometDialog
 from photometry_app.core.sky_atlas_object_filters import (
     filter_sky_atlas_search_results,
     is_object_filter_active,
@@ -60,6 +62,9 @@ class _SkyResultDelegate(QStyledItemDelegate):
         self._imaged_predicate = imaged_predicate
 
     def resolved_type_label(self, target: SkyAtlasObject) -> str:
+        body = atlas_body(target)
+        if body is not None and body.parent_id:
+            return "Moon of " + BODIES[body.parent_id].name
         return resolved_sky_atlas_object_type_label(target)
 
     def has_photo_badge(self, target: SkyAtlasObject) -> bool:
@@ -143,6 +148,7 @@ class SkyAtlasSearchDialog(QDialog):
     """Centered Sky Atlas search palette with ranked results from every catalog."""
 
     objectChosen = Signal(object)
+    cometsChanged = Signal()
 
     def __init__(
         self,
@@ -286,7 +292,7 @@ class SkyAtlasSearchDialog(QDialog):
         self._results_list.itemActivated.connect(self._accept_item)
         self._results_list.itemClicked.connect(self._accept_item)
 
-        hint = QLabel("↑ ↓  Select     Enter  Go to object")
+        hint = QLabel("↑ ↓  Select     Enter  Go")
         hint.setObjectName("skyAtlasSearchHint")
         self._keyboard_hint = hint
         layout.addWidget(self._search_input)
@@ -296,6 +302,12 @@ class SkyAtlasSearchDialog(QDialog):
         footer = QHBoxLayout()
         footer.addWidget(hint)
         footer.addStretch(1)
+        self._comet_button = QPushButton("Comets…")
+        self._comet_button.setAccessibleName("Add or manage comets")
+        self._comet_button.setObjectName("skyAtlasSearchOnline")
+        self._comet_button.setAutoDefault(False)
+        self._comet_button.clicked.connect(self._manage_comets)
+        footer.addWidget(self._comet_button)
         footer.addWidget(self._hash_button)
         layout.addLayout(footer)
         self.setStyleSheet(ATLAS_SETTINGS_STYLE + """
@@ -350,8 +362,22 @@ class SkyAtlasSearchDialog(QDialog):
         self._sync_filter_bar()
         self._refresh_empty_state()
         self.setTabOrder(self._search_input, self._results_list)
-        self.setTabOrder(self._results_list, self._hash_button)
+        self.setTabOrder(self._results_list, self._comet_button)
+        self.setTabOrder(self._comet_button, self._hash_button)
         self.setTabOrder(self._hash_button, close_button)
+
+    def _manage_comets(self):
+        dialog = CometDialog(self._search_input.text().strip(), self)
+        dialog.changed.connect(self._comets_changed)
+        if dialog.exec() and dialog.chosen:
+            self.objectChosen.emit(comet_body(dialog.chosen).as_object())
+            self.accept()
+        dialog.deleteLater()
+
+    def _comets_changed(self):
+        self._browse_cache = None
+        self.cometsChanged.emit()
+        self.set_query(self._search_input.text())
 
     def _fit_results(self, count: int, *, total_count: int | None = None) -> None:
         self._results_list.setVisible(count > 0)

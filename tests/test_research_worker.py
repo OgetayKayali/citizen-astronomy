@@ -18,6 +18,7 @@ from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QMessageBox, QP
 
 from photometry_app.ui import research_job
 from photometry_app.core.research_cpu import preset_limits
+from photometry_app.ui.launcher_navigation import ResearchActivity
 from photometry_app.ui.research_controls import LoadControls
 from photometry_app.ui.research_language import observations, report_summary
 from photometry_app.ui.research_panel import ResearchNetworkPanel
@@ -52,6 +53,32 @@ class JobStub(QObject):
 
 
 class TestWorkerStartup(unittest.TestCase):
+    def test_tess_failure_includes_checkpoint_and_reason_without_raw_error(self):
+        from research_server.panel_job import failure_event
+        from research_server.tess_fits import ArchiveResponseError
+
+        key = "tess_s0055_c4_d1_x0500_y0500"
+        for exc, expected in (
+            (ArchiveResponseError(403), "HTTP 403"),
+            (ArchiveResponseError(200), "full cube"),
+            (ModuleNotFoundError("private path", name="batman"), "batman"),
+            (PermissionError("private path"), "permissions"),
+            (ValueError("private path"), "metadata"),
+        ):
+            event = failure_event(exc)
+            self.assertNotIn("private path", str(event))
+            message = research_job.worker_error(event, ("Reading TESS cube metadata", 6), key)
+            self.assertIn(expected, message)
+            self.assertIn(key, message)
+            self.assertIn("6%", message)
+            self.assertNotIn("disk space", message)
+
+        report_error = research_job.worker_error(
+            failure_event(ValueError("private path")), ("Preparing TESS report", 97), key)
+        self.assertIn("saved the measurements", report_error)
+        self.assertIn("97% Preparing TESS report", report_error)
+        self.assertNotIn("private path", report_error)
+
     def test_presets_scale_with_available_processors(self):
         for count, caps in [(1,(1,1,1)), (2,(1,1,2)), (4,(1,2,4)), (8,(1,4,8)),
                             (16,(2,8,16)), (32,(4,16,32)), (64,(8,32,64))]:
@@ -160,6 +187,316 @@ class TestWorker(unittest.TestCase):
         self.reply("claim", self.lease)
         return self.run_state.job
 
+    def test_finish_after_batch_paused_then_submit_once(self):
+        job = self.launch()
+        run = self.run_state
+        self.worker.pause.click()
+        self.worker.finish.click()
+        self.assertTrue(run.finish_after_batch)
+        self.assertTrue(run.held)
+        self.assertEqual(self.worker.target(), 1)
+        self.assertEqual(self.panel.tray.finish.text(), "Undo finish")
+        self.worker.pause.click()
+        job.done.emit(REPORT)
+        self.assertEqual(self.calls[-1][0], "submit")
+        self.assertTrue(run.active)
+        self.reply("submit", dict(verdict="pending"))
+        self.assertFalse(run.active)
+        self.assertFalse(run.finish_after_batch)
+        self.assertEqual(run.completed, 1)
+        self.assertEqual([action for action, _ in self.calls], ["login", "catalog", "claim", "submit", "catalog"])
+        self.assertEqual(self.worker.batch_limit.value(), 0)
+        self.assertIn("awaiting review", self.worker.activity.log.toPlainText())
+
+    def test_finish_toggle_and_tray_during_submission(self):
+        self.worker.batch_limit.setValue(3)
+        job = self.launch()
+        self.worker.finish.click()
+        self.worker.finish.click()
+        self.assertEqual(self.worker.target(), 3)
+        job.done.emit(REPORT)
+        self.panel.tray.finish.trigger()
+        self.assertTrue(self.run_state.finish_after_batch)
+        self.reply("submit", dict(verdict="accepted"))
+        self.assertFalse(self.run_state.active)
+        self.assertEqual(self.worker.batch_limit.value(), 3)
+        self.assertEqual(sum(action == "claim" for action, _ in self.calls), 1)
+        self.assertNotIn("release", [action for action, _ in self.calls])
+
+    def test_finish_during_first_claim_with_no_work_does_not_poll(self):
+        self.worker.start.click()
+        self.worker.finish.click()
+        self.reply("claim", dict(available=False, wait_for_followups=True))
+        self.assertFalse(self.run_state.active)
+        self.assertFalse(self.run_state.next_claim)
+        self.assertEqual(self.calls[-1], ("catalog", {}))
+
+    def test_finish_does_not_bypass_time_limit_or_claim_again_on_failure(self):
+        self.worker.minutes.setValue(1)
+        self.launch()
+        self.worker.finish.click()
+        self.run_state.deadline = 1
+        self.run_state.tick()
+        self.assertEqual(self.calls[-1][0], "release")
+        self.reply("release", dict(released=True))
+        self.assertIn("time limit", self.worker.activity.log.toPlainText())
+        self.assertNotIn("submitted", self.worker.activity.log.toPlainText())
+
+    def test_log_groups_steps_and_does_not_claim_acceptance_before_ack(self):
+        job = self.launch()
+        for i in range(1, 5):
+            job.progress.emit(f"Downloading image {i} of 4", 10*i, False)
+        job.progress.emit("Detecting sources", 60, False)
+        job.progress.emit("Saving local evidence", 96, False)
+        science = dict(version=1, hashes=["a"]*4, tracks=[dict(status="unmatched")])
+        job.done.emit(dict(REPORT, unmatched=1, science=science))
+        text = self.worker.activity.log.toPlainText()
+        self.assertEqual(text.count("Downloading telescope images"), 1)
+        self.assertIn("Searching for asteroids", text)
+        self.assertIn("Possible asteroid candidate", text)
+        self.assertIn("February 9, 2019", text)
+        self.assertIn("Sending measurements for review", text)
+        self.assertNotIn("report accepted", text)
+        self.assertNotIn(self.lease["id"], text)
+        self.assertRegex(text, r"^\d\d:\d\d:\d\d")
+        self.reply("submit", dict(verdict="rejected"))
+        self.assertIn("report rejected", self.worker.activity.log.toPlainText())
+        self.panel.shutdown()
+        self.assertFalse(self.worker.activity.log.toPlainText())
+        self.assertFalse(self.run_state.activity)
+
+    def settle_layout(self):
+        # Scroll bars and wrapped labels post follow-up layout requests.
+        for _ in range(12):
+            self.app.processEvents()
+
+    def test_overview_settings_reveals_folder_in_narrow_worker(self):
+        p, w = self.panel, self.worker
+        p.enable_navigation()
+        p.tabs.setCurrentIndex(0)
+        p.resize(510, 640)
+        self.settle_layout()
+        p.overview.settings.click()
+        self.settle_layout()
+        self.assertIs(p.tabs.currentWidget(), p.worker_page)
+        self.assertIs(w.views.currentWidget(), w.settings_area)
+        self.assertFalse(w.load.browse_folder.visibleRegion().isEmpty())
+
+    def test_worker_settings_never_move_session_or_campaign(self):
+        p, w = self.panel, self.worker
+        p.enable_navigation()
+        p.show_worker()
+        self.launch()
+        w.refresh_progress([dict(self.row, units=100, verified=50, members=3, my_reports=4)])
+        w.campaign.setItemText(w.campaign.currentIndex(), "ZTF asteroid survey · Northern hemisphere (Wave 1)")
+        self.enterContext(patch.object(w.load, "_scan_storage"))
+
+        def geometry():
+            self.settle_layout()
+            return [control.geometry() for control in (w.main, w.sky, w.bar, w.pause, w.finish,
+                                                       w.stop, w.summary, w.sidebar)]
+
+        for width, height, split in ((2556, 1280, True), (1320, 835, True), (1150, 650, True),
+                                     (1080, 750, True), (890, 815, False), (510, 640, False),
+                                     (900, 990, False)):
+            with self.subTest(width=width, height=height):
+                w.load.advanced.setChecked(False)
+                w.activity_button.click()
+                p.resize(width, height)
+                before = geometry()
+                self.assertIs(w.views.currentWidget(), w.activity)
+                self.assertTrue(w.summary.isVisible())
+                self.assertTrue(w.pause.isVisible())
+                for label in (w.active_campaign, w.status):
+                    self.assertGreaterEqual(label.height(), label.heightForWidth(label.width()))
+                if split:
+                    self.assertGreater(w.sidebar.x(), w.main.geometry().right())
+                else:
+                    self.assertGreater(w.sidebar.y(), w.main.geometry().bottom())
+                w.settings.click()
+                self.assertEqual(geometry(), before)
+                self.assertIs(w.views.currentWidget(), w.settings_area)
+                w.load.advanced.click()
+                self.assertEqual(geometry(), before)
+                self.assertGreater(w.load.cpu.y(), w.load.cores.geometry().bottom())
+                self.assertGreaterEqual(w.load.options.height(), w.load.options.heightForWidth(w.load.options.width()))
+                if height <= 650:
+                    self.assertGreater(w.settings_area.verticalScrollBar().maximum(), 0)
+                w.load.advanced.click()
+                w.activity_button.click()
+                self.assertEqual(geometry(), before)
+
+    def test_activity_uses_available_height_and_keeps_the_readers_place(self):
+        self.launch()
+        self.panel.resize(1680, 1200)
+        self.settle_layout()
+        log = self.worker.activity.log
+        rect = log.geometry()
+        scroll = log.verticalScrollBar()
+        for n in range(8):
+            self.run_state._log(f"Step {n}")
+        self.run_state.changed.emit()
+        self.settle_layout()
+        self.assertIn("Step 7", log.toPlainText().splitlines()[0])
+        self.assertEqual(scroll.maximum(), 0)
+        for n in range(8, self.run_state.activity.maxlen):
+            self.run_state._log(f"Step {n}")
+        self.run_state.changed.emit()
+        self.settle_layout()
+        self.assertEqual(log.geometry(), rect)
+        self.assertGreater(scroll.maximum(), 0)
+        self.assertEqual(scroll.value(), 0)
+        scroll.setValue(scroll.maximum() // 2)
+        corner = log.viewport().rect().topLeft()
+        reading = log.cursorForPosition(corner).block().text()
+        self.run_state._log("Checking measurements")
+        self.run_state._log("Sending measurements for review")
+        self.run_state.changed.emit()
+        self.settle_layout()
+        self.assertEqual(log.cursorForPosition(corner).block().text(), reading)
+
+    def test_activity_refits_wrapped_entries_when_window_widens(self):
+        self.launch()
+        log = self.worker.activity.log
+        self.run_state.activity.clear()
+        for n in range(6):
+            self.run_state._log(f"Batch {n+1} · Checking for a repeating signal across multiple TESS observing sectors.")
+        self.run_state.changed.emit()
+        for width, overflow in ((510, True), (1680, False)):
+            self.panel.resize(width, 1100)
+            self.settle_layout()
+            self.assertEqual(log.horizontalScrollBar().maximum(), 0)
+            self.assertEqual(log.verticalScrollBar().maximum() > 0, overflow)
+
+    def test_campaign_refresh_and_breakdown_keep_active_device_and_progress(self):
+        row = dict(self.row, units=100, completed=58, completed_followups=4,
+                   verified=50, members=3, devices=3, available=20,
+                   holders=3, finished=2, pending=1, accepted=107, runs=200, followups=10,
+                   verified_followups=2, archive_mode="off", copies=2, my_reports=4,
+                   my_rc=50, my_pending=0, survey_rc=50)
+        job = self.launch()
+        other = dict(row, id=str(uuid4()), title="Another survey")
+        self.panel.refresh.click()
+        self.reply("catalog", dict(self.catalog, campaigns=[row, other], devices=[]))
+        self.app.processEvents()
+        self.assertEqual(self.worker.device.currentData(), self.device["id"])
+        self.assertIn("58 of 100", self.worker.summary.verified.text())
+        self.worker.summary.click()
+        self.app.processEvents()
+        self.assertIs(self.panel.tabs.currentWidget(), self.panel.worker_page)
+        self.assertTrue(self.panel.detail_dock.isVisible())
+        from photometry_app.ui.research_visuals import BatchMap
+        maps = [w for w in self.panel.detail_body.findChildren(BatchMap) if w.isVisible()]
+        self.assertEqual([(m.completed, m.verified, m.total) for m in maps], [(54, 48, 90), (4, 2, 10)])
+        self.panel.detail_campaign.setCurrentIndex(1)
+        self.assertEqual(self.panel._detail_id, other["id"])
+        self.assertEqual(self.worker.campaign.currentData(), row["id"])
+        self.assertIs(self.run_state.job, job)
+        self.panel.detail_dock.pause.click()
+        self.assertTrue(self.run_state.held)
+        self.panel.back_to_session.click()
+        self.assertTrue(self.worker.campaign.isVisible())
+        self.assertEqual(self.worker.device.currentData(), self.device["id"])
+        self.assertEqual(sum(a == "claim" for a, _ in self.calls), 1)
+
+    def test_finished_catalog_and_worker_details_navigation(self):
+        from photometry_app.ui.research_visuals import BatchProgress
+        p, w = self.panel, self.worker
+        p.enable_navigation()
+        p.resize(1900, 1000)
+        row = dict(self.row, units=8, completed=8, my_remaining=0, verified=2, members=3,
+                   available=6, holders=0, finished=2, pending=6, accepted=4, runs=16,
+                   devices=0, followups=0, verified_followups=0, archive_mode="off", copies=2,
+                   my_reports=8, my_rc=0, my_pending=400, survey_rc=50, objective="Look for stars.")
+        other = dict(row, id=str(uuid4()), title="Second field", completed=4, my_remaining=4,
+                     my_reports=1, pending=2, available=10)
+        p.refresh.click()
+        self.reply("catalog", dict(self.catalog, campaigns=[row, other]))
+        p._browse_campaigns("")
+        self.settle_layout()
+        labels = [label.text() for label in p.results.findChildren(QLabel) if label.isVisible()]
+        self.assertIn("Completed batches", labels)
+        self.assertIn("Finished", labels)
+        self.assertIn("8 / 8", labels)
+        bar = next(b for b in p.results.findChildren(BatchProgress) if b.isVisible() and b.total == b.done)
+        self.assertEqual(bar.value(), 1000)
+        self.assertEqual(bar.verified, 2)
+        self.assertIn("2 verified", bar.accessibleDescription())
+        self.assertEqual(len([b for b in p.results.findChildren(QPushButton)
+                              if b.isVisible() and b.text() == "Start"]), 1)
+        p.search.setText(row["title"])
+        p.joined_only.click()
+        self.settle_layout()
+        next(b for b in p.results.findChildren(QPushButton) if b.isVisible() and b.text() == "Details").click()
+        self.settle_layout()
+        self.assertTrue(p.details_page.isVisible())
+        self.assertTrue(any(label.isVisible() and label.text() == row["objective"]
+                            for label in p.detail_body.findChildren(QLabel)))
+        p.detail_campaign.setCurrentIndex(1)
+        self.assertEqual(w.campaign.currentData(), other["id"])
+        p.back_to_session.click()
+        self.settle_layout()
+        self.assertEqual(w.active_campaign.text(), other["title"])
+        self.assertEqual(len(self.calls), 3)
+        p.tabs.setCurrentWidget(p.browse_page)
+        self.settle_layout()
+        self.assertFalse(p.search.text())
+        self.assertFalse(p.joined_only.isChecked())
+        self.assertTrue(p.filters.isVisible())
+        self.assertEqual(sum(bar.isVisible() for bar in p.results.findChildren(BatchProgress)), 2)
+        p.show_worker()
+        w.campaign.setCurrentIndex(0)
+        self.assertEqual(w.status.text(), "Finished")
+        self.assertEqual(w.start.text(), "Watch for new work")
+        self.assertEqual(w.summary.values[1].text(), "Finished")
+        w.campaign.setCurrentIndex(1)
+        self.settle_layout()
+        before = w.sky.y()
+        w.start.click()
+        self.settle_layout()
+        self.assertEqual(before, w.sky.y())
+        self.assertTrue(w.campaign.isVisible())
+        self.assertFalse(w.campaign.isEnabled())
+        self.assertFalse(w.batch_limit.isEnabled())
+        self.assertTrue(w.details_button.isEnabled())
+        self.assertEqual(self.calls[-1][1]["id"], other["id"])
+        self.reply("claim", dict(available=False))
+        p.tabs.setCurrentWidget(p.browse_page)
+        self.settle_layout()
+        self.assertIn("Caught up", [label.text() for label in p.results.findChildren(QLabel) if label.isVisible()])
+        self.assertNotIn("Estimating…", p.overview.pace.text())
+        w.stop.click()
+
+    def test_binary_claim_submission_and_history(self):
+        engine = research_job.EB_ENGINE
+        self.row.update(title="Binary Star Survey", engine_version=engine, hardware=["CPU"])
+        self.worker.update_memberships([self.row])
+        self.worker.batch_limit.setValue(1)
+        self.worker.start.click()
+        action, request = self.calls[-1]
+        self.assertEqual(action, "claim")
+        body = request["body"]
+        self.assertEqual((body["engine"], body["hardware"], body["eb_version"]), (engine, ["CPU"], 1))
+        self.assertNotIn("tess_version", body)
+        unit = dict(id="tess_s0007_c2_d1_x0100_y0100", sector=7, camera=2, ccd=1, part="",
+                    x0=100, x1=136, y0=100, y1=136, ra=108., dec=-25.,
+                    stars=[[1000+i,108.+.01*i,-25.,12.,1.,5000,.02,int(i==0)] for i in range(3)])
+        self.lease.update(engine_version=engine, science_version=4, manifest=unit)
+        self.reply("claim", self.lease)
+        self.assertEqual(self.run_state.job.lease, self.lease)
+        report = dict(tracks=0, unmatched=0, coverage=1, sample=[], shuffled=0,
+                      science=dict(version=4, engine=engine, id=unit["id"], sector=7, camera=2, ccd=1,
+                                   assignment=self.lease["id"], tile_sha256="a"*64, n_cadences_good=500,
+                                   targets_owned=1, targets_searched=1, skipped_tics=[], candidates=[]))
+        validated = research_job.validate_manifest_report(report, 3, engine=engine, science=True,
+                                                         unit=unit, assignment=self.lease["id"])
+        self.run_state.job.done.emit(validated)
+        self.assertEqual(self.calls[-1], ("submit", dict(id=self.lease["id"], body=dict(report=report))))
+        self.reply("submit", dict(verdict="pending"))
+        self.assertEqual(self.run_state.completed, 1)
+        self.assertEqual(self.calls[-1], ("catalog", {}))
+        self.assertIn("eclipses", report_summary(dict(report, engine_version=engine)))
+
     def test_pause_resume_complete_and_refresh_history(self):
         self.worker.batch_limit.setValue(1)
         self.worker.cores.setValue(1)
@@ -181,6 +518,7 @@ class TestWorker(unittest.TestCase):
                      label="Desk", batch_key="Batch 01", tracks=5, unmatched=0)
         self.reply("catalog", dict(self.catalog, history=[entry]))
         self.panel.tabs.setCurrentIndex(2)
+        self.panel.reports_button.click()
         self.app.processEvents()
         labels = [w.text() for w in self.panel.history.findChildren(QLabel) if w.isVisible()]
         self.assertIn("Accepted", labels)
@@ -227,6 +565,40 @@ class TestWorker(unittest.TestCase):
         worker.minutes.setValue(0)
         self.assertIn("Continuous work", worker.detail.text())
 
+    def test_spotlight_follows_live_worker_and_refresh_without_changing_the_run(self):
+        p = self.panel
+        p.enable_navigation()
+        self.worker.batch_limit.setValue(3)
+        job = self.launch()
+        overview = p.overview
+        row = dict(self.row, engine_version=research_job.ENGINE, units=100, completed=55, verified=50,
+                   members=8, devices=2, available=20, holders=2, finished=2, pending=1,
+                   accepted=104, runs=200, followups=10, verified_followups=2, archive_mode="off",
+                   copies=2, my_reports=7, my_rc=350, my_pending=0, survey_rc=50)
+        p.refresh.click()
+        self.reply("catalog", dict(self.catalog, campaigns=[campaign("Other"), row]))
+        job.progress.emit("Detecting sources", 66, False)
+        self.app.processEvents()
+        self.assertEqual(overview.hero.kind, "asteroid")
+        self.assertEqual(overview.progress.value(), 66)
+        self.assertEqual(overview.batch.text(), "Batch 1 of 3")
+        self.assertEqual(overview.verified.text(), "55 of 100 completed")
+        self.assertIn("50 verified", overview.pace.text())
+        self.assertEqual(overview.network_bar.value(), 550)
+        self.assertIn("7 reports", overview.pace.text())
+        overview.pause.click()
+        self.assertTrue(self.run_state.held)
+        self.assertIn("PAUSED", overview.heading.text())
+        self.assertIn("submitted this session", overview.timing.text())
+        self.assertEqual(overview.pause.text(), "Resume")
+        overview.pause.click()
+        overview.network_card.click()
+        self.assertEqual(p._detail_id, self.row["id"])
+        overview.primary.click()
+        self.assertIs(p.tabs.currentWidget(), p.worker_page)
+        self.assertIs(self.run_state.job, job)
+        self.assertEqual(sum(a == "claim" for a, _ in self.calls), 1)
+
     def test_time_and_batch_limits_in_progress(self):
         self.worker.batch_limit.setValue(2)
         self.worker.minutes.setValue(10)
@@ -236,6 +608,7 @@ class TestWorker(unittest.TestCase):
         self.assertNotIn("Continuous", self.worker.timing.text())
 
     def test_default_continuous_and_empty_polling(self):
+        self.panel.enable_navigation()
         job = self.launch()
         self.assertEqual(self.run_state.limit, 0)
         self.assertEqual(self.run_state.deadline, float("inf"))
@@ -243,18 +616,167 @@ class TestWorker(unittest.TestCase):
         with patch("photometry_app.ui.research_run.monotonic", return_value=self.run_state.batch_started+286):
             self.reply("submit", dict(verdict="pending"))
         self.assertEqual(self.calls[-1][0], "claim")
-        self.reply("claim", dict(available=False))
+        with patch("photometry_app.ui.research_run.monotonic", return_value=1000):
+            self.reply("claim", dict(available=False))
         self.assertTrue(self.run_state.active)
-        self.assertIn("4m 46s",self.worker.timing.text())
+        self.assertEqual(self.run_state.next_claim, 1030)
+        self.assertIn("No new batches", self.worker.status.text())
+        self.assertIn("30 seconds", self.worker.auto_check.text())
+        self.assertIn("1 batch submitted this session", self.worker.detail.text())
+        self.assertEqual(self.panel.overview.stage.text(), self.worker.status.text())
+        self.assertEqual(self.panel.overview.detail.text(), self.worker.detail.text())
+        self.assertEqual(self.panel.tray.stage.text(), self.worker.status.text())
+        self.assertTrue(self.worker.timing.isHidden())
         self.assertIn("4m 46s",self.panel.tray.note.text())
         self.assertIn("No images",self.worker.detail.text())
         self.assertFalse(self.worker.bar.isVisible())
-        self.worker.pause.click()
+        self.worker.auto_check.click()
+        self.assertIn("Resume checks", self.worker.detail.text())
+        self.assertFalse(self.worker.auto_check.isChecked())
+        self.assertEqual(self.worker.activity.state.text(), "Checks paused")
         self.run_state.next_claim = -1
+        requests = len(self.calls)
         self.run_state.tick()
+        self.assertEqual(len(self.calls), requests)
+        self.worker.auto_check.click()
+        self.assertIn("automatically", self.worker.detail.text())
+        self.run_state.tick()
+        self.assertEqual(len(self.calls), requests + 1)
         self.assertEqual(self.calls[-1][0], "claim")
+        self.assertIn("No new batches", self.worker.status.text())
+        self.assertTrue(self.worker.pause.isHidden())
+        self.assertFalse(self.worker.auto_check.isEnabled())
+        self.assertTrue(self.panel.overview.progress.isHidden())
+        new_batch = assignment(self.row["id"])
+        self.reply("claim", new_batch)
+        self.assertEqual(self.run_state.job.lease, new_batch)
+        self.assertNotIn("No new batches", self.worker.status.text())
+        self.assertTrue(self.worker.auto_check.isHidden())
+        self.assertFalse(self.worker.pause.isHidden())
+        self.assertEqual(self.worker.stop.text(), "Stop")
+        self.assertIn("Batch 2", self.worker.detail.text())
+        self.assertFalse(self.panel.overview.progress.isHidden())
+
+    def test_idle_worker_separates_submitted_reports_from_network_verification(self):
+        self.row.update(units=8, verified=0, members=2, devices=2, available=8,
+                        holders=0, finished=0, pending=8, accepted=0, runs=16, followups=0,
+                        verified_followups=0, archive_mode="off", copies=2, my_reports=8,
+                        my_rc=0, my_pending=400, survey_rc=50)
+        w, run = self.worker, self.run_state
+        self.panel.refresh.click()
+        self.reply("catalog", self.catalog)
+        w.start.click()
+        self.reply("claim", dict(available=False))
+        self.settle_layout()
+        self.assertEqual(run.completed, 0)
+        self.assertEqual(w.activity.state.text(), "Caught up")
+        self.assertIn("Caught up", w.running_badge.text())
+        self.assertIn("No new batches", w.activity.log.toPlainText())
+        self.assertIn("No analysis running", w.activity.resources.text())
+        for control in (w.pause, w.finish, w.more, w.session_title, w.timing, w.bar, w.segments):
+            self.assertTrue(control.isHidden())
+        self.assertTrue(w.auto_check.isChecked())
+        self.assertEqual(w.stop.text(), "End session")
+        self.assertEqual(w.summary.heading.text(), "Whole campaign")
+        self.assertIn("8 of 8 completed", w.summary.verified.text())
+        self.assertEqual(w.summary.captions[0].text(), "Verified")
+        self.assertEqual(w.summary.captions[1].text(), "Volunteers")
+        self.assertEqual([value.text() for value in w.summary.values], ["0", "2", "8"])
+
+        # A catalog refresh or a poll must not revive the analysis controls.
+        w.refresh_progress([dict(self.row, verified=2, estimate="Estimating…")])
+        self.assertEqual([value.text() for value in w.summary.values], ["2", "2", "8"])
+        run.next_claim = -1
+        run.tick()
+        self.assertEqual(run.pending, "claim")
+        self.assertTrue(w.pause.isHidden())
+        self.assertEqual(w.summary.captions[1].text(), "Volunteers")
+        self.reply("claim", self.lease)
+        self.assertFalse(w.pause.isHidden())
+        self.assertTrue(w.auto_check.isHidden())
+        self.assertEqual(w.summary.captions[1].text(), "Est. time left")
+        self.assertEqual(w.activity.state.text(), "Running")
+        self.assertEqual(w.stop.text(), "Stop")
+        w.more.click()
+        run.job.done.emit(REPORT)
+        self.reply("submit", dict(verdict="pending"))
+        self.reply("claim", dict(available=False))
+        self.assertTrue(w.timing.isHidden())
+        self.assertTrue(w.pause.isHidden())
+        w.stop.click()
+        self.assertFalse(run.active)
+        self.assertFalse(run.timer.isActive())
+        self.assertFalse(run.checking_for_work)
+        self.assertEqual(w.activity.state.text(), "Session ended")
+
+    def test_returning_contributor_waits_for_followups_without_recounting_reports(self):
+        self.row.update(my_reports=12, available=3)
+        self.panel.refresh.click()
+        self.reply("catalog", self.catalog)
+        self.worker.batch_limit.setValue(2)
+        self.worker.start.click()
+        self.reply("claim", dict(available=False, wait_for_followups=True))
+        self.assertTrue(self.run_state.active)
+        self.assertEqual(self.run_state.completed, 0)
+        self.assertIn("No new batches", self.worker.status.text())
+        self.assertIn("automatically", self.worker.detail.text())
+        self.assertNotIn("0 submitted", self.worker.detail.text())
+        activity = ResearchActivity()
+        activity.sync(self.worker)
+        self.assertIn("Caught up", activity.state.text())
+        self.assertIn("30 seconds", activity.detail.text())
+        self.assertIn("automatically", activity.toolTip())
+        self.assertIn("30 seconds", self.panel.tray.note.text())
+        self.assertEqual(self.panel.tray.pause.text(), "Pause checks")
+        self.panel.tray.pause.trigger()
+        activity.sync(self.worker)
+        self.assertEqual(activity.pause.text(), "Resume checks")
+        self.assertFalse(self.worker.auto_check.isChecked())
+        self.assertIn("Checks paused", activity.detail.text())
+        self.assertIn("Checks paused", self.panel.tray.note.text())
         self.worker.stop.click()
         self.assertFalse(self.run_state.active)
+        self.assertNotIn("automatically", self.worker.detail.text())
+        self.assertNotIn("No new batches", self.worker.status.text())
+
+    def test_empty_queue_does_not_count_reports_from_another_campaign(self):
+        self.catalog["campaigns"][1]["my_reports"] = 12
+        self.panel.refresh.click()
+        self.reply("catalog", self.catalog)
+        self.worker.start.click()
+        self.reply("claim", dict(available=False))
+        self.assertIn("Waiting for work", self.worker.status.text())
+        self.assertNotIn("completed", self.worker.status.text())
+        self.assertTrue(self.run_state.active)
+        self.assertEqual(self.worker.activity.state.text(), "Idle")
+        self.run_state.next_claim = -1
+        self.run_state.tick()
+        self.assertEqual(self.worker.activity.state.text(), "Idle")
+        self.assertTrue(self.worker.pause.isHidden())
+        self.reply("claim", dict(available=False))
+        self.assertFalse(self.run_state.caught_up)
+
+    def test_failed_cleanup_stops_continuous_downloads_after_submitting_valid_report(self):
+        job = self.launch()
+        job.cleanup_pending = True
+        job.done.emit(REPORT)
+        self.assertEqual(self.calls[-1][0], "submit")
+        self.reply("submit", dict(verdict="pending"))
+        self.assertFalse(self.run_state.active)
+        self.assertEqual(self.run_state.completed, 1)
+        self.assertIn("Cleanup pending", self.worker.status.text())
+        self.assertEqual([action for action, _ in self.calls].count("claim"), 1)
+
+    def test_archive_error_is_retained_after_release(self):
+        job = self.launch()
+        failure = research_job.worker_error({"error": "ArchiveResponseError", "http_status": 503},
+                                            ("Reading TESS cube metadata", 6), "tess_s0055_c4_d1_x0500_y0500")
+        job.failed.emit(failure)
+        self.reply("release", dict(released=True))
+        self.reply("catalog", self.catalog)
+        self.assertIn("HTTP 503", self.worker.status.text())
+        self.assertIn("6%", self.worker.status.text())
+        self.assertIn("Unfinished batch returned", self.worker.status.text())
 
     def test_join_autoregisters_then_starts_once(self):
         self.panel.tabs.setCurrentIndex(0)
@@ -382,8 +904,10 @@ class TestWorker(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.object(QFileDialog, "open"):
             store = QSettings(str(Path(directory) / "worker.ini"), QSettings.Format.IniFormat)
             load.store = store
-            load.advanced.click()
+            self.assertFalse(load.advanced.isChecked())
+            self.assertTrue(load.browse_folder.isVisible())
             self.assertTrue(load.folder_path.isVisible())
+            self.assertIn("4 GB free", load.storage_summary.text())
             self.assertFalse(load.default_folder.isEnabled())
             load.browse_folder.click()
             picker = load.findChild(QFileDialog)
@@ -489,6 +1013,22 @@ class TestWorker(unittest.TestCase):
         self.assertFalse(self.run_state.active)
         self.assertEqual(self.calls[-1][0],"catalog")
 
+    def test_end_session_during_poll_returns_late_assignment_without_starting(self):
+        self.worker.start.click()
+        self.reply("claim", dict(available=False))
+        self.run_state.next_claim = -1
+        self.run_state.tick()
+        self.assertEqual(self.worker.stop.text(), "End session")
+        self.worker.stop.click()
+        self.assertFalse(self.run_state.checking_for_work)
+        self.reply("claim", self.lease)
+        self.assertIsNone(self.run_state.job)
+        self.assertEqual(self.calls[-1], ("release", {"id": self.lease["id"]}))
+        self.reply("release", dict(released=True))
+        self.assertFalse(self.run_state.active)
+        self.assertFalse(self.run_state.timer.isActive())
+        self.assertIn("Session ended", self.worker.status.text())
+
     def test_stop_while_waiting_for_claim(self):
         self.worker.start.click()
         self.worker.stop.click()
@@ -516,7 +1056,26 @@ class TestWorker(unittest.TestCase):
         self.assertEqual(self.calls[-1][0], "claim")
         self.reply("claim", dict(available=False))
         self.assertFalse(self.run_state.active)
-        self.assertIn("No batches", self.worker.status.text())
+        self.assertIn("No new batches", self.worker.status.text())
+        self.assertTrue(self.worker.auto_check.isHidden())
+        self.assertNotIn("automatically", self.worker.detail.text())
+        self.assertTrue(self.worker.bar.isHidden())
+        self.row["my_reports"] = 1
+        other = campaign("Another search", joined=True)
+        self.catalog["campaigns"].append(other)
+        self.reply("catalog", self.catalog)
+        self.worker.campaign.setCurrentIndex(self.worker.campaign.findData(other["id"]))
+        self.assertNotIn("completed", self.worker.status.text())
+        self.assertNotIn("submitted", self.worker.detail.text())
+        self.worker.campaign.setCurrentIndex(self.worker.campaign.findData(self.row["id"]))
+        self.worker.batch_limit.setValue(0)
+        self.assertTrue(self.worker.start.isEnabled())
+        self.worker.start.click()
+        self.reply("claim", dict(available=False))
+        self.assertIn("No new batches", self.worker.status.text())
+        self.assertIn("automatically", self.worker.detail.text())
+        self.assertIsNone(self.run_state.job)
+        self.assertEqual(self.run_state.completed, 0)
 
     def test_time_limit_while_paused(self):
         job = self.launch()
@@ -621,6 +1180,55 @@ class TestWorker(unittest.TestCase):
             self.reply("release", dict(released=True))
             self.assertFalse(self.run_state.active)
 
+    def test_disk_full_during_download_returns_batch_and_cleans_up_before_close(self):
+        with tempfile.TemporaryDirectory() as directory:
+            downloads = Path(directory) / "images"
+            downloads.mkdir()
+            keep = downloads / "keep.txt"
+            keep.write_bytes(b"personal")
+            self.worker.load._choose_folder(str(downloads))
+            child = Path(directory) / "offline.py"
+            child.write_text(f"""
+import errno, sys
+from pathlib import Path
+sys.path.insert(0, {str(research_job.SCRIPT.parent)!r})
+sys.path.insert(1, {str(research_job.SCRIPT.parents[1])!r})
+import panel_job, batch_compute
+from tests.research_fixtures import synthetic_archive
+from photometry_app.core import research_images
+from photometry_app.core.research_storage import StorageLimits
+original = batch_compute.compute
+def full(self, folder, used, pending):
+    if used:
+        raise OSError(errno.ENOSPC, "Disk full")
+def unexpected_retry(*args):
+    raise AssertionError("Retried a full disk")
+def compute(lease, **kwargs):
+    StorageLimits.check_write = full
+    research_images.time.sleep = unexpected_retry
+    with synthetic_archive(lease["manifest"]):
+        return original(lease, Path(__file__).parent / "results", **kwargs)
+batch_compute.compute = compute
+sys.exit(panel_job.run(sys.stdin, sys.stdout))
+""", encoding="utf8")
+            with patch("photometry_app.ui.research_storage.RESULTS", Path(directory) / "results"), \
+                    patch.object(research_job, "SCRIPT", child), patch(
+                    "photometry_app.ui.research_run.LocalJob", research_job.LocalJob):
+                job = self.launch()
+                receipt = job._scratch.record
+                self.assertTrue(QSignalSpy(self.run_state.request).wait(20000))
+                self.assertIn("Free space", self.run_state.reason)
+                self.assertEqual(self.calls[-1], ("release", {"id": self.lease["id"]}))
+                self.assertFalse(receipt.exists())
+                self.assertEqual(list(downloads.iterdir()), [keep])
+                self.assertEqual(list((Path(directory) / "results").iterdir()), [])
+                self.assertFalse(list(Path(directory).rglob("submission.json")))
+                with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+                    self.panel.close()
+                self.reply("release", dict(released=True))
+                self.assertTrue(self.connection.closed)
+                self.assertEqual(keep.read_bytes(), b"personal")
+
     def test_full_results_folder_returns_lease_without_downloading(self):
         with tempfile.TemporaryDirectory() as directory:
             self.worker.load._choose_folder(directory)
@@ -671,11 +1279,12 @@ def offline(event, args):
         raise RuntimeError('Network forbidden in synthetic test')
 sys.addaudithook(offline)
 sys.path.insert(0, {str(research_job.SCRIPT.parent)!r})
+sys.path.insert(1, {str(research_job.SCRIPT.parents[1])!r})
 import panel_job, batch_compute as private_worker
-from worker_tests import Worker
+from tests.research_fixtures import synthetic_archive
 original = private_worker.compute
 def synthetic(lease, **kwargs):
-    with Worker.synthetic_archive(lease['manifest']) as search:
+    with synthetic_archive(lease['manifest']) as search:
         analyse = search.analyse
         def check_paths(batch, output, paths, **options):
             assert all(p.is_file() and p.is_relative_to(Path(__file__).parent / "CAst images Ω") for p in paths)

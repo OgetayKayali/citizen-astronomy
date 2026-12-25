@@ -1,4 +1,5 @@
 """Only disposable local worker files. No network or real maintenance records."""
+import errno
 import os
 from pathlib import Path
 import subprocess
@@ -9,13 +10,14 @@ from unittest.mock import patch
 from uuid import uuid4
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtCore import QEventLoop, QSettings, QTimer
+from PySide6.QtCore import QEventLoop, QFileDevice, QSaveFile, QSettings, QTimer
 from PySide6.QtWidgets import QApplication
 
 from photometry_app.core.research_storage import (
-    GB, FreeSpaceLow, ResultsLimitReached, StorageLimits, TemporaryLimitReached, results_size,
+    GB, INCOMPLETE, FreeSpaceLow, PendingCleanup, ResultsLimitReached, StorageLimits,
+    TemporaryLimitReached, prepare_results, results_size,
 )
-from photometry_app.ui import research_storage as storage
+from photometry_app.ui import research_job, research_storage as storage
 from photometry_app.ui.research_controls import LoadControls
 from photometry_app.ui.research_run import WorkerRun
 
@@ -30,6 +32,7 @@ class StorageTests(unittest.TestCase):
         self.registry = self.root / "receipts"
         self.enterContext(patch.object(storage, "registry", return_value=self.registry))
         self.results = self.root / "results"
+        self.enterContext(patch.object(storage, "RESULTS", self.results))
         self.evidence = self.results / str(uuid4()) / "evidence.json"
         self.evidence.parent.mkdir(parents=True)
         self.evidence.write_bytes(b"saved")
@@ -50,20 +53,74 @@ import os, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from photometry_app.ui import research_storage as storage
+from photometry_app.core.research_storage import prepare_results
 storage.registry = lambda: Path(sys.argv[2])
-job = storage.Scratch(sys.argv[3])
+job = storage.Scratch(sys.argv[3], sys.argv[5])
+out = Path(sys.argv[4]) / sys.argv[5]
+prepare_results(out, job.path())
+(out / "candidates").mkdir()
+(out / "candidates" / "tic_123.npz").write_bytes(b"unfinished")
+(out / "evidence.part").write_bytes(b"partial")
+(job.folder / "policy.json.A8fDs3").write_bytes(b"interrupted")
 images = job.folder / "cast-fields-12345abc"
 images.mkdir()
 (images / "frame_1.fz").write_bytes(b"partial")
 os._exit(0)  # No destructors, cleanup handlers or explicit unlock.
 """
+        assignment = str(uuid4())
         subprocess.run([sys.executable, "-I", "-B", "-c", code, str(Path(__file__).resolve().parents[1]),
-                        str(self.registry), str(old)], check=True, timeout=15)
-        self.assertEqual(storage.inspect_storage().temporary, 7)
+                        str(self.registry), str(old), str(self.results), assignment], check=True, timeout=15)
+        self.assertEqual(storage.inspect_storage().temporary, 18)
+        self.assertTrue((self.results / assignment / "evidence.part").exists())
         storage.cleanup_on_startup()
+        self.assertFalse((self.results / assignment).exists())
         self.assertEqual(list(old.iterdir()), [])
         self.assertEqual(list(self.registry.iterdir()), [])
         self.assertEqual(self.evidence.read_bytes(), b"saved")
+
+    def test_results_cleanup_requires_ownership_and_protects_committed_evidence(self):
+        for committed in (False, True):
+            dest = self.results / str(uuid4())
+            batch = storage.Scratch(self.root, dest.name)
+            self.addCleanup(batch.owner.unlock)
+            prepare_results(dest, batch.path())
+            with self.assertRaises(PendingCleanup):
+                prepare_results(dest, batch.path())
+            if committed:
+                (dest / "evidence.json").write_bytes(b"completed")
+            stamp = dest / "nea_001.npz"
+            stamp.write_bytes(b"measurement")
+            partial = dest / "submission.part"
+            partial.write_bytes(b"partial")
+            storage.cleanup_on_startup()
+            self.assertTrue(partial.exists())
+            self.assertTrue(batch.remove())
+            self.assertFalse(partial.exists())
+            self.assertEqual(stamp.exists(), committed)
+            self.assertFalse((dest / INCOMPLETE).exists())
+            if committed:
+                self.assertEqual((dest / "evidence.json").read_bytes(), b"completed")
+
+    def test_unrecognized_output_does_not_block_download_cleanup_or_erase_user_files(self):
+        dest = self.results / str(uuid4())
+        batch = storage.Scratch(self.root, dest.name)
+        self.addCleanup(batch.owner.unlock)
+        prepare_results(dest, batch.path())
+        keep = dest / "personal.txt"
+        keep.write_bytes(b"keep")
+        self.assertFalse(batch.remove())
+        self.assertFalse(batch.folder.exists())
+        self.assertTrue(batch.record.exists())
+        storage.cleanup_on_startup()
+        self.assertEqual(keep.read_bytes(), b"keep")
+        keep.unlink()
+        (dest / INCOMPLETE).write_text("0" * 32)
+        storage.cleanup_on_startup()
+        self.assertTrue(dest.is_dir())
+        (dest / INCOMPLETE).write_text(batch.record.stem)
+        storage.cleanup_on_startup()
+        self.assertFalse(dest.exists())
+        self.assertFalse(batch.record.exists())
 
     def test_both_processes_must_release_locks(self):
         job, image = self.batch()
@@ -102,6 +159,60 @@ os._exit(0)  # No destructors, cleanup handlers or explicit unlock.
         self.assertTrue(job.record.is_file())
         storage.cleanup_on_startup()
         self.assertFalse(job.folder.exists())
+
+    def test_owner_can_clean_without_new_writes_on_a_full_drive(self):
+        job, image = self.batch()
+        with patch.object(storage, "_lock", side_effect=OSError(errno.ENOSPC, "Disk full")) as lock:
+            job.remove()
+        lock.assert_not_called()
+        self.assertFalse(image.exists())
+        self.assertFalse(job.folder.exists())
+        self.assertFalse(job.record.exists())
+        self.assertFalse(job.owner.isLocked())
+        self.assertEqual(self.evidence.read_bytes(), b"saved")
+
+    def test_owner_respects_live_child_and_startup_can_retry(self):
+        job, image = self.batch()
+        lock = storage._lock(job.record.with_suffix(".child.lock"))
+        self.addCleanup(lock.unlock)
+        job.remove()
+        self.assertTrue(image.is_file())
+        self.assertTrue(job.record.is_file())
+        lock.unlock()
+        storage.cleanup_on_startup()
+        self.assertFalse(job.folder.exists())
+
+    def test_full_drive_during_policy_update_discards_temporary_file_before_cleanup(self):
+        class ShortWrite(QSaveFile):
+            def write(self, data):
+                return super().write(data[:1])
+
+            def error(self):
+                return QFileDevice.FileError.ResourceError
+
+        job = research_job.LocalJob(None)
+        batch, _ = self.batch()
+        job._scratch = batch
+        errors = []
+        job.failed.connect(errors.append)
+        with patch.object(research_job, "QSaveFile", ShortWrite):
+            job.set_policy((1, 0, 0))
+        self.assertEqual(errors, [research_job.LOW_SPACE])
+        self.assertFalse(batch.folder.exists())
+        self.assertFalse(batch.record.exists())
+
+    def test_full_results_drive_does_not_replace_evidence_or_leave_partial_json(self):
+        from photometry_app.core.research_images import write_json
+        with patch("shutil.disk_usage") as disk:
+            disk.return_value.free = 2 * GB + 1
+            with self.assertRaises(FreeSpaceLow):
+                write_json(self.evidence, {"new": 1}, storage=StorageLimits())
+        partial = self.evidence.with_suffix(".part")
+        with patch.object(Path, "replace", side_effect=OSError(errno.ENOSPC, "Disk full")):
+            with self.assertRaises(OSError):
+                write_json(self.evidence, {"new": 1})
+        self.assertFalse(partial.exists())
+        self.assertEqual(self.evidence.read_bytes(), b"saved")
 
     def test_limits_check_pending_write_and_never_evict_results(self):
         limits = StorageLimits(1, 3, 5)
@@ -149,5 +260,6 @@ os._exit(0)  # No destructors, cleanup handlers or explicit unlock.
         self.assertTrue(self.evidence.is_file())
         for key, value in (("temporary", 3), ("reserve", 4), ("results", 8)):
             controls.space_limits[key].setValue(value)
+        self.assertIn("7 GB free", controls.storage_summary.text())
         restored = LoadControls(WorkerRun(None), True)
         self.assertEqual(restored.run.storage, StorageLimits(3, 4, 8))

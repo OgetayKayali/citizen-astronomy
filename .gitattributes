@@ -1,6 +1,10 @@
 /guides export-ignore
 /guides/** export-ignore
 
+# Preserve JPL's text kernel byte for byte across Windows and Unix.
+/photometry_app/data/sky_atlas_*.tpc -text
+
 # The research Droplet executes these files directly on Linux.
 /research_server/*.sh text eol=lf
 /research_server/*.conf text eol=lf
+/scripts/diagnose_tess_macos.sh text eol=lf

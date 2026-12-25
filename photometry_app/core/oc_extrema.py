@@ -153,6 +153,8 @@ def mark_series_extrema(
     session_name: str | None = None,
     origin: str = ORIGIN_MEASURED,
     min_separation_days: float | None = None,
+    method: str = "legacy",
+    period_days: float | None = None,
 ) -> list[ExtremumRecord]:
     del spline_smoothing
     samples = extract_series_samples(series, y_axis_mode)
@@ -183,6 +185,9 @@ def mark_series_extrema(
             typical_cadence=typical_cadence,
             session_name=session_name,
             origin=origin,
+            method=method,
+            min_separation=min_separation,
+            period_days=period_days,
         )
         for index in max_indices
     ]
@@ -197,6 +202,9 @@ def mark_series_extrema(
             typical_cadence=typical_cadence,
             session_name=session_name,
             origin=origin,
+            method=method,
+            min_separation=min_separation,
+            period_days=period_days,
         )
         for index in min_indices
     )
@@ -212,6 +220,8 @@ def mark_extremum_near_jd(
     session_name: str | None = None,
     origin: str = ORIGIN_MEASURED,
     min_separation_days: float | None = None,
+    method: str = "legacy",
+    period_days: float | None = None,
 ) -> ExtremumRecord:
     records = mark_series_extrema(
         series,
@@ -220,6 +230,8 @@ def mark_extremum_near_jd(
         session_name=session_name,
         origin=origin,
         min_separation_days=min_separation_days,
+        method=method,
+        period_days=period_days,
     )
     if not records:
         raise ValueError("Could not mark an extremum near the selected point.")
@@ -607,11 +619,49 @@ def _extremum_from_sample(
     typical_cadence: float,
     session_name: str | None,
     origin: str,
+    method: str = "legacy",
+    min_separation: float | None = None,
+    period_days: float | None = None,
 ) -> ExtremumRecord:
     jd, magnitude = _refine_sample_extremum(samples, index, kind=kind, magnitude_axis=magnitude_axis)
     nearby = [sample for sample in samples if abs(sample[0] - jd) <= max(typical_cadence * 3.0, 0.01)]
     magnitude_error = _median_finite([sample[2] for sample in nearby]) or median_error
     jd_error = max(typical_cadence / 2.0, 1.0 / 1440.0)
+    notes = ""
+
+    method_key = str(method or "legacy").strip().lower()
+    if method_key not in {"", "legacy", "legacy_quadratic"}:
+        from photometry_app.core.oc_methods import estimate_timing
+
+        jds_all = np.asarray([sample[0] for sample in samples], dtype=float)
+        vals_all = np.asarray([sample[1] for sample in samples], dtype=float)
+        errs_all = np.asarray(
+            [float(sample[2]) if sample[2] is not None else float(median_error or 0.01) for sample in samples],
+            dtype=float,
+        )
+        half_win = max(float(min_separation or 0.04) * 0.9, typical_cadence * 8.0)
+        if period_days is not None and math.isfinite(float(period_days)) and float(period_days) > 0:
+            half_win = max(half_win, min(0.24 * float(period_days), 0.5 * float(jds_all[-1] - jds_all[0])))
+        try:
+            est = estimate_timing(
+                jds_all,
+                vals_all,
+                errs_all,
+                method=method_key,
+                kind=kind,
+                is_magnitude=magnitude_axis,
+                period=period_days,
+                t_init=jd,
+                window_half_width=half_win,
+            )
+            if math.isfinite(est.t_bjd) and math.isfinite(est.t_err) and est.t_err > 0:
+                jd = float(est.t_bjd)
+                jd_error = float(est.t_err)
+                flag_str = ",".join(est.quality_flags) if est.quality_flags else "ok"
+                notes = f"method={est.method} beta={est.red_noise_beta:.2f} snr={est.snr:.1f} flags={flag_str}"
+        except Exception:
+            pass
+
     return ExtremumRecord(
         record_id=uuid.uuid4().hex,
         star_name=series.source_name or series.object_name,
@@ -624,6 +674,7 @@ def _extremum_from_sample(
         magnitude_error=magnitude_error,
         filter_name=series.filter_name,
         origin=origin,
+        notes=notes,
     )
 
 
@@ -900,6 +951,131 @@ def _first_header(header_map: dict[str, str], aliases: set[str]) -> str | None:
     return None
 
 
+def convert_record_time_basis(
+    record: ExtremumRecord,
+    *,
+    ra_deg: float,
+    dec_deg: float,
+    target_basis: str = "BJD TDB",
+    location: object = None,
+) -> ExtremumRecord:
+    """Convert an ExtremumRecord timestamp strictly into BJD TDB without silent basis mixing."""
+    if str(target_basis).strip().upper().replace("_", " ") != "BJD TDB":
+        raise ValueError("convert_record_time_basis currently supports target_basis='BJD TDB' only.")
+    from photometry_app.core.barycentric_time import standardize_times_to_bjd_tdb
+
+    converted_jd = float(
+        standardize_times_to_bjd_tdb(
+            float(record.jd),
+            record.time_basis,
+            float(ra_deg),
+            float(dec_deg),
+            location=location,  # type: ignore[arg-type]
+        )
+    )
+    return replace(record, jd=converted_jd, time_basis="BJD TDB")
+
+
+def convert_log_to_bjd_tdb(
+    log: OcStarLog,
+    *,
+    ra_deg: float,
+    dec_deg: float,
+    location: object = None,
+    skip_unconvertible: bool = False,
+) -> OcStarLog:
+    """Convert an OcStarLog's ephemeris T0 and records cleanly into BJD TDB."""
+    from photometry_app.core.barycentric_time import standardize_times_to_bjd_tdb
+
+    new_t0 = log.t0_hjd
+    if new_t0 is not None and math.isfinite(float(new_t0)):
+        new_t0 = float(
+            standardize_times_to_bjd_tdb(
+                float(new_t0),
+                log.epoch_basis,
+                float(ra_deg),
+                float(dec_deg),
+                location=location,  # type: ignore[arg-type]
+            )
+        )
+    converted: list[ExtremumRecord] = []
+    for rec in log.records:
+        try:
+            converted.append(
+                convert_record_time_basis(rec, ra_deg=ra_deg, dec_deg=dec_deg, location=location)
+            )
+        except ValueError:
+            if not skip_unconvertible:
+                raise
+            converted.append(rec)
+    return OcStarLog(
+        star_key=log.star_key,
+        star_name=log.star_name,
+        source_id=log.source_id,
+        t0_hjd=new_t0,
+        period_days=log.period_days,
+        oc_kind=log.oc_kind,
+        records=converted,
+        epoch_basis="BJD TDB",
+    )
+
+
+def fit_oc_log(
+    log: OcStarLog,
+    *,
+    kind: str | None = None,
+    include_secondary: bool = False,
+    bic_threshold: float = 10.0,
+    n_fap_perms: int = 80,
+    n_bootstrap: int = 20,
+    is_contact_or_late_type: bool = False,
+):
+    """Fit CAst v2 physical O-C models to an OcStarLog, strictly honoring time_basis invariants."""
+    from photometry_app.core.oc_models import fit_and_select_oc_models
+
+    if log.t0_hjd is None or log.period_days is None or not math.isfinite(float(log.period_days)) or float(log.period_days) <= 0:
+        raise ValueError("OcStarLog must define valid t0_hjd and positive period_days before fitting O-C models.")
+
+    target_kind = kind or log.oc_kind
+    matching = [
+        rec
+        for rec in log.records
+        if rec.time_basis == log.epoch_basis
+        and (
+            rec.kind == target_kind
+            or (include_secondary and "secondary" in str(rec.kind).lower())
+        )
+    ]
+    if len(matching) < 3:
+        raise ValueError(
+            f"Need at least 3 records matching kind={target_kind!r} and time_basis={log.epoch_basis!r} "
+            f"(found {len(matching)})."
+        )
+    times = np.asarray([float(rec.jd) for rec in matching], dtype=np.float64)
+    fallback_err = max(float(log.period_days) * 1.0e-3, 1.0 / 1440.0)
+    errs = np.asarray(
+        [
+            float(rec.jd_error)
+            if (rec.jd_error is not None and math.isfinite(float(rec.jd_error)) and float(rec.jd_error) > 0)
+            else fallback_err
+            for rec in matching
+        ],
+        dtype=np.float64,
+    )
+    kinds_list = [rec.kind for rec in matching] if include_secondary else None
+    return fit_and_select_oc_models(
+        times,
+        errs,
+        t0=float(log.t0_hjd),
+        period=float(log.period_days),
+        kinds=kinds_list,
+        bic_threshold=bic_threshold,
+        n_fap_perms=n_fap_perms,
+        n_bootstrap=n_bootstrap,
+        is_contact_or_late_type=is_contact_or_late_type,
+    )
+
+
 def _parse_datetime(value: object) -> datetime | None:
     text = str(value or "").strip()
     if not text:
@@ -908,3 +1084,33 @@ def _parse_datetime(value: object) -> datetime | None:
         return Time(datetime.fromisoformat(text.replace("Z", "+00:00"))).utc.to_datetime()
     except Exception:
         return None
+
+
+_V2_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    # Round 4 stochastic GP nulls & inter-survey offset diagnostics
+    "fit_oc_random_walk_gp": ("photometry_app.core.oc_stochastic", "fit_oc_random_walk_gp"),
+    "compare_deterministic_vs_stochastic_oc": ("photometry_app.core.oc_stochastic", "compare_deterministic_vs_stochastic_oc"),
+    "fit_survey_band_offsets": ("photometry_app.core.oc_stochastic", "fit_survey_band_offsets"),
+    # Round 5-6 advanced O-C astrophysics frontiers
+    "fit_deterministic_plus_gp": ("photometry_app.core.oc_advanced", "fit_deterministic_plus_gp"),
+    "mandel_agol_quadratic_flux": ("photometry_app.core.oc_advanced", "mandel_agol_quadratic_flux"),
+    "estimate_mandel_agol_transit": ("photometry_app.core.oc_advanced", "estimate_mandel_agol_transit"),
+    "extract_transit_ttv_tdv_series": ("photometry_app.core.oc_advanced", "extract_transit_ttv_tdv_series"),
+    "extract_joint_multiband_sparse_timings": ("photometry_app.core.oc_advanced", "extract_joint_multiband_sparse_timings"),
+    "estimate_eddington_plakidis": ("photometry_app.core.oc_advanced", "estimate_eddington_plakidis"),
+    "track_double_peaked_mira_branches": ("photometry_app.core.oc_advanced", "track_double_peaked_mira_branches"),
+    # Round 7 real-sky-driven precision frontiers (v2.7)
+    "check_window_alias_veto": ("photometry_app.core.oc_advanced", "check_window_alias_veto"),
+    "extract_beat_cleaned_timings": ("photometry_app.core.oc_advanced", "extract_beat_cleaned_timings"),
+    "filter_cv_outburst_eclipses": ("photometry_app.core.oc_advanced", "filter_cv_outburst_eclipses"),
+}
+
+
+def __getattr__(name: str):
+    spec = _V2_LAZY_EXPORTS.get(name)
+    if spec is not None:
+        import importlib
+
+        mod = importlib.import_module(spec[0])
+        return getattr(mod, spec[1])
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

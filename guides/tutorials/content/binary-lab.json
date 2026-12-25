@@ -58,7 +58,7 @@
             },
             {
               "id": "glow",
-              "label": "Adjust the glow around the stars"
+              "label": "Adjust the glare around the stars"
             }
           ]
         },
@@ -208,15 +208,23 @@
         },
         {
           "id": "glow",
-          "title": "Adjust the visible stellar glow",
+          "title": "Adjust the glare around the stars",
+          "upcoming": "**Available in the next CAst update.** The current version has a single **Stellar glow** control instead of **Glare** and **Corona**.",
           "requires": "[Open the lab](#launch) and pause at a phase where the two stars are separated. For the Algol-like model, try [phase 0.250](#phase).",
           "actions": [
-            "Click **Look** (1). Double-click **Stellar glow** (2), enter **0**, and press **Enter**. Look at the light outside the edge of each disk.",
-            "Enter **1** in the same field to restore the default glow."
+            "Click **Look** (1). Double-click **Glare** (2), enter **0**, and press **Enter**. Switch between the two screenshots to compare the soft light around each star.",
+            "The streamers that remain belong to **Corona**, the next control down. Set it to **0** as well to see the bare disks.",
+            "Enter **1** in both fields to restore the defaults."
           ],
-          "check": "Zero removes the soft halo from the rendered stars. The graph and sample count stay at their paused values while you change the display.",
-          "image": "glow.webp",
-          "alt": "Look tab and Stellar glow at zero marked next to the two separated stellar disks and the light curve.",
+          "check": "With **Glare** at zero the haze around the stars clears, and the grainy surface of the cooler star is easier to see. The graph and sample count stay at their paused values while you change the display.",
+          "image": "glow-default.webp",
+          "alt": "Look tab and Glare at its default of 1 marked next to two separated stars with a soft haze and streamers around them.",
+          "imageLabel": "Glare · 1",
+          "comparison": {
+            "image": "glow.webp",
+            "label": "Glare · 0",
+            "alt": "The same view with Glare at zero. The haze is gone, the streamers remain, and the light curve is unchanged."
+          },
           "links": [
             {
               "id": "phase",

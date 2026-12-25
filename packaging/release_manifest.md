@@ -27,6 +27,7 @@ batch and a report on the dedicated service before public distribution.
 | `lz4`, `lz4.block` | imported by `xisf.py` | XISF decompression | `collect_all('lz4')`, hook hiddenimports |
 | `zstandard` | imported by `xisf.py` | XISF decompression | `collect_all('zstandard')`, hook hiddenimports |
 | `astropy` | direct | FITS/WCS/time/BLS periodograms | PyInstaller transitive + explicit `astropy.timeseries.periodograms.bls._impl` |
+| `skyfield`, `jplephem` | Sky Atlas ephemeris and frame modules | Offline planet and moon positions | `packaging/hooks/hook-skyfield.py` collects Skyfield's built-in tables. The shared asset list supplies the orbital files. |
 | `batman-package` (`batman`) | direct in `transit_fit.py` & `tess_pipeline.py` | physical exoplanet transit modeling | `collect_all('batman')` |
 | `research_server` worker modules | frozen direct in `main.py`, `research_job.py`, `panel_job.py` | ZTF, NEA, and TESS Research Network workers | explicit `hiddenimports` (`ztf_work`, `nea_work`, `tess_work`, `batch_compute`, `panel_job`) + macOS build kit |
 | `Pillow` | direct | TIFF/PNG/JPEG via `image_io` | transitive |
@@ -85,6 +86,56 @@ batch and a report on the dedicated service before public distribution.
 - `photometry_app/data/sky_atlas_bright_objects.json`
 - `photometry_app/data/sky_atlas_star_names.json`
 
+### Sky Atlas planets and moons
+
+The shared data list includes 30 cylindrical observation maps, the Cassini
+photograph of Hyperion and the New Horizons portrait of Pluto's smaller moons.
+Their credits and checksums are in `sky_atlas_maps.json`. The data list also includes
+the NAIF `pck00011` orientation kernel as `sky_atlas_pck.tpc`, Dawn rotation
+kernels `sky_atlas_ceres.tpc` and `sky_atlas_vesta.tpc`, and Voyager 2 PPS normal optical depths in
+`sky_atlas_rings.npy`. Run `python scripts/sky_atlas_maps.py verify` offline
+after packaging. Source URLs, processing notes and acknowledgments ship in
+the map catalog. The map collection adds about 8.9 MiB.
+
+For a source refresh, use `scripts/sky_atlas_maps.py restore` for the original
+moon JPEGs including the flyby photos, pole data and ring profile. The separate `sky_atlas_maps_rocky.py`,
+`sky_atlas_maps_clouds.py`, `sky_atlas_maps_ice.py`, `sky_atlas_maps_dawn.py`
+and `sky_atlas_maps_pluto.py` scripts build the
+remaining maps. The cloud build requires h5py for Akatsuki NetCDF data.
+Use `python scripts/sky_atlas_maps_clouds.py --check-red-spot` to remeasure
+the seven archived Hubble maps against the System III longitude table.
+Review any changed output checksums against the source records before updating
+the catalog. The application reads packaged rasters and needs no h5py at runtime.
+
+The wheel, Windows and macOS bundles, and macOS build kit include
+`photometry_app/data/sky_atlas_ephemeris.json` and eight offline kernels for
+2020–2040. The manifest records source URLs, target IDs and SHA-256 checksums.
+Together the eight files add about 71.0 MiB before compression.
+
+- `sky_atlas_de440s.bsp` supplies the common planetary positions.
+- `sky_atlas_mar099s.bsp`, `sky_atlas_jup365.bsp`, `sky_atlas_sat441.bsp`,
+  `sky_atlas_ura182.bsp`, `sky_atlas_nep098_part-1.bsp` and `sky_atlas_plu060.bsp` supply planet
+  centers and moon orbits.
+- `sky_atlas_minor.bsp` contains eight heliocentric orbits fitted to JPL Horizons
+  vectors. `python scripts/build_sky_atlas_ephemeris.py build --only minor`
+  retrieves these in sequence and validates the fits against withheld samples.
+
+Verify the data with `python -m pytest tests/test_sky_atlas_ephemeris_packaging.py`
+in the build environment. In a fresh offline install, set the atlas to 2026,
+search for Jupiter and Io, and advance the clock to verify the moon moves.
+
+### Sky Atlas comets
+
+The five `sky_atlas_comet_*.npz` files contain heliocentric ICRF positions from
+[JPL Horizons](https://ssd-api.jpl.nasa.gov/doc/horizons.html), brightness coefficients
+when supplied, solution identifiers and retrieval dates. Run
+`python scripts/build_sky_atlas_comets.py` for an explicit refresh.
+`python scripts/fetch_sky_atlas_comet_references.py` updates independent observer
+tables for the tests. Check both outputs when the source orbit changes.
+
+User additions and updates live in `sky_atlas_comets` beside the app state file.
+They override the matching built-in SPK ID. Do not package that directory.
+
 ### Sky View / Moon runtime assets
 
 - `textures/milkyway_2020_4k_preview.png`
@@ -96,6 +147,7 @@ batch and a report on the dedicated service before public distribution.
 
 ### Third-party package data
 
+- `skyfield/data/` including the IERS, nutation and delta T tables
 - `astroquery/CITATION`
 - `astroquery/simbad/data/query_criteria_fields.json`
 - `photutils/CITATION.rst`

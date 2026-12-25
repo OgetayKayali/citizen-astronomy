@@ -1,0 +1,453 @@
+{
+  "projection": "Global equirectangular, north up, east to the right. Longitudes are east-positive at the left image edge. Each sample is at its pixel center.",
+  "orientation": {
+    "file": "sky_atlas_pck.tpc",
+    "sha256": "3dff7b1dbeceaa01f25467767d3fa25816051c85d162d1edf04acb310ee28bb1",
+    "url": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/pck/pck00011.tpc",
+    "credit": "NASA/JPL Navigation and Ancillary Information Facility, pck00011"
+  },
+  "dawn_orientations": [
+    {
+      "file": "sky_atlas_ceres.tpc",
+      "sha256": "4117e5dad3399399ba681765f2d22adadbe25595f5f79f447dadfbb1ab33c194",
+      "url": "https://naif.jpl.nasa.gov/pub/naif/DAWN/kernels/pck/dawn_ceres_grv171219_v1.tpc",
+      "credit": "NASA/JPL Dawn Gravity Team, GRV171219"
+    },
+    {
+      "file": "sky_atlas_vesta.tpc",
+      "sha256": "bb17489f6d933124b502a3a9a5e3491a0d94ab34bb06a7addfa760bd8c681278",
+      "url": "https://naif.jpl.nasa.gov/pub/naif/DAWN/kernels/pck/dawn_vesta_grv221108_v1.tpc",
+      "credit": "NASA/JPL Dawn Gravity Team, GRV221108"
+    }
+  ],
+  "pluto_moons_photo": {
+    "file": "sky_atlas_pluto_moons.jpg",
+    "sha256": "32d93760d3cc1ea2ac1c69b1bb5ec16ef1fce2eaa6fde54a54fc0d28ad94c0ee",
+    "url": "https://assets.science.nasa.gov/content/dam/science/psd/photojournal/pia/pia20/pia20033/PIA20033.jpg",
+    "reference": "https://science.nasa.gov/photojournal/family-portrait-of-plutos-moons/",
+    "label": "New Horizons LORRI · 2015",
+    "credit": "NASA/Johns Hopkins University Applied Physics Laboratory/Southwest Research Institute. PIA20033, Family Portrait of Pluto’s Moons. Individual crops at a common scale.",
+    "crops": {
+      "Styx": [64, 256, 400, 400],
+      "Nix": [488, 256, 400, 400],
+      "Kerberos": [934, 256, 400, 400],
+      "Hydra": [1380, 256, 400, 400]
+    }
+  },
+  "hyperion_photo": {
+    "file": "sky_atlas_hyperion_cassini.jpg",
+    "sha256": "41168fdde09e2ce3286deb6700e23703c50a253aba69a9c4f0c28060822ad753",
+    "url": "https://assets.science.nasa.gov/content/dam/science/psd/photojournal/pia/pia07/pia07740/PIA07740.jpg",
+    "reference": "https://science.nasa.gov/photojournal/odd-world/",
+    "label": "Cassini · 26 Sep 2005",
+    "credit": "NASA/JPL/Space Science Institute, PIA07740. False-color photograph from the Cassini flyby."
+  },
+  "rings": {
+    "file": "sky_atlas_rings.npy",
+    "sha256": "44843883ca32ee412f14d884fac8418853bc1382e60d0f958bd607967c8788f9",
+    "url": "https://pds-rings.seti.org/holdings/volumes/VG_28xx/VG_2801/EASYDATA/KM010/PS1P01.TAB",
+    "source_sha256": "0f917e554786b81a103d125afaa40120e36b00089f7417069de138c1443e705d",
+    "reference": "https://pds-rings.seti.org/voyager/pps/profiles.html",
+    "credit": "NASA Planetary Data System, Ring-Moon Systems Node. Voyager 2 PPS, delta Sco ingress, VG_2801. Column 4, normal optical depth at 10 km sampling."
+  },
+  "acknowledgements": {
+    "OPAL": "Based on NASA/ESA Hubble Space Telescope observations for the OPAL program led by Amy Simon (GO13937). The Space Telescope Science Institute archives these maps and is operated by AURA under NASA contract NAS 5-26555.",
+    "doi": "https://doi.org/10.17909/T9G593",
+    "license": "https://creativecommons.org/licenses/by/4.0/",
+    "jpl": "https://www.jpl.nasa.gov/jpl-image-use-policy/"
+  },
+  "maps": {
+    "Mercury": {
+      "file": "sky_atlas_map_mercury.jpg",
+      "sha256": "7637e9ab47d1af503ad212aeb72fe2a36b8f32ba2884dfa280a6646fd6bceea1",
+      "left_east_deg": -180,
+      "latitude": "planetocentric",
+      "label": "MESSENGER MDIS · monochrome",
+      "credit": "Applied Coherent Technology Corporation, NASA, Johns Hopkins APL, Arizona State University, Carnegie Science, USGS Astrogeology. Low-incidence mosaic, NASA Trek level 2.",
+      "reference": "https://astrogeology.usgs.gov/search/map/mercury_messenger_mdis_basemap_loi_global_mosaic_166m",
+      "black_nodata": true
+    },
+    "Venus": {
+      "file": "sky_atlas_map_venus.png",
+      "sha256": "8ee8a8b1756e68f97492333eb2193f711f5c82820ade46f476c2e414da1f3f33",
+      "left_east_deg": 0,
+      "latitude": "planetocentric",
+      "label": "Akatsuki UVI · 365 nm UV",
+      "credit": "ISAS/JAXA, Murakami et al. (2025). Akatsuki UVI Longitude-Latitude Map Data v1.1, DARTS, CC BY 4.0. Five 2016–2019 cloud observations, exposure matched, weighted, masked and resampled in monochrome.",
+      "reference": "https://doi.org/10.17597/isas.darts/vco-00016",
+      "clouds": true,
+      "partial": true,
+      "license": "https://creativecommons.org/licenses/by/4.0/"
+    },
+    "Mars": {
+      "file": "sky_atlas_map_mars.jpg",
+      "sha256": "72fa357af89622faca8d54e771647566a54faad30f75e9b1f520fb40b1f66e6e",
+      "left_east_deg": -180,
+      "latitude": "planetocentric",
+      "label": "Viking · colorized",
+      "credit": "NASA Ames, USGS Astrogeology. Viking MDIM 2.1 colorized mosaic, NASA Trek level 2.",
+      "reference": "https://astrogeology.usgs.gov/search/map/mars_viking_colorized_global_mosaic_232m"
+    },
+    "Jupiter": {
+      "file": "sky_atlas_map_jupiter.jpg",
+      "sha256": "ecfe27064bd7e79fb9e5e3930c74d9dfc6500053df032221018c1725daa2b05a",
+      "left_east_deg": -180,
+      "latitude": "planetocentric",
+      "label": "Cassini ISS · Dec 2000",
+      "credit": "NASA/JPL/Space Science Institute, PIA07782. Blue and near-infrared observations, approximate natural color.",
+      "reference": "https://science.nasa.gov/photojournal/cassinis-best-maps-of-jupiter-cylindrical-map/",
+      "red_spot": {
+        "cassini_west_deg": 48,
+        "credit": "Approximate System III west longitudes measured from NASA/ESA Hubble OPAL maps led by Amy Simon, STScI/MAST. CC BY 4.0.",
+        "reference": "https://doi.org/10.17909/T9G593",
+        "method": "Peak 101-column moving average of red minus green over rows 1089–1151 of 3600 by 1800 global color maps, rounded to degrees. Dates identify observing runs.",
+        "observations": [
+          [
+            "2019-06-26",
+            287,
+            "2019a"
+          ],
+          [
+            "2020-08-25",
+            67,
+            "2020a"
+          ],
+          [
+            "2021-09-04",
+            189,
+            "2021a"
+          ],
+          [
+            "2022-11-12",
+            330,
+            "2022b"
+          ],
+          [
+            "2024-01-06",
+            104,
+            "2024a"
+          ],
+          [
+            "2024-11-20",
+            203,
+            "2024c"
+          ],
+          [
+            "2025-12-11",
+            322,
+            "2025a"
+          ]
+        ]
+      },
+      "clouds": true
+    },
+    "Saturn": {
+      "file": "sky_atlas_map_saturn.png",
+      "sha256": "00d8538155d842afb56f575417329f15a98f5734af5ca0464414e2d3d1326b3a",
+      "left_east_deg": 0,
+      "latitude": "planetographic",
+      "label": "Hubble OPAL · Aug 2025",
+      "credit": "NASA/ESA Hubble WFC3/UVIS, OPAL (PI Amy Simon), STScI/MAST. Rotation A, F631N/F502N/F395N. Contrast-enhanced RGB. Masked missing data and unreliable edges. CC BY 4.0.",
+      "reference": "https://archive.stsci.edu/hlsp/opal/opal-saturn-cycle-32",
+      "clouds": true,
+      "partial": true
+    },
+    "Uranus": {
+      "file": "sky_atlas_map_uranus.png",
+      "sha256": "49196ab7c66c35a5f8fd145efafb01121c824e4fbc7c3772aaf3a46ddbb6557d",
+      "left_east_deg": 0,
+      "latitude": "planetographic",
+      "label": "Hubble OPAL · Nov 2014",
+      "credit": "NASA/ESA Hubble WFC3/UVIS, OPAL (PI Amy Simon), STScI/MAST. Rotation B, F658N/F547M/F467M. Calibrated RGB. Masked missing data and unreliable edges. CC BY 4.0.",
+      "reference": "https://archive.stsci.edu/hlsp/opal/opal-uranus-cycle-22",
+      "clouds": true,
+      "partial": true
+    },
+    "Neptune": {
+      "file": "sky_atlas_map_neptune.png",
+      "sha256": "add282f2ff9b8577abe25c150645265391d1d411212fe3b983baea34678db107",
+      "left_east_deg": 0,
+      "latitude": "planetographic",
+      "label": "Hubble OPAL · Oct 2017",
+      "credit": "NASA/ESA Hubble WFC3/UVIS, OPAL (PI Amy Simon), STScI/MAST. Rotation A, F657N/F547M/F467M. Calibrated RGB. Masked missing data and unreliable edges. CC BY 4.0.",
+      "reference": "https://archive.stsci.edu/hlsp/opal/opal-neptune-cycle-24",
+      "clouds": true,
+      "partial": true
+    },
+    "Phobos": {
+      "file": "sky_atlas_map_phobos.jpg",
+      "sha256": "d8a00068ac8e13821528d546b2e1d2c613e5225a22da04ad7d05bf3b727f3ce4",
+      "left_east_deg": -180,
+      "latitude": "planetocentric",
+      "label": "Viking · monochrome",
+      "credit": "Phil Stooke / Viking / USGS Astrogeology Science Center",
+      "reference": "https://astrogeology.usgs.gov/search/map/phobos_viking_global_mosaic_5m",
+      "satellite": true
+    },
+    "Deimos": {
+      "file": "sky_atlas_map_deimos.jpg",
+      "sha256": "e8902c5b34e634c5146e5d8d2bf352bb5f45181c715ed15644edb5f009826ed6",
+      "left_east_deg": -180,
+      "latitude": "planetocentric",
+      "label": "Viking · partial",
+      "credit": "Courtesy NASA/JPL-Caltech/USGS. Approximate registration.",
+      "reference": "https://maps.jpl.nasa.gov/tmaps/mars.html",
+      "satellite": true,
+      "partial": true
+    },
+    "Io": {
+      "file": "sky_atlas_map_io.jpg",
+      "sha256": "d722a545c9290b33f3b57cb7ccb9e173b367a7a8fa4867e74a8e11538f274282",
+      "left_east_deg": -180,
+      "latitude": "planetocentric",
+      "label": "Galileo SSI · color merge",
+      "credit": "NASA/JPL, USGS Astrogeology Science Center. Polar gaps interpolated in the source mosaic.",
+      "reference": "https://astrogeology.usgs.gov/search/map/io_galileo_ssi_global_color_merge_mosaic_1km",
+      "satellite": true,
+      "url": "https://astrogeology.usgs.gov/ckan/dataset/0fc15885-24ee-4d9d-9666-11de0667c10c/resource/73d4c1f7-8c07-4b28-90ea-f47f7531c5ca/download/full.jpg"
+    },
+    "Europa": {
+      "file": "sky_atlas_map_europa.jpg",
+      "sha256": "96453723e4dd7d7b709cbc097282b9292360908139c72a617b0d26d9ae9ce5f9",
+      "left_east_deg": 0,
+      "latitude": "planetocentric",
+      "label": "Voyager / Galileo",
+      "credit": "NASA/JPL, USGS Astrogeology Science Center. Tammy Becker, B. Archinal, T. Colvin, M. Davies, A. Gitlin, R. Kirk and L. Weller.",
+      "reference": "https://astrogeology.usgs.gov/search/map/europa_voyager_galileo_ssi_global_mosaic_500m",
+      "satellite": true,
+      "url": "https://astrogeology.usgs.gov/ckan/dataset/4080036f-afc5-422e-abe9-1c0c8e4f98ea/resource/3647e7b3-425e-4dcf-951b-cc4a22fb0129/download/europa_voyager_galileossi_global_mosaic_500m_1024.jpg",
+      "partial": true,
+      "black_nodata": true
+    },
+    "Ganymede": {
+      "file": "sky_atlas_map_ganymede.jpg",
+      "sha256": "6ebc2809a32743408c03be4255d82df7952df82a5c51dc1973ff8248101a28a7",
+      "left_east_deg": 0,
+      "latitude": "planetocentric",
+      "label": "Voyager / Galileo",
+      "credit": "NASA/JPL, USGS Astrogeology Science Center.",
+      "reference": "https://astrogeology.usgs.gov/search/map/ganymede_voyager_galileo_ssi_color_global_mosaic_1_4km",
+      "satellite": true,
+      "url": "https://astrogeology.usgs.gov/ckan/dataset/e1422336-3291-4b65-b903-c942d53de073/resource/eb32abd7-fee2-47d1-9f96-9d7d8824cc3a/download/ganymede_voyager_galileossi_global_clrmosaic_1024.jpg",
+      "partial": true,
+      "black_nodata": true
+    },
+    "Callisto": {
+      "file": "sky_atlas_map_callisto.jpg",
+      "sha256": "ec3202dca0a0182c885f88f37a6ce484f344785e4c3135fc8c43d53f87e879c7",
+      "left_east_deg": 0,
+      "latitude": "planetocentric",
+      "label": "Voyager / Galileo",
+      "credit": "NASA/JPL, USGS Astrogeology Science Center.",
+      "reference": "https://astrogeology.usgs.gov/search/map/callisto_galileo_voyager_global_mosaic_1km",
+      "satellite": true,
+      "url": "https://astrogeology.usgs.gov/ckan/dataset/a80abd68-7ed9-440e-829a-76376779164f/resource/ac628525-cb1c-4742-928b-5a0a60f372cd/download/callisto_voyager_galileossi_global_mosaic_1024.jpg",
+      "partial": true,
+      "black_nodata": true
+    },
+    "Enceladus": {
+      "file": "sky_atlas_map_enceladus.jpg",
+      "sha256": "b6fb97de67f902ae7ca4738607f5693068e8c5fa72ed151eb215656eca7b4a78",
+      "left_east_deg": -180,
+      "latitude": "planetocentric",
+      "label": "Cassini ISS · mosaic",
+      "credit": "Cassini ISS Team / NASA / JPL-Caltech / Space Science Institute, USGS Astrogeology Science Center.",
+      "reference": "https://astrogeology.usgs.gov/search/map/enceladus_cassini_global_mosaic_110m",
+      "satellite": true,
+      "url": "https://astrogeology.usgs.gov/ckan/dataset/30bff65e-56bb-4fd1-bd04-edd9bc2e77d0/resource/19ba2e14-9ceb-45e6-8cc8-e784e36ed4f0/download/full.jpg"
+    },
+    "Tethys": {
+      "file": "sky_atlas_map_tethys.jpg",
+      "sha256": "3bb0cc869a81bce4cfbb1fb6b65de323df07214a9655b5f2839a03d1cea83b7b",
+      "left_east_deg": -180,
+      "latitude": "planetocentric",
+      "label": "Cassini ISS · mosaic",
+      "credit": "Cassini ISS Team / NASA / JPL-Caltech / Space Science Institute, USGS Astrogeology Science Center. T. Roatsch, E. Kersten, A. Hoffmeister and M. Wählisch.",
+      "reference": "https://astrogeology.usgs.gov/search/map/tethys_cassini_global_mosaic_293m",
+      "satellite": true,
+      "url": "https://astrogeology.usgs.gov/ckan/dataset/e40296c1-b4bf-46d8-86af-4b6cf0301b0c/resource/36d40203-d9b3-447e-9004-c3dc100bde04/download/full.jpg"
+    },
+    "Dione": {
+      "file": "sky_atlas_map_dione.jpg",
+      "sha256": "3d4fadf8ae8e522f73fffcc706a9486fc13760dab4e3191f9ddccd4c2e7ce358",
+      "left_east_deg": -180,
+      "latitude": "planetocentric",
+      "label": "Cassini ISS · mosaic",
+      "credit": "Cassini ISS Team / NASA / JPL-Caltech / Space Science Institute, USGS Astrogeology Science Center.",
+      "reference": "https://astrogeology.usgs.gov/search/map/dione_cassini_voyager_global_mosaic_154m",
+      "satellite": true,
+      "url": "https://astrogeology.usgs.gov/ckan/dataset/acb98ae6-ec50-42df-9a74-142d177bbe6d/resource/8a6a8ada-42e1-4b92-b13e-c63493133efc/download/full.jpg"
+    },
+    "Rhea": {
+      "file": "sky_atlas_map_rhea.jpg",
+      "sha256": "1f1401668e26a42f33aa88ab337981dd621382b137fd04847286dc5f780a9f0b",
+      "left_east_deg": -180,
+      "latitude": "planetocentric",
+      "label": "Cassini ISS · mosaic",
+      "credit": "Cassini ISS Team / NASA / JPL-Caltech / Space Science Institute, USGS Astrogeology Science Center. T. Roatsch, E. Kersten, A. Hoffmeister and M. Wählisch.",
+      "reference": "https://astrogeology.usgs.gov/search/map/rhea_cassini_voyager_global_mosaic_417m",
+      "satellite": true,
+      "url": "https://astrogeology.usgs.gov/ckan/dataset/22bc1015-d9c9-4212-86c3-e42061b204d4/resource/77fa77f8-6d6b-4072-9360-17138caa6e7d/download/full.jpg"
+    },
+    "Titan": {
+      "file": "sky_atlas_map_titan.jpg",
+      "sha256": "2c29bbe477f4decac65f1e8fd0b011680d41c9a36f2cfc32efe444dad733481f",
+      "left_east_deg": 0,
+      "latitude": "planetocentric",
+      "label": "Cassini ISS · near-infrared",
+      "credit": "Cassini ISS Team / NASA / JPL-Caltech / Space Science Institute, USGS Astrogeology Science Center.",
+      "reference": "https://astrogeology.usgs.gov/search/map/titan_cassini_iss_global_mosaic_4005m",
+      "satellite": true,
+      "url": "https://astrogeology.usgs.gov/ckan/dataset/8ee17e4e-26c6-4e22-9c23-bc9a4c7ed35e/resource/c3f3006c-3174-4716-920f-44f5dc749a4a/download/titan_iss_p19658_mosaic_global_1024.jpg",
+      "partial": true
+    },
+    "Iapetus": {
+      "file": "sky_atlas_map_iapetus.jpg",
+      "sha256": "c8fae974a837a641769ca0e34efd9f5cf442804806b5e12f09f2080ce524cfd3",
+      "left_east_deg": -180,
+      "latitude": "planetocentric",
+      "label": "Cassini ISS · mosaic",
+      "credit": "Cassini ISS Team / NASA / JPL-Caltech / Space Science Institute, USGS Astrogeology Science Center.",
+      "reference": "https://astrogeology.usgs.gov/search/map/iapetus_cassini_voyager_global_mosaic_803m",
+      "satellite": true,
+      "url": "https://astrogeology.usgs.gov/ckan/dataset/6ac8ecfb-36e7-4113-8d16-c92ba857c3d7/resource/141c2d1e-aa01-4e2f-969a-e46a581db4b9/download/full.jpg"
+    },
+    "Triton": {
+      "file": "sky_atlas_map_triton.jpg",
+      "sha256": "eda20ca788761b01cb0d986bf1c74a43d583789554d5fdea223c9fe924a33423",
+      "left_east_deg": -180,
+      "latitude": "planetocentric",
+      "label": "Voyager 2 · partial",
+      "credit": "Dr. Paul Schenk, Lunar and Planetary Institute / NASA / JPL, USGS Astrogeology, PIA18668. Grid lines replaced with neighboring pixels by USGS.",
+      "reference": "https://astrogeology.usgs.gov/search/map/triton_voyager_2_global_color_mosaic_600m",
+      "satellite": true,
+      "url": "https://astrogeology.usgs.gov/ckan/dataset/445b4c39-e87a-4e4d-88a8-e48d8e755c5c/resource/de0ba9f1-303e-4e5f-a99a-3201fba9a764/download/triton_voyager2_clrmosaic_1024.jpg",
+      "partial": true,
+      "black_nodata": true
+    },
+    "Mimas": {
+      "file": "sky_atlas_map_mimas.jpg",
+      "sha256": "0f539e6cc67c0336a9a619e1e0855b6add8b90542a3aa676b9e961b59f388160",
+      "left_east_deg": -180,
+      "latitude": "planetocentric",
+      "label": "Voyager · partial",
+      "credit": "Courtesy NASA/JPL-Caltech/USGS. Voyager image mosaic. Approximate registration.",
+      "reference": "https://space.jpl.nasa.gov/tmaps/saturn.html",
+      "satellite": true,
+      "url": "https://space.jpl.nasa.gov/tmaps/pix/sat1vuu2.jpg",
+      "partial": true
+    },
+    "Ariel": {
+      "file": "sky_atlas_map_ariel.jpg",
+      "sha256": "88e21bc6094ddd3821a58dd9552d5d8496ca7b3e69925ad5085cd561e8500c16",
+      "left_east_deg": -180,
+      "latitude": "planetocentric",
+      "label": "Voyager · partial",
+      "credit": "Courtesy NASA/JPL-Caltech/USGS. Voyager image mosaic. Approximate registration.",
+      "reference": "https://space.jpl.nasa.gov/tmaps/uranus.html",
+      "satellite": true,
+      "url": "https://space.jpl.nasa.gov/tmaps/pix/ura1vuu2.jpg",
+      "partial": true,
+      "black_nodata": true
+    },
+    "Umbriel": {
+      "file": "sky_atlas_map_umbriel.jpg",
+      "sha256": "fbca608955c27872c6276aa17c35b9ac7c81040614b1849b864e9ffd08e943f1",
+      "left_east_deg": -180,
+      "latitude": "planetocentric",
+      "label": "Voyager · partial",
+      "credit": "Courtesy NASA/JPL-Caltech/USGS. Voyager image mosaic. Approximate registration.",
+      "reference": "https://space.jpl.nasa.gov/tmaps/uranus.html",
+      "satellite": true,
+      "url": "https://space.jpl.nasa.gov/tmaps/pix/ura2vuu2.jpg",
+      "partial": true,
+      "black_nodata": true
+    },
+    "Titania": {
+      "file": "sky_atlas_map_titania.jpg",
+      "sha256": "cde4432380f44d2cda56c0059ae8ad44b7029bc930aefadf2cbac91379dd41e7",
+      "left_east_deg": -180,
+      "latitude": "planetocentric",
+      "label": "Voyager · partial",
+      "credit": "Courtesy NASA/JPL-Caltech/USGS. Voyager image mosaic. Approximate registration.",
+      "reference": "https://space.jpl.nasa.gov/tmaps/uranus.html",
+      "satellite": true,
+      "url": "https://space.jpl.nasa.gov/tmaps/pix/ura3vuu2.jpg",
+      "partial": true,
+      "black_nodata": true
+    },
+    "Oberon": {
+      "file": "sky_atlas_map_oberon.jpg",
+      "sha256": "ed29842e1b1fb96ee9626a62d4ee7bbf53756997ef33b1edda2dbead43383460",
+      "left_east_deg": -180,
+      "latitude": "planetocentric",
+      "label": "Voyager · partial",
+      "credit": "Courtesy NASA/JPL-Caltech/USGS. Voyager image mosaic. Approximate registration.",
+      "reference": "https://space.jpl.nasa.gov/tmaps/uranus.html",
+      "satellite": true,
+      "url": "https://space.jpl.nasa.gov/tmaps/pix/ura4vuu2.jpg",
+      "partial": true,
+      "black_nodata": true
+    },
+    "Miranda": {
+      "file": "sky_atlas_map_miranda.jpg",
+      "sha256": "de6fab3acb9a68bcbe59b3ac0c5b985b63c5b5bf6b75b142f4749cb6eadfca36",
+      "left_east_deg": -180,
+      "latitude": "planetocentric",
+      "label": "Voyager · partial",
+      "credit": "Courtesy NASA/JPL-Caltech/USGS. Voyager image mosaic. Approximate registration.",
+      "reference": "https://space.jpl.nasa.gov/tmaps/uranus.html",
+      "satellite": true,
+      "url": "https://space.jpl.nasa.gov/tmaps/pix/ura5vuu2.jpg",
+      "partial": true,
+      "black_nodata": true
+    },
+    "Pluto": {
+      "file": "sky_atlas_map_pluto.png",
+      "sha256": "9e65c08d355eaaa552e8d8ce7246461a9d1edc84dd941ba05ad91eb1865e0884",
+      "left_east_deg": 0,
+      "latitude": "planetocentric",
+      "label": "New Horizons MVIC · partial",
+      "credit": "NASA/JHUAPL/SwRI, A. Stern, NASA PDS, NH-P/PSA-LEISA/MVIC-5-COMP-V1.0 (2018). NH_PLUTO_COLOR_MOSAIC. Approximate visible color from measured red and blue with interpolated green. Southern and other gaps masked.",
+      "reference": "https://pds.nasa.gov/ds-view/pds/viewProfile.jsp?dsid=NH-P%2FPSA-LEISA%2FMVIC-5-COMP-V1.0",
+      "source_url": "https://pdssbn.astro.umd.edu/holdings/nh-p_psa-leisa_mvic-5-comp-v1.0/data/mosaic/nh_pluto_color_mosaic.img",
+      "partial": true
+    },
+    "Charon": {
+      "file": "sky_atlas_map_charon.png",
+      "sha256": "a9c5b38967444fac91f65d0ef86de800c551e000bf22a843e9ec3ee58252aa92",
+      "left_east_deg": -180,
+      "latitude": "planetocentric",
+      "label": "New Horizons MVIC · partial",
+      "credit": "NASA/JHUAPL/SwRI, A. Stern, NASA PDS, NH-P/PSA-LEISA/MVIC-5-COMP-V1.0 (2018). NH_CHARON_COLOR_MOSAIC. Approximate visible color from measured red and blue with interpolated green. Southern and other gaps masked.",
+      "reference": "https://pds.nasa.gov/ds-view/pds/viewProfile.jsp?dsid=NH-P%2FPSA-LEISA%2FMVIC-5-COMP-V1.0",
+      "source_url": "https://pdssbn.astro.umd.edu/holdings/nh-p_psa-leisa_mvic-5-comp-v1.0/data/mosaic/nh_charon_color_mosaic.img",
+      "partial": true,
+      "satellite": true
+    },
+    "Ceres": {
+      "file": "sky_atlas_map_ceres.jpg",
+      "sha256": "c34bebc8543fe99d5467ac7159381bbb90d4e29c910d8ea25e2bc4cc1a947689",
+      "left_east_deg": 0,
+      "latitude": "planetocentric",
+      "label": "Dawn FC · 2015 mosaic",
+      "credit": "NASA/JPL-Caltech/UCLA/MPS/DLR/IDA, published by USGS Astrogeology Science Center. Dawn framing camera, 400 m global mosaic, October 2015. Unmodified 1024-pixel overview.",
+      "reference": "https://astrogeology.usgs.gov/search/map/ceres_dawn_fc_global_mosaic_400m",
+      "url": "https://astrogeology.usgs.gov/ckan/dataset/39338f6b-5fef-4ac4-9310-ce5b1cdd0f69/resource/8b1e5592-c2b0-4ed7-8cd2-5a3590d88bf7/download/ceres_dawn_fc_dlr_global_1024.jpg",
+      "partial": true,
+      "black_nodata": true
+    },
+    "Vesta": {
+      "file": "sky_atlas_map_vesta.jpg",
+      "sha256": "17f0f6d466c1cbff07ef0f3a5251af012498bbc174963ab7ab235ccd04018290",
+      "left_east_deg": -180,
+      "latitude": "planetocentric",
+      "label": "Dawn FC · HAMO mosaic",
+      "credit": "NASA/JPL-Caltech/UCLA/MPS/DLR/IDA, published by USGS Astrogeology Science Center. Dawn HAMO 60 m mosaic, 2013. USGS shifted the map 150° east into the IAU Claudia Double-Prime system and repaired a seam with adjacent pixels. Unmodified 1024-pixel overview.",
+      "reference": "https://astrogeology.usgs.gov/search/map/vesta_dawn_fc_hamo_global_mosaic_60m",
+      "url": "https://astrogeology.usgs.gov/ckan/dataset/ec63e420-a8bd-4a90-9341-a5754b551574/resource/9306febf-0c7a-49ee-b7b0-a1f043297bf7/download/vesta_dawn_fc_hamo_mosaic_global_1024.jpg",
+      "partial": true,
+      "black_nodata": true
+    }
+  }
+}

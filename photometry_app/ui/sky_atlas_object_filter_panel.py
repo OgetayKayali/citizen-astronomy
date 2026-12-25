@@ -225,9 +225,24 @@ _OBJECT_TYPE_SVGS: dict[str, str] = {
         '<path d="M17.2 14.7A6.9 6.9 0 0 1 9.3 6.8a7.0 7.0 0 1 0 7.9 7.9Z"'
         ' fill="{c}" fill-opacity="0.28"/>'
     ),
+    "solar_planet": (
+        '<g transform="rotate(-18 12 12)">'
+        '<ellipse cx="12" cy="12" rx="8.6" ry="7.9" fill="{c}" fill-opacity="0.22"/>'
+        '<path d="M4.1 9.1 Q12 11.4 19.9 9.1 M3.6 13.1 Q12 15.5 20.4 13.1"/>'
+        '</g>'
+    ),
+    "solar_satellite": (
+        '<circle cx="11" cy="13" r="5.4" fill="{c}" fill-opacity="0.16"/>'
+        '<path d="M4 6 Q10 1 16 4 M20 11 Q21 19 13 22" stroke-opacity="0.62" stroke-width="1.2"/>'
+        '<circle cx="19" cy="6" r="2.6" fill="{c}" stroke="none"/>'
+    ),
     "solar_other": (
-        '<circle cx="12" cy="12" r="4.8" fill="{c}" fill-opacity="0.22"/>'
-        '<ellipse cx="12" cy="12" rx="9.8" ry="2.9" transform="rotate(-24 12 12)"/>'
+        '<path d="M4 7 L12 3 L19 6 L21 14 L15 21 L6 19 L3 14 Z" fill="{c}" fill-opacity="0.16"/>'
+        '<circle cx="9" cy="10" r="2.3"/><circle cx="15" cy="15" r="1.4"/>'
+    ),
+    "solar_comet": (
+        '<circle cx="7.2" cy="16.8" r="3.6" fill="{c}" fill-opacity="0.24"/>'
+        '<path d="M5 14 L12.5 3 M9 15 L20.5 3.5 M10 19 L21 11.5"/>'
     ),
     # --- Other / Unclassified ---
     "other": (

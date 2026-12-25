@@ -17,7 +17,7 @@ import pyqtgraph as pg
 
 from PySide6.QtCore import QEvent, QEventLoop, QPoint, QPointF, QRectF, Qt, Signal
 
-from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QImage, QMouseEvent, QPainter, QPen, QPixmap
+from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QFontMetrics, QImage, QMouseEvent, QPainter, QPen, QPixmap
 
 from PySide6.QtWidgets import QApplication, QColorDialog, QGraphicsRectItem, QLabel, QMenu, QVBoxLayout, QWidget
 
@@ -67,13 +67,33 @@ class _LightCurveAxisItem(pg.AxisItem):
 
         self._index_labels: tuple[str, ...] = ()
 
+        self._sync_tick_text_height()
 
+    def _sync_tick_text_height(self) -> None:
+
+        tick_font = self.style.get("tickFont")
+        if tick_font is None:
+            app = QApplication.instance()
+            tick_font = app.font() if app is not None else QFont()
+        line_height = QFontMetrics(tick_font).lineSpacing()
+        lines = 2 if self._mode == "datetime" else 1
+        target_height = max(18, int(line_height * lines + (4 if lines > 1 else 2)))
+        self.textHeight = target_height
+        self.setStyle(tickTextHeight=target_height)
+
+    def setTickFont(self, font: QFont | None) -> None:  # type: ignore[override]
+
+        super().setTickFont(font)
+
+        self._sync_tick_text_height()
 
     def set_mode(self, mode: str, index_labels: tuple[str, ...] = ()) -> None:
 
         self._mode = mode
 
         self._index_labels = index_labels
+
+        self._sync_tick_text_height()
 
         self.picture = None
 

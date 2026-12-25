@@ -190,6 +190,76 @@ def test_panel_controls_and_lifecycle(model, monkeypatch):
         app.processEvents()
 
 
+def test_look_controls_leave_the_measurement_alone(model):
+    from PySide6.QtWidgets import QApplication
+    from photometry_app.ui.binary_light_view import BinaryLightPanel
+    app = QApplication.instance() or QApplication([])
+    panel = BinaryLightPanel()
+    panel.model = model
+    panel._build()
+    try:
+        model.advance(.1, .5)
+        curve, samples = model.curve(101), list(model.samples)
+        for key in ("zoom", "exposure", "glow", "corona", "detail", "activity", "sky", "milky"):
+            control = panel.controls["look_"+key]
+            panel._edit("look_"+key, control.high)
+            assert panel.look[key] == control.high
+        panel.adaptive.setChecked(False)
+        assert panel.look["adaptive"] is False
+        np.testing.assert_array_equal(model.curve(101), curve)
+        assert model.samples == samples
+        clock = panel.surface_clock
+        panel._tick()
+        assert panel.surface_clock == clock, "Paused surfaces must stay still"
+    finally:
+        panel.close()
+        panel.deleteLater()
+        app.processEvents()
+
+
+def test_stellar_surface_data_is_complete_and_packaged():
+    from PySide6.QtGui import QImage
+    from photometry_app.ui import binary_light_gl as gl
+    image = QImage(str(gl.DATA / "stellar_convection.jpg"))
+    assert (image.width(), image.height()) == (gl.CONVECTION_SIZE, gl.CONVECTION_SIZE*gl.CONVECTION_FRAMES)
+    assert not QImage(str(gl.DATA / "stellar_sky.jpg")).isNull()
+    packaged = (ROOT / "packaging/public_app_data.txt").read_text().splitlines()
+    project = (ROOT / "pyproject.toml").read_text()
+    for name in ("stellar_convection.jpg", "stellar_sky.jpg"):
+        assert name in packaged and f'"data/{name}"' in project
+
+
+def test_adaptive_exposure_dims_smoothly_toward_the_surface():
+    from photometry_app.ui.binary_light_gl import adaptive_exposure
+    steps = [adaptive_exposure(fill) for fill in np.linspace(0, 3, 200)]
+    assert steps[0] > steps[-1] > 0
+    assert np.all(np.diff(steps) <= 0) and np.min(np.diff(steps)) > -.05
+
+
+@pytest.mark.parametrize("family", (1, 2, 13, 14))
+def test_display_rotation_matches_the_native_surface(model, family):
+    """Surface texture must turn with the mesh, or granules would slide across the star."""
+    from photometry_app.ui.stellar_surface_gl import mesh_spin, view_orientation
+    model.select_family(family)
+    model.set("node", 25)
+    model.cycles = 0.
+    start = model.mesh(0.)
+    model.cycles = .13
+    turned = model.mesh(.13)
+    if family == 14:
+        # The disk responds to accretion, but its geometry only rotates.
+        assert start.shape == turned.shape
+    angles = [math.radians(model.get(name)) for name in ("inclination", "node")]
+    spin = mesh_spin(model)
+    model.cycles = 0.
+    first = mesh_spin(model)
+
+    def basis(phase):
+        return np.array([view_orientation(axis, phase, *angles) for axis in np.eye(3)]).T
+    rotation = basis(spin) @ basis(first).T
+    np.testing.assert_allclose(turned[:, 3:6], start[:, 3:6] @ rotation.T, atol=2e-5)
+
+
 def test_main_window_mode_integration(tmp_path, monkeypatch):
     from PySide6.QtWidgets import QApplication
     from photometry_app.core.models import AppMode

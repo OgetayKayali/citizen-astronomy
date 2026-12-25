@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import re
 import tomllib
@@ -46,16 +47,22 @@ class ReleaseUpdateContractTest(unittest.TestCase):
         project = tomllib.loads((ROOT / "pyproject.toml").read_text())
         files = project["tool"]["setuptools"]["package-data"]["photometry_app"]
         self.assertEqual(public, {path.removeprefix("data/") for path in files if path.startswith("data/")})
+        maps = json.loads((ROOT / "photometry_app/data/sky_atlas_maps.json").read_text(encoding="utf8"))["maps"]
         self.assertEqual(
             {name for name in public if name.endswith(".jpg")},
             {
+                *(item["file"] for item in maps.values() if item["file"].endswith(".jpg")),
                 "earth_blue_marble.jpg",
+                "sky_atlas_hyperion_cassini.jpg",
+                "sky_atlas_pluto_moons.jpg",
                 "horsehead.jpg",
                 "m21_cluster.jpg",
                 "m31_andromeda.jpg",
                 "m33_triangulum.jpg",
                 "m42_nebula.jpg",
                 "m8_lagoon.jpg",
+                "stellar_convection.jpg",
+                "stellar_sky.jpg",
             },
         )
         for spec in ROOT.glob("Citizen*.spec"):

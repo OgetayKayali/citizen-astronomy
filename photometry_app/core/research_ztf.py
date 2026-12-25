@@ -173,7 +173,7 @@ def shuffle_rows(rows, times, seed):
             for i,j in enumerate(order)]
 
 
-def analyse(batch, output, paths, benchmark=False, threshold=3.7, limit=1600, *,
+def analyse(batch, output, paths, benchmark=False, threshold=3.5, limit=3400, *,
             checkpoint=None, frame_workers=None):
     times = epochs(batch)
     started = time.monotonic()

@@ -30,7 +30,7 @@ The cutouts preserve the original pixel values, timestamps and sky coordinates. 
 
 ## Edit a lesson
 
-Edit the appropriate JSON file in `content/` and place replacement screenshots in the corresponding subdirectory of `images/`. Preserve existing step IDs to keep published links working. Each step specifies its starting state, ordered actions, visible result, annotated screenshot, alternative text, and onward links. A second exposure can be added using `comparison` for an interactive blink.
+Edit the appropriate JSON file in `content/` and place replacement screenshots in the corresponding subdirectory of `images/`. Preserve existing step IDs to keep published links working. Each step specifies its starting state, ordered actions, visible result, annotated screenshot, alternative text, and onward links. A second exposure can be added using `comparison` for an interactive blink. Add further paragraphs below the visible result with `notes`. Set `unnumbered` to a short label, such as `Planet example`, for a side exercise that keeps the numbering of later steps. Use `upcoming` for a note above the lesson when it covers something that isn’t in the released version yet. After releasing that version, delete every `upcoming` line in `content/`, rebuild and publish the pages again. Text can link to a step (`#id`), a shared picture (`../images/name.png`) or an `https` page.
 
 Run `python guides/tutorials/build.py` from the Photometry project root. The build checks screenshot paths and branch destinations before writing the static pages. The generated HTML includes all lesson text and images. JavaScript adds single-step navigation, frame comparison, and the screenshot viewer.
 

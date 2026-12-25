@@ -1,6 +1,6 @@
 {
   "title": "Sky Atlas",
-  "intro": "Find the Orion Nebula, read its height above your horizon, or see where your own image fits on the sky.",
+  "intro": "Find the Orion Nebula, watch Io cross Jupiter, or see where your own image fits on the sky.",
   "dataset": "Start Citizen Astronomy (CAst). The Orion and Moon exercises use the built-in atlas. For the optional overlay exercise, bring an image with a sky-coordinate solution.",
   "outcome": "Find an object by name, plan for a site and time, choose which sky layers to display, and place a registered image on the map.",
   "heroAlt": "Sky Atlas centered on Orion, with constellation lines linking bright stars, Rigel and Sirius labeled, and the Milky Way behind the chart.",
@@ -120,6 +120,10 @@
             {
               "id": "moon-search",
               "label": "Find the Moon"
+            },
+            {
+              "id": "planets",
+              "label": "Watch Io cross Jupiter"
             }
           ]
         },
@@ -242,6 +246,39 @@
             {
               "id": "reset",
               "label": "Return to the wide sky"
+            }
+          ]
+        },
+        {
+          "id": "planets",
+          "title": "Watch Io cross Jupiter",
+          "upcoming": "**Available in the next CAst update.** The current Sky Atlas shows Earth’s Moon, but not the planets, their moons or comets.",
+          "unnumbered": "Planet example",
+          "requires": "Pause the clock. Set your [site](#site) to 40.7° N, 74° W at 10 m elevation and the [time](#time) to **11 January 2026, 10:30 UTC**.",
+          "actions": [
+            "In **Objects → Solar System**, enable **Planets** and **Planetary moons**. You can toggle Earth's Moon separately.",
+            "[Search](#search-open) for **Jupiter** and select it. Click **Frame system** on its card to fit all four moons. For a planet without moons, such as Venus, choose **Frame disk**.",
+            "Tracking starts automatically when you choose Jupiter in search. Roll the wheel forward to inspect Jupiter. The horizontal field can narrow to 0.05°.",
+            "Step back to **08:30 UTC**, then return to **10:30 UTC**. Click Io on the sky or in Jupiter's moon list. You can also search for **Io** or **Jupiter I**. Use the Jupiter button on Io's card to return."
+          ],
+          "check": "Io appears beside Jupiter at 08:30 and against its disk at 10:30. At 10:30 Io's card reads **In transit**.",
+          "image": "../images/sky_atlas_io_transit.png",
+          "alt": "Io appears as a small brown disk just below the center of Jupiter at 10:30 UTC.",
+          "notes": [
+            "Click **Inspect disk** on Io’s card. Choose **Horizon up** or **North up** and use **180°** and **Mirror** to match your telescope. **Facing map** shows the hemisphere facing Earth in full light. **Archive** shows a fixed view from the [moon gallery](../images/sky_atlas_moon_maps.png).",
+            "The **Map** link on Jupiter’s card opens the [Cassini observations](https://science.nasa.gov/photojournal/cassinis-best-maps-of-jupiter-cylindrical-map/) from December 2000. Compare [Jupiter and Io at three times](../images/sky_atlas_rotation.png). Jupiter’s cloud map follows the estimated drift of the Great Red Spot during the example. Actual storms change over time.",
+            "**Try Pluto next.** Keep the same site and set **23 July 2026, 05:00 UTC**. Enable **Dwarf planets & small bodies** and **Planetary moons**. Search for **Pluto** or **134340** and choose **Frame system** to see [all five moons](../images/sky_atlas_pluto_system.png). Explore [spacecraft maps](../images/sky_atlas_minor_bodies.png) with **Inspect disk** on Pluto, Charon, Ceres and Vesta. Pluto’s four smaller moons each have a fixed **Flyby photo**.",
+            "**Track a comet.** Search for **C/2023 A3** and choose **Frame comet**. Change the date to see how the estimated brightness and the blue gas and gold dust directions change. Actual brightness and tail shape can vary. To add NEOWISE, open [Search → Comets…](../images/sky_atlas_comet_search.png), enter **C/2020 F3**, choose **Search JPL**, select the result and click **Add & track**. The saved orbit works offline.",
+            "Sky Atlas includes seven major planets, nine minor planets, 25 planetary moons and five comets. The bundled [NASA/JPL orbital data](https://ssd.jpl.nasa.gov/horizons/) cover 2020–2040. Outside those years, the major planets have approximate positions. Minor planet, planetary moon and comet positions are unavailable. Verify event times separately before observing."
+          ],
+          "links": [
+            {
+              "id": "time",
+              "label": "Try another time"
+            },
+            {
+              "id": "search-open",
+              "label": "Find another planet"
             }
           ]
         }

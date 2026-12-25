@@ -1,5 +1,6 @@
 """Local storage policy shared by the Research Network panel and worker."""
 from dataclasses import dataclass
+import errno
 import os
 from pathlib import Path
 import re
@@ -8,6 +9,7 @@ import stat
 import sys
 
 GB = 1_000_000_000
+INCOMPLETE = ".cast-incomplete"
 if getattr(sys, "frozen", False):
     # Update installs replace the application directory. Evidence belongs to the member.
     RESULTS = Path(os.getenv("LOCALAPPDATA") or Path.home() / "Library" / "Application Support") / "CitizenAstronomy" / "Research"
@@ -15,10 +17,42 @@ else:
     RESULTS = Path(__file__).resolve().parents[2] / "discovery_results" / "private_worker"
 
 
+def is_disk_full(error):
+    """A write can exhaust space or a quota after a successful free-space check."""
+    return isinstance(error, OSError) and (
+        error.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC))
+        or getattr(error, "winerror", None) in (39, 112)  # HANDLE_DISK_FULL, DISK_FULL
+    )
+
+
 def is_link(info):
     # Junctions and other Windows reparse points must also be treated as links.
     return stat.S_ISLNK(info.st_mode) or bool(
         getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+class PendingCleanup(InterruptedError):
+    pass
+
+
+def prepare_results(destination, scratch):
+    """Mark only a new desktop worker's output as disposable until evidence is saved."""
+    try:
+        destination.mkdir(mode=0o700)
+    except FileExistsError:
+        if is_link(destination.lstat()) or not destination.is_dir():
+            raise OSError("Invalid results directory")
+        # Never assume ownership of earlier results. Do not reuse a directory
+        # still subject to an interrupted job's cleanup.
+        if (destination / INCOMPLETE).exists():
+            raise PendingCleanup
+        return
+    if scratch:
+        match = re.fullmatch(r"cast-research-([a-f0-9]{32})", Path(scratch).name)
+        if match:
+            marker = destination / INCOMPLETE
+            marker.write_text(match[1], encoding="ascii")
+            return marker
 
 
 def results_size(folder=RESULTS):

@@ -4,9 +4,9 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>Citizen Astronomy (CAst) · Tutorials and downloads</title>
-    <meta name="description" content="Measure a star, track a comet or explore a black hole in Citizen Astronomy. Get the free desktop app, example images and illustrated tutorials.">
+    <meta name="description" content="Analyze your own images or help search for asteroids and exoplanets with the CAst Research Network. Get the free app, illustrated tutorials and optional AI Assistant.">
     <link rel="stylesheet" href="https://www.ogetay.com/assets/home.css?v=39">
-    <link rel="stylesheet" href="assets/intro.css?v=observations-2">
+    <link rel="stylesheet" href="assets/intro.css?v=network-1">
     <script defer src="assets/intro.js?v=observations-2"></script>
 </head>
 <body>
@@ -54,7 +54,7 @@
                 <a class="primary" href="tutorials/index.html">Browse tutorials <span aria-hidden="true">→</span></a>
                 <a class="secondary" href="#install">Download CAst <span aria-hidden="true">↓</span></a>
             </div>
-            <p class="hint">No telescope? <a href="tutorials/index.html#datasets">Try sample images</a> or run a simulation.</p>
+            <p class="hint">No telescope? <a href="#research-network">Join the Research Network</a> or <a href="tutorials/index.html#datasets">try sample images</a>.</p>
         </div>
         <figure id="simulations">
             <div class="screen">
@@ -69,6 +69,42 @@
             </figcaption>
             <noscript><a href="tutorials/index.html#simulations">All simulation tutorials →</a></noscript>
         </figure>
+    </section>
+
+    <section class="home-tools" aria-label="Tools on the CAst Home screen">
+        <article id="research-network" aria-labelledby="network-title">
+            <svg viewBox="0 0 112 100" fill="none" aria-hidden="true">
+                <defs>
+                    <radialGradient id="planet" cx="30%" cy="22%" r="78%">
+                        <stop stop-color="#a8f5e9"/><stop offset=".45" stop-color="#368c9c"/><stop offset="1" stop-color="#103049"/>
+                    </radialGradient>
+                </defs>
+                <g transform="rotate(-31 56 50)" stroke="currentColor">
+                    <ellipse cx="56" cy="50" rx="54" ry="30" opacity=".28"/>
+                    <ellipse cx="56" cy="50" rx="47" ry="19" opacity=".5"/>
+                    <ellipse cx="56" cy="50" rx="59" ry="10"/>
+                    <circle cx="56" cy="50" r="22" fill="url(#planet)" stroke="none"/>
+                    <path d="M34 59.3Q56 60.7 78 59.3"/>
+                    <g fill="currentColor"><circle cx="10" cy="56.3" r="3"/><circle cx="99" cy="42.2" r="2"/><circle cx="79" cy="23" r="2"/></g>
+                </g>
+            </svg>
+            <h2 id="network-title">Research Network</h2>
+            <p>Let your computer search ZTF images for asteroids or NASA’s TESS data for signs of exoplanets. Register in CAst. Once approved, choose a campaign, set your computer’s workload and track your research credits.</p>
+            <a href="tutorials/research-network.html">Run your first batch <span aria-hidden="true">→</span></a>
+        </article>
+        <article id="ai-assistant" aria-labelledby="assistant-title">
+            <svg viewBox="0 0 112 100" fill="none" stroke="currentColor" stroke-linejoin="round" aria-hidden="true">
+                <path d="M36 44h50q12 0 12 12v12q0 10-10 10h-3v12L69 78H36q-10 0-10-10V54q0-10 10-10Z" fill="#142e44" stroke-opacity=".38"/>
+                <path d="M21 20h48q12 0 12 12v17q0 12-12 12H42L23 75V61h-2Q9 61 9 49V32q0-12 12-12Z" fill="#174353" stroke-width="1.5"/>
+                <g fill="currentColor" stroke="none">
+                    <circle cx="30" cy="41" r="3"/><circle cx="45" cy="41" r="3"/><circle cx="60" cy="41" r="3"/>
+                    <path d="M85 4Q86 20 102 21Q86 22 85 38Q84 22 68 21Q84 20 85 4Z"/>
+                </g>
+            </svg>
+            <h2 id="assistant-title">AI Assistant</h2>
+            <p>“How do I choose comparison stars?” Ask in the sidebar while you work. The optional assistant searches CAst’s guides and explains each step. Bring your own API key if your provider requires one. Usage fees may apply.</p>
+            <a href="tutorials/ai-assistant.html">Set up the assistant <span aria-hidden="true">→</span></a>
+        </article>
     </section>
 
     <section id="modes" aria-labelledby="observing-title">
@@ -202,6 +238,11 @@
                 <summary>Install or update on macOS</summary>
                 <p>Requires Apple silicon (M1 or newer). Unzip the download and drag <strong>Citizen Astronomy.app</strong> into Applications. To update, replace the app with the new copy.</p>
                 <p>The beta is unsigned and unnotarized. On first launch, right-click the app and choose <strong>Open</strong>, then <strong>Open</strong> again. On macOS 15 or later, use <strong>System Settings → Privacy &amp; Security → Open Anyway</strong> if you trust the download.</p>
+            </details>
+            <details>
+                <summary>Do I need an AI API key?</summary>
+                <p>You can use CAst and contribute to the <a href="#research-network">Research Network</a> without an AI key. The <a href="#ai-assistant">AI Assistant</a> is optional. To use it, open <strong>Settings → AI Assistant</strong> and enter your own key if your provider requires one.</p>
+                <p>Your provider receives your messages and any file paths, image header values or results the assistant looks up. CAst keeps image pixels on your computer. Review <strong>What is sent</strong> before saving your settings.</p>
             </details>
             <details id="start">
                 <summary>What do I need to get started?</summary>

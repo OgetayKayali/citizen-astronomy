@@ -264,8 +264,10 @@ from photometry_app.core.snr_binning import *
 from photometry_app.core.solar_system import *
 from photometry_app.core.synthetic_tracking import *
 from photometry_app.core.transient import *
+from photometry_app.core.transient_export import export_transient_curves
 from photometry_app.core.wcs import *
 from photometry_app.ui.dialogs import *
+from photometry_app.ui.flow_layout import WrappingToolbarLayout
 from photometry_app.ui.gl_runtime import configure_pyopengl, gl_debug_errors_enabled
 from photometry_app.assistant.app_tools import app_tools
 from photometry_app.assistant.deck_tools import deck_tools
@@ -343,6 +345,14 @@ from photometry_app.core.sky_atlas_planner import plan_tonight_targets
 from photometry_app.ui.sky_atlas_object_filter_panel import SkyAtlasObjectFilterPanel
 from photometry_app.ui.sky_atlas_planner_panel import SkyAtlasPlannerPanel
 from photometry_app.ui.sky_atlas_object_card import ObjectCardScroll, ObjectNightPanel, category_color, object_names
+from photometry_app.core.sky_atlas_bodies import BODIES, atlas_body, comet_body, search_bodies
+from photometry_app.core.sky_atlas_comets import installed_comets
+from photometry_app.core.sky_atlas_frames import horizon_matrix
+from photometry_app.ui.sky_atlas_body_sampler import BodySampler
+from photometry_app.ui.sky_atlas_planet_card import PlanetCard
+from photometry_app.ui.sky_atlas_planets import (
+    ProjectedBody, draw_bodies, minimum_field_width, pick_body, project_bodies, system_width,
+)
 from photometry_app.ui.sky_atlas_landscape import HorizonLandscape, terrain_covers
 from photometry_app.ui.sky_atlas_deep_sky_images import (
     DEEP_SKY_IMAGES,
@@ -389,6 +399,8 @@ from photometry_app.ui.sky_view_star_renderer import (
     star_fov_size_scale,
 )
 from photometry_app.ui.transient_label_dialog import TRANSIENT_QUICK_LABEL_OPTIONS, TransientQuickLabelDialog
+from photometry_app.ui.transient_curve import TransientCurvePanel
+from photometry_app.ui.transient_difference import TransientDifferencePanel
 from photometry_app.ui.workers import *
 from photometry_app.ui.processing_views import MeasurementViewFilter, SourceIndex, file_result_rows, filtered_curves, measurement_order_key, source_statistics
 from photometry_app.ui.scan_comps_dialog import ScanCompsDialog, ScanCompsDialogResult
@@ -869,7 +881,7 @@ _IMAGE_BLINK_INTERVAL_MS = 350
 _MODE_TOOLBAR_BUTTON_HEIGHT = 46
 _MODE_TOOLBAR_BUTTON_RADIUS_PX = 4
 _IMAGE_FRAME_SELECTOR_CLOSED_WIDTH = 156
-_TRANSIENT_BLINK_INTERVAL_OPTIONS_MS = (100, 180, 350, 700)
+_TRANSIENT_BLINK_INTERVAL_OPTIONS_MS = (100, 180, 350, 500, 700)
 _TRANSIENT_BLINK_INTERVAL_MS = 350
 _SKY_EXPLORER_STROKE_COLOR_COLUMN = 0
 _SKY_EXPLORER_FILL_COLOR_COLUMN = 1
@@ -2106,6 +2118,7 @@ class _SkyViewRenderScene:
     terrain_skylight: TerrainSkylight | None = None
     moon_state: MoonState | None = None
     moonlight: Moonlight = Moonlight()
+    planet_draws: tuple[ProjectedBody, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -4267,6 +4280,7 @@ class _QPainterSkyViewRenderer:
             draw_star_sprites=draw_star_sprites,
             ground_geometry=None,
             all_visible_objects=scene.visible_objects,
+            planet_draws=scene.planet_draws,
         )
 
     def draw_atmosphere_ground(self, painter: QPainter, scene: _SkyViewRenderScene) -> None:
@@ -4760,6 +4774,14 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         self._gl_functions: QOpenGLFunctions_2_0 | None = None
 
         self._selected_object: SkyAtlasObject | None = None
+        self._comets = installed_comets()
+        self._planet_sampler = BodySampler(self, comets=self._comets)
+        self._planet_sampler.ready.connect(self._planet_window_ready)
+        self._planet_states = {}
+        self._planet_draws = ()
+        self._planet_zoom_floor = None
+        self._planet_center_pending = False
+        self._planet_track_pending = False
         self._tracking_selected = False
         self._tracking_slewing = False
         self._selection_crosshair_drawn = False
@@ -5070,6 +5092,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         self._fov_animation_timer.timeout.connect(self._advance_fov_animation)
 
         self._appearance_animation_timer = QTimer(self)
+        self._appearance_animation_timer.setTimerType(Qt.TimerType.PreciseTimer)
 
         self._appearance_animation_timer.setInterval(90)
 
@@ -5851,6 +5874,63 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         return self._selected_object
 
+    def _planet_centered(self, ra, dec, width):
+        if width > self._SKY_VIEW_MIN_FIELD_WIDTH_DEG:
+            return False
+        for state in self._planet_states.values():
+            if state.body.parent_id is None and abs(dec - state.dec_deg) < .35:
+                dra = ((ra - state.ra_deg + 180) % 360 - 180) * math.cos(math.radians(dec))
+                if math.hypot(dra, dec - state.dec_deg) < .35 and self._is_object_enabled_by_filter(state.as_object()):
+                    return True
+        return False
+
+    def _sync_planet_states(self, *, include_moons=False):
+        body = atlas_body(self._selected_object)
+        if not (self.isVisible() or body or include_moons):
+            self._planet_states = {}
+            return
+        site = self._observer_latitude_deg, self._observer_longitude_deg, self._observer_elevation_m
+        self._planet_states = self._planet_sampler.states(
+            self._observation_time_utc, site,
+            self._sky_view_simulation_time_rate if self._sky_view_simulation_playing else 0.,
+            moons=include_moons or body is not None or self._field_width_deg < 10.,
+        )
+        if body:
+            state = self._planet_states.get(body.id)
+            self._selected_object = state.as_object() if state else body.as_object()
+            if state is None and not self._planet_sampler.pending:
+                self.set_tracking_selected(False)
+            if state and self._planet_track_pending:
+                self.set_tracking_selected(True)
+            elif state and self._planet_center_pending:
+                self._planet_center_pending = False
+                self.center_on_object(self._selected_object)
+        hovered = atlas_body(self._hovered_object)
+        if hovered:
+            state = self._planet_states.get(hovered.id)
+            self._hovered_object = state.as_object() if state else None
+
+    def _planet_window_ready(self):
+        self._sync_planet_states()
+        if atlas_body(self._selected_object):
+            if self._tracking_selected:
+                self._refresh_equatorial_center_from_camera()
+            # Satellite availability can change without moving the selected planet.
+            self._emit_info_for_object(self._selected_object, force=True)
+        self.update()
+
+    def frame_planet_system(self):
+        body = atlas_body(self._selected_object)
+        if not body:
+            return
+        framing = system_width(self._planet_states, body, self._view_rect())
+        if framing is None:
+            return
+        primary, width = framing
+        if primary.body != body:
+            self.set_selected_object(primary.as_object())
+        self._set_camera_target(primary.ra_deg, primary.dec_deg, width, animate=True)
+
     @staticmethod
     def _is_moon_sky_object(sky_object: SkyAtlasObject | None) -> bool:
 
@@ -5908,6 +5988,13 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         return self._minimum_field_width_deg_for_state(self._center_ra_deg, self._center_dec_deg, self._field_width_deg)
 
     def _minimum_field_width_deg_for_state(self, center_ra_deg: float, center_dec_deg: float, field_width_deg: float) -> float:
+        body = atlas_body(self._selected_object)
+        if body:
+            return minimum_field_width(body)
+        if self._planet_zoom_floor is not None:
+            return self._planet_zoom_floor
+        if self._planet_centered(center_ra_deg, center_dec_deg, field_width_deg):
+            return minimum_field_width(None)
 
         moon_focus_active = self._is_moon_focus_requested_for_state(
             center_ra_deg,
@@ -5925,6 +6012,12 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         return self._SKY_VIEW_MIN_FIELD_WIDTH_DEG
 
     def _update_moon_focus_zoom_latch(self, center_ra_deg: float, center_dec_deg: float, field_width_deg: float) -> None:
+        if field_width_deg >= self._SKY_VIEW_MIN_FIELD_WIDTH_DEG:
+            self._planet_zoom_floor = None
+        elif body := atlas_body(self._selected_object):
+            self._planet_zoom_floor = minimum_field_width(body)
+        elif self._planet_zoom_floor is None and self._planet_centered(center_ra_deg, center_dec_deg, field_width_deg):
+            self._planet_zoom_floor = minimum_field_width(None)
 
         if self._is_moon_focus_requested_for_state(center_ra_deg, center_dec_deg, field_width_deg) and field_width_deg < self._SKY_VIEW_MIN_FIELD_WIDTH_DEG:
 
@@ -6691,12 +6784,22 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         return resolved_visibility_alpha * max(0.0, alpha_scale), max(0.38, size_scale)
 
     def set_selected_object(self, sky_object: SkyAtlasObject | None, *, center: bool = False) -> None:
-
-        if sky_object != self._selected_object:
+        body = atlas_body(sky_object)
+        self._planet_center_pending = False
+        self._planet_track_pending = False
+        if sky_object != self._selected_object and (body is None or body != atlas_body(self._selected_object)):
             self.set_tracking_selected(False)
+        if body:
+            self._sync_planet_states(include_moons=True)
+            state = self._planet_states.get(body.id)
+            sky_object = state.as_object() if state else body.as_object()
+            self._planet_center_pending = center and state is None
+            center = center and state is not None
+        elif sky_object is not None:
+            self._planet_zoom_floor = None
         self._selected_object = sky_object
 
-        if sky_object is None or sky_object.catalog != "Solar System" or sky_object.name != "Sun":
+        if body is None and (sky_object is None or sky_object.catalog != "Solar System" or sky_object.name != "Sun"):
             self._install_drawn_catalog()
 
         if sky_object is not None and not self._is_moon_sky_object(sky_object):
@@ -6716,6 +6819,9 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             self.update()
 
     def center_on_object(self, sky_object: SkyAtlasObject) -> None:
+        if atlas_body(sky_object) and not math.isfinite(sky_object.ra_deg):
+            self.set_selected_object(sky_object, center=True)
+            return
 
         if sky_object != self._selected_object:
             self.set_tracking_selected(False)
@@ -6753,6 +6859,8 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         return bool(self._tracking_selected) and self._selected_object is not None
 
     def _tracking_target_direction(self, selected: SkyAtlasObject) -> tuple[float, float, float]:
+        if atlas_body(selected) and not math.isfinite(selected.ra_deg):
+            return self._camera_forward
         if self._is_moon_sky_object(selected):
             moon = self._sample_render_moon(self._view_rect())
             if moon is None:
@@ -6767,7 +6875,13 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
     def set_tracking_selected(self, enabled: bool) -> None:
         selected = self._selected_object
-        enabled = enabled and selected is not None
+        # A cold search can resolve the identity before its coordinates arrive.
+        # Keep the request only until the sample arrives or the user moves on.
+        self._planet_track_pending = bool(
+            enabled and atlas_body(selected) and not math.isfinite(selected.ra_deg)
+            and self._planet_sampler.pending
+        )
+        enabled = enabled and selected is not None and math.isfinite(selected.ra_deg)
         if self._tracking_selected == enabled:
             return
         self._tracking_selected = enabled
@@ -6783,6 +6897,8 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             self.update()
             return
 
+        if atlas_body(selected):
+            self._sync_horizon_transform_matrices(center=self._equatorial_to_horizon_vector(selected.ra_deg, selected.dec_deg))
         direction = self._tracking_target_direction(selected)
         zoom_target = self._target_field_width_deg if self._camera_animation_timer.isActive() else self._field_width_deg
         target_forward, target_up, target_right = self._reorthonormalized_camera_basis(
@@ -6790,10 +6906,12 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             self._camera_up_for_forward(direction),
         )
         angular_delta_deg = math.degrees(self._vector_angle(self._camera_forward, target_forward))
-        settle_eps = min(0.01, max(1.0e-4, self._field_width_deg * 0.0008))
+        settle_eps = self._camera_settle_tolerance_deg()
 
         if self.isVisible() and self.isValid() and angular_delta_deg > settle_eps:
             self._tracking_slewing = True
+            self._tracking_slew_origin = self._camera_forward
+            self._tracking_slew_started = perf_counter()
             target_ra_deg, target_dec_deg = self._vector_to_equatorial(self._horizon_to_equatorial_vector(target_forward))
             self._target_center_ra_deg = target_ra_deg
             self._target_center_dec_deg = target_dec_deg
@@ -6938,6 +7056,15 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             self.update()
 
     def _aim_tracking_camera(self, direction: tuple[float, float, float]) -> None:
+        if self._tracking_slewing:
+            # Ease from a fixed origin to the *current* line of sight. Easing
+            # from the previous frame instead leaves a speed-dependent error
+            # that can exceed the settle tolerance indefinitely at high zoom.
+            progress = max(0., (perf_counter() - self._tracking_slew_started) / .65)
+            if progress < 1.:
+                direction = self._slerp_unit_vectors(self._tracking_slew_origin, direction, 1 - (1 - progress)**5)
+            else:
+                self._tracking_slewing = False
         # Update both ends of an in-flight wheel zoom without changing its destination FOV.
         zoom_target = self._target_field_width_deg
         self._set_camera_orientation_state(direction, self._camera_up_for_forward(direction), self._field_width_deg)
@@ -7148,6 +7275,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         self._clear_rendered_ground_layer_cache()
 
         self._sync_horizon_transform_matrices()
+        self._sync_planet_states()
 
         self._refresh_equatorial_center_from_camera()
 
@@ -7166,6 +7294,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         self._clear_rendered_ground_layer_cache()
 
         self._sync_horizon_transform_matrices()
+        self._sync_planet_states()
 
         self._refresh_equatorial_center_from_camera()
 
@@ -7197,6 +7326,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         benchmark_stage_token = benchmark_recorder.start_section("time_simulation.coordinate_sync") if benchmark_recorder is not None else None
         self._sync_horizon_transform_matrices()
+        self._sync_planet_states()
 
         self._refresh_equatorial_center_from_camera()
 
@@ -7557,7 +7687,31 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         self._milky_way_projection_grid_cache_value = None
 
+    def _reset_planet_sampler(self) -> None:
+        self._planet_sampler.shutdown()
+        self._planet_sampler.deleteLater()
+        self._planet_sampler = BodySampler(self, comets=self._comets)
+        self._planet_sampler.ready.connect(self._planet_window_ready)
+        self._planet_states = {}
+        self._planet_draws = ()
+
+    def reload_comets(self) -> None:
+        self._comets = installed_comets()
+        selected = atlas_body(self._selected_object)
+        self._reset_planet_sampler()
+        if selected and selected.comet:
+            updated = next((c for c in self._comets if c.spkid == selected.id), None)
+            tracking = self._tracking_selected or self._planet_track_pending
+            self.set_selected_object(comet_body(updated).as_object() if updated else None)
+            if updated and tracking:
+                self.set_tracking_selected(True)
+        if self._hovered_object and self._hovered_object.comet:
+            self._hovered_object = None
+        self._sync_planet_states()
+        self.update()
+
     def purge_runtime_caches(self) -> None:
+        self._reset_planet_sampler()
 
         self._clear_milky_way_projected_caches()
 
@@ -8718,21 +8872,26 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             return
 
         self._refresh_cached_star_field()
-        # Avoid animation-driven redraws while the camera is moving; these made
-        # faint stars look like they were blinking or popping during drags.
-        if self._sky_view_interaction_state() != "stable":
+        # Drag and camera animation already supply frames. After the wheel
+        # stops, terrain caching can still be deferred for another 120 ms.
+        interaction = self._sky_view_interaction_state()
+        if interaction in ("drag", "camera-animation"):
 
             return
 
-        animate_selection = (not self._sky_view_simulation_playing and self._selected_object is not None
-                             and self._selection_crosshair_drawn)
-        if not animate_selection and self._effective_star_twinkle_amount() <= 1.0e-6:
+        if not self._animate_selection_while_paused() and (
+                interaction != "stable" or self._effective_star_twinkle_amount() <= 1.0e-6):
 
             return
 
         self.update()
 
+    def _animate_selection_while_paused(self) -> bool:
+        return (not self._sky_view_simulation_playing and self._selected_object is not None
+                and self._selection_crosshair_drawn)
+
     def showEvent(self, event) -> None:  # type: ignore[override]
+        self._sync_planet_states()
 
         self._appearance_animation_timer.start()
 
@@ -8753,6 +8912,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        self._planet_sampler.shutdown()
 
         self._appearance_animation_timer.stop()
 
@@ -8897,6 +9057,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         if self._milky_way_render_mode == "full":
             opacity *= self._smoothstep(max(0.0, min(1.0, (self._field_width_deg - 5.0) / 30.0)))
         return _SkyViewRenderScene(
+            planet_draws=project_bodies(self, rect, moon_state),
             viewport_rect=rect,
             device_pixel_ratio=self._projected_grid_device_pixel_ratio_key(),
             camera_forward=self._camera_forward,
@@ -8952,6 +9113,11 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         self._field_paint_idle.clear()
         try:
             self._paint_sky_frame()
+            # Playback already schedules frames every 16 ms. While paused,
+            # keep that cadence only for a visible, rotating selection.
+            interval = 16 if self._animate_selection_while_paused() else 90
+            if self._appearance_animation_timer.interval() != interval:
+                self._appearance_animation_timer.setInterval(interval)
         finally:
             self._field_paint_idle.set()
 
@@ -9015,16 +9181,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         moon_state = self._sample_render_moon(inner_rect)
         if self._tracking_selected and self._is_moon_sky_object(self._selected_object) and moon_state is not None:
             moon_direction = self._horizon_vector_from_az_alt(moon_state.azimuth_deg, moon_state.altitude_deg)
-            if self._tracking_slewing:
-                target_fwd, target_up, target_right = self._reorthonormalized_camera_basis(
-                    moon_direction,
-                    self._camera_up_for_forward(moon_direction),
-                )
-                self._target_camera_forward = target_fwd
-                self._target_camera_up = target_up
-                self._target_camera_right = target_right
-            else:
-                self._aim_tracking_camera(moon_direction)
+            self._aim_tracking_camera(moon_direction)
         if benchmark_recorder is not None:
             benchmark_recorder.stop_section(moon_token, metadata={"state_ready": moon_state is not None})
         self._moonlight = lunar_illumination(moon_state, self._sunlight.solar, self._bortle_class, self._atmosphere_enabled)
@@ -9547,7 +9704,10 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
             self._camera_drag_right = normalized_right
 
+        previous_width = self._field_width_deg
         self._field_width_deg = self._clamp_field_width_deg(field_width_deg, resolved_center_ra_deg, resolved_center_dec_deg)
+        if previous_width >= 10. > self._field_width_deg and self.isVisible():
+            self._sync_planet_states()
 
         self._update_moon_focus_zoom_latch(resolved_center_ra_deg, resolved_center_dec_deg, self._field_width_deg)
 
@@ -9589,6 +9749,12 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         resolved_center_dec_deg = max(-90.0, min(90.0, float(center_dec_deg)))
 
         resolved_field_width_deg = self._clamp_field_width_deg(field_width_deg, resolved_center_ra_deg, resolved_center_dec_deg)
+        # A paused Go To can cross the entire sky without advancing the clock.
+        # Apply the same local aberration rotation to the destination and stars.
+        if atlas_body(self._selected_object):
+            self._sync_horizon_transform_matrices(
+                center=self._equatorial_to_horizon_vector(resolved_center_ra_deg, resolved_center_dec_deg)
+            )
 
         resolved_forward = self._equatorial_to_horizon_vector(resolved_center_ra_deg, resolved_center_dec_deg)
 
@@ -9670,6 +9836,11 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             )
         )
 
+    def _camera_settle_tolerance_deg(self) -> float:
+        # A fixed lower limit of 0.0001° spans a fifth of the closest
+        # minor-planet view. Keep the final correction within half a pixel.
+        return min(.01, .5 * self._field_width_deg / max(1., self._view_rect().width()))
+
     def _advance_camera_animation(self) -> None:
 
         now = perf_counter()
@@ -9678,26 +9849,21 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         self._camera_animation_last_wall_time = now
 
         if self._tracking_selected and self._tracking_slewing and self._selected_object is not None:
-            live_dir = self._tracking_target_direction(self._selected_object)
-            target_fwd, target_up, target_right = self._reorthonormalized_camera_basis(
-                live_dir,
-                self._camera_up_for_forward(live_dir),
-            )
-            self._target_camera_forward = target_fwd
-            self._target_camera_up = target_up
-            self._target_camera_right = target_right
+            self._aim_tracking_camera(self._tracking_target_direction(self._selected_object))
+            if self._tracking_slewing and self._field_width_deg == self._target_field_width_deg:
+                self.update()
+                return
 
         angular_delta_deg = math.degrees(self._vector_angle(self._camera_forward, self._target_camera_forward))
 
         field_width_delta_deg = self._target_field_width_deg - self._field_width_deg
 
-        # Scale settle tolerance with FOV so deep-zoom slews land sub-pixel cleanly without a final snap.
-        angle_eps = min(0.01, max(1.0e-4, self._field_width_deg * 0.0008))
-        fov_eps = min(0.01, max(1.0e-4, self._field_width_deg * 0.0008))
+        settle_eps = self._camera_settle_tolerance_deg()
 
         if (
-            angular_delta_deg <= angle_eps
-            and abs(field_width_delta_deg) <= fov_eps
+            not self._tracking_slewing
+            and angular_delta_deg <= settle_eps
+            and abs(field_width_delta_deg) <= settle_eps
         ):
 
             self._tracking_slewing = False
@@ -9743,7 +9909,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
     def _apply_drag_rotation(self, delta_x: float, delta_y: float, rect: QRectF) -> None:
 
-        if self._tracking_selected and (delta_x or delta_y):
+        if (self._tracking_selected or self._planet_track_pending) and (delta_x or delta_y):
             self.set_tracking_selected(False)
             self._drag_has_moved = True
         width = max(1.0, rect.width())
@@ -11439,7 +11605,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
                                 visible_objects.append(visible_object)
                                 appended_visible_count += 1
 
-        if selected is not None and not selected_included:
+        if selected is not None and not selected_included and not atlas_body(selected):
             selected_horizon_vector = self._vector_normalize(
                 self._equatorial_to_horizon_vector(selected.ra_deg, selected.dec_deg)
             )
@@ -11682,7 +11848,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         scan_projection_seconds = perf_counter() - scan_projection_start if collect_detail_enabled else 0.0
 
-        if self._selected_object is not None and not selected_included:
+        if self._selected_object is not None and not selected_included and not atlas_body(self._selected_object):
 
             selected_object_fallback_count = 1
 
@@ -11792,7 +11958,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             round(float(frame_state.object_visible_magnitude_limit) * 50.0),
             int(frame_state.visible_star_budget),
             bool(self._show_ground),
-            id(self._selected_object),
+            id(atlas_body(self._selected_object) or self._selected_object),
             self._static_gpu_star_projection_active(),
             int(self._enabled_object_subtypes_mask),
             bool(self._imaged_only_filter),
@@ -12561,6 +12727,7 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         draw_star_sprites: bool,
         ground_geometry: _SkyGroundViewportGeometry | None,
         all_visible_objects: Sequence[_SkyVisibleObject] | None = None,
+        planet_draws: tuple[ProjectedBody, ...] = (),
     ) -> None:
 
         timing_enabled = self._sky_view_timing_window is not None
@@ -12588,14 +12755,15 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         interaction_busy = self._sky_view_interaction_state() != "stable"
 
         label_cache_key = None if interaction_busy else (
+            tuple((p.state.body.id, round(p.x, 1), round(p.y, 1), p.label) for p in planet_draws),
             self._grid_annotation_bounds,
             round(float(self._center_ra_deg), 4),
             round(float(self._center_dec_deg), 4),
             round(float(self._field_width_deg), 4),
             round(float(rect.width()), 1),
             round(float(rect.height()), 1),
-            id(self._selected_object) if self._selected_object is not None else 0,
-            id(self._hovered_object) if self._hovered_object is not None else 0,
+            id(atlas_body(self._selected_object) or self._selected_object),
+            id(atlas_body(self._hovered_object) or self._hovered_object),
             int(self._enabled_object_subtypes_mask),
             bool(self._imaged_only_filter),
             len(rich_objects),
@@ -12835,6 +13003,18 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
                     (perf_counter() - object_start) - star_overlay_seconds - label_candidate_call_seconds,
                 )
 
+        self._planet_draws = planet_draws
+        if planet_draws:
+            draw_bodies(painter, planet_draws, self.devicePixelRatioF())
+            for item in planet_draws:
+                radius = max(4., item.extent)
+                if item.obj == selected:
+                    selection_geometry = (item.x, item.y, radius)
+                if not reuse_cached_labels:
+                    object_label_avoid_bounds[item.obj] = QRectF(item.x-radius, item.y-radius, 2*radius, 2*radius)
+                    if item.label and (item.enabled or not self._clean_field_capture_active):
+                        add_label(item.obj, item.obj.magnitude if item.obj.magnitude is not None else 8.,
+                                  radius, item.x, item.y, False)
         if selection_geometry is not None:
             self._draw_selection_crosshair(painter, *selection_geometry)
 
@@ -23911,30 +24091,36 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         self._last_visible_reproject_key = reproject_key
         return visible_objects
 
-    def _sync_horizon_transform_matrices(self) -> None:
+    def _sync_horizon_transform_matrices(self, *, center=None) -> None:
 
         local_sidereal_time_deg = self._local_sidereal_time_deg(self._observation_time_utc, self._observer_longitude_deg)
 
         sync_key = (
+            self._observation_time_utc.date(),
             round(float(local_sidereal_time_deg), 8),
             round(float(self._observer_latitude_deg), 4),
             round(float(self._observer_longitude_deg), 4),
         )
 
-        if sync_key == self._horizon_matrix_sync_key:
+        if center is None and sync_key == self._horizon_matrix_sync_key:
 
             return
 
         self._horizon_matrix_sync_key = sync_key
 
-        self._equatorial_to_horizon_matrix = self._build_equatorial_to_horizon_matrix_for_lst(local_sidereal_time_deg)
+        self._equatorial_to_horizon_matrix = self._build_equatorial_to_horizon_matrix(center)
 
         self._horizon_to_equatorial_matrix = self._matrix_transpose(self._equatorial_to_horizon_matrix)
 
         self._update_solar_position()
 
     def _update_solar_position(self) -> None:
-        self._sun = solar_position(self._observation_time_utc, self._equatorial_to_horizon_matrix)
+        # The solar model supplies equatorial coordinates of date. Catalog
+        # directions instead use the date-dependent inertial rotation.
+        lst = self._local_sidereal_time_deg(self._observation_time_utc, self._observer_longitude_deg)
+        sun = solar_position(self._observation_time_utc, self._build_equatorial_to_horizon_matrix_for_lst(lst))
+        ra, dec = self._vector_to_equatorial(self._horizon_to_equatorial_vector(sun.direction))
+        self._sun = replace(sun, ra=ra, dec=dec)
         self._update_sunlight()
         selected = self._selected_object
         if selected is not None and selected.catalog == "Solar System" and selected.name == "Sun":
@@ -23953,18 +24139,8 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         selected = self._selected_object
         if self._tracking_selected and selected is not None and not self._is_moon_sky_object(selected):
-            direction = self._tracking_target_direction(selected)
-            if self._tracking_slewing:
-                target_fwd, target_up, target_right = self._reorthonormalized_camera_basis(
-                    direction,
-                    self._camera_up_for_forward(direction),
-                )
-                self._target_camera_forward = target_fwd
-                self._target_camera_up = target_up
-                self._target_camera_right = target_right
-            else:
-                self._aim_tracking_camera(direction)
-                return
+            self._aim_tracking_camera(self._tracking_target_direction(selected))
+            return
         equatorial_vector = self._horizon_to_equatorial_vector(self._camera_forward)
 
         self._center_ra_deg, self._center_dec_deg = self._vector_to_equatorial(equatorial_vector)
@@ -23989,11 +24165,10 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         return self._matrix_vector_multiply(self._horizon_to_equatorial_matrix, self._vector_normalize(horizon_vector))
 
-    def _build_equatorial_to_horizon_matrix(self) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]:
-
-        local_sidereal_time_deg = self._local_sidereal_time_deg(self._observation_time_utc, self._observer_longitude_deg)
-
-        return self._build_equatorial_to_horizon_matrix_for_lst(local_sidereal_time_deg)
+    def _build_equatorial_to_horizon_matrix(self, center=None) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]:
+        matrix = horizon_matrix(self._observation_time_utc, self._observer_latitude_deg,
+                                self._observer_longitude_deg, center=getattr(self, "_camera_forward", None) if center is None else center)
+        return tuple(map(tuple, matrix.tolist()))
 
     def _build_equatorial_to_horizon_matrix_for_lst(
         self,
@@ -24106,7 +24281,8 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
     @classmethod
     def _vector_angle(cls, lhs: tuple[float, float, float], rhs: tuple[float, float, float]) -> float:
 
-        return math.acos(max(-1.0, min(1.0, cls._vector_dot(cls._vector_normalize(lhs), cls._vector_normalize(rhs)))))
+        # atan2 retains sub-arcsecond differences when the dot product rounds to 1.
+        return math.atan2(math.hypot(*cls._vector_cross(lhs, rhs)), cls._vector_dot(lhs, rhs))
 
     def _camera_right_vector(
         self,
@@ -24499,8 +24675,8 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
     @staticmethod
     def _format_sky_view_footer_angle(value_deg: float) -> str:
-
-        return f"{float(value_deg):.1f}".rstrip("0").rstrip(".")
+        precision = 3 if abs(value_deg) < .2 else 2 if abs(value_deg) < .6 else 1
+        return f"{float(value_deg):.{precision}f}".rstrip("0").rstrip(".")
 
 
     def _sky_view_footer_segments(self, rect: QRectF) -> tuple[str, str, str, str, str]:
@@ -24520,7 +24696,8 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         return (
             location_label,
             self._observation_time_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
-            f"FOV {self._format_sky_view_footer_angle(self._field_width_deg)}°x{self._format_sky_view_footer_angle(field_height)}°",
+            (f"FOV {self._field_width_deg*3600:.1f}″x{field_height*3600:.1f}″" if self._field_width_deg < .01 else
+             f"FOV {self._format_sky_view_footer_angle(self._field_width_deg)}°x{self._format_sky_view_footer_angle(field_height)}°"),
             f"RA/Dec {self._center_ra_deg:z.2f}°/{self._center_dec_deg:z.2f}°",
             f"Alt/Az {center_altitude_deg:z.2f}°/{center_azimuth_deg:z.2f}°",
         )
@@ -24806,10 +24983,18 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         best_match: tuple[float, float, SkyAtlasObject] | None = None
 
         ray = self._screen_point_to_horizon_vector(QPointF(x, y), self._view_rect())
+        if self._show_ground and terrain_covers(ray):
+            return None
+        planet_hit = pick_body(self._planet_draws, x, y, exact=True)
+        if planet_hit is not None:
+            return planet_hit
         hit_angle = max(self._sun.radius, 3 * self._field_width_deg / max(1, self.width()))
         if (self._vector_dot(ray, self._sun.direction) >= math.cos(math.radians(hit_angle))
                 and not (self._show_ground and terrain_covers(ray))):
             return self.solar_object()
+        planet_hit = pick_body(self._planet_draws, x, y)
+        if planet_hit is not None:
+            return planet_hit
 
         if self._pending_hit_targets_dirty:
             self._materialize_pending_hit_targets()
@@ -25013,11 +25198,11 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
 
         return hit_candidates
 
-    def _emit_info_for_object(self, sky_object: SkyAtlasObject | None) -> None:
+    def _emit_info_for_object(self, sky_object: SkyAtlasObject | None, *, force: bool = False) -> None:
 
         text = "" if sky_object is None else self._object_info_text(sky_object)
 
-        if text == self._info_text and sky_object == self._info_object:
+        if not force and text == self._info_text and sky_object == self._info_object:
 
             return
 
@@ -25040,6 +25225,8 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
         self.update()
 
     def _object_info_text(self, sky_object: SkyAtlasObject) -> str:
+        if not math.isfinite(sky_object.ra_deg):
+            return f"{sky_object.name} · Position unavailable"
 
         magnitude = "-" if sky_object.magnitude is None else f"{sky_object.magnitude:.2f}"
 
@@ -31117,11 +31304,9 @@ class MainWindow(QMainWindow):
 
         self._analysis_section_label.hide()
 
-        self._measurement_filter_row = QHBoxLayout()
+        self._measurement_filter_row = WrappingToolbarLayout(spacing=6, vertical_spacing=6)
 
         self._measurement_filter_row.setContentsMargins(0, 0, 0, 0)
-
-        self._measurement_filter_row.setSpacing(6)
 
         self._measurement_filter_row.addWidget(self._ephemeris_button)
 
@@ -31139,6 +31324,10 @@ class MainWindow(QMainWindow):
         self._measurement_filter_group = QWidget()
 
         self._measurement_filter_group.setLayout(self._measurement_filter_row)
+
+        measurement_group_policy = QSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        measurement_group_policy.setHeightForWidth(True)
+        self._measurement_filter_group.setSizePolicy(measurement_group_policy)
 
 
 
@@ -31166,11 +31355,13 @@ class MainWindow(QMainWindow):
 
         self._detail_output.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.MinimumExpanding)
 
-        self._detail_output.setMinimumHeight(180)
+        self._detail_output.setMinimumHeight(100)
 
 
 
         self._light_curve_widget = LightCurvePlotWidget(self)
+
+        self._light_curve_widget.set_plot_minimum_height(120)
 
         self._light_curve_widget.pointSelected.connect(self._handle_light_curve_point_selected)
 
@@ -31191,6 +31382,8 @@ class MainWindow(QMainWindow):
         self._apply_startup_theme()
 
         self._image_view = AnnotatedImageView(self)
+
+        self._image_view.setMinimumHeight(200)
 
         self._image_view.imageWheelAdjusted.connect(self._handle_image_wheel)
 
@@ -31218,11 +31411,14 @@ class MainWindow(QMainWindow):
 
         results_tabs_corner_layout = QHBoxLayout()
 
-        results_tabs_corner_layout.setContentsMargins(0, 0, 0, 0)
+        results_tabs_corner_layout.setContentsMargins(4, 0, 0, 0)
 
         results_tabs_corner_layout.setSpacing(0)
 
-        results_tabs_corner_layout.addWidget(self._results_filter_button)
+        results_tabs_corner_layout.addWidget(
+            self._results_filter_button,
+            alignment=Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+        )
 
         results_tabs_corner_widget.setLayout(results_tabs_corner_layout)
 
@@ -31237,11 +31433,9 @@ class MainWindow(QMainWindow):
 
         self._results_tabs.currentChanged.connect(self._handle_results_tab_changed)
 
-        workspace_actions_row = QHBoxLayout()
+        workspace_actions_row = WrappingToolbarLayout(spacing=6, vertical_spacing=6)
 
         workspace_actions_row.setContentsMargins(12, 10, 12, 10)
-
-        workspace_actions_row.setSpacing(6)
 
         self._process_button.setMinimumWidth(96)
 
@@ -31252,6 +31446,8 @@ class MainWindow(QMainWindow):
         self._workspace_filter_label = QLabel("Filter:")
 
         workspace_actions_row.addWidget(self._workspace_filter_label)
+
+        workspace_actions_row.setKeepWithNext(self._workspace_filter_label, True)
 
         workspace_actions_row.addWidget(self._measurement_filter_combo)
         self._plot_view_combo = QComboBox()
@@ -31273,6 +31469,7 @@ class MainWindow(QMainWindow):
         )
         self._show_references_checkbox.toggled.connect(self._plot_selected_series)
         workspace_actions_row.addWidget(self._show_references_checkbox)
+        workspace_actions_row.setKeepWithNext(self._show_references_checkbox, True)
         self._show_checks_checkbox = QCheckBox("Show check")
         self._show_checks_checkbox.setChecked(True)
         self._show_checks_checkbox.setToolTip(
@@ -31290,6 +31487,10 @@ class MainWindow(QMainWindow):
         self._workspace_actions_group.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
 
         self._workspace_actions_group.setLayout(workspace_actions_row)
+
+        workspace_actions_policy = QSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        workspace_actions_policy.setHeightForWidth(True)
+        self._workspace_actions_group.setSizePolicy(workspace_actions_policy)
 
         self._differential_section_buttons_group = QWidget()
 
@@ -31309,11 +31510,17 @@ class MainWindow(QMainWindow):
 
         self._analysis_actions_group.setLayout(analysis_actions_layout)
 
-        differential_section_buttons_layout = QHBoxLayout()
+        analysis_actions_policy = QSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        analysis_actions_policy.setHeightForWidth(True)
+        self._analysis_actions_group.setSizePolicy(analysis_actions_policy)
+
+        differential_section_buttons_layout = WrappingToolbarLayout(
+            spacing=10,
+            vertical_spacing=8,
+            expand_wrapped_rows=True,
+        )
 
         differential_section_buttons_layout.setContentsMargins(0, 0, 0, 0)
-
-        differential_section_buttons_layout.setSpacing(10)
 
         differential_section_buttons_layout.addWidget(self._workspace_actions_group)
 
@@ -31322,6 +31529,10 @@ class MainWindow(QMainWindow):
         differential_section_buttons_layout.addWidget(self._analysis_actions_group)
 
         self._differential_section_buttons_group.setLayout(differential_section_buttons_layout)
+
+        section_buttons_policy = QSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        section_buttons_policy.setHeightForWidth(True)
+        self._differential_section_buttons_group.setSizePolicy(section_buttons_policy)
 
 
 
@@ -31355,7 +31566,9 @@ class MainWindow(QMainWindow):
 
         light_curve_layout.setSpacing(8)
 
-        self._light_curve_controls_layout = QHBoxLayout()
+        self._light_curve_controls_layout = WrappingToolbarLayout(spacing=6, vertical_spacing=6)
+
+        self._light_curve_controls_layout.setContentsMargins(0, 0, 0, 0)
 
         self._light_curve_controls_layout.addWidget(self._fit_guess_period_button)
 
@@ -31369,9 +31582,13 @@ class MainWindow(QMainWindow):
 
         self._light_curve_controls_layout.addWidget(self._fit_degree_label)
 
+        self._light_curve_controls_layout.setKeepWithNext(self._fit_degree_label, True)
+
         self._light_curve_controls_layout.addWidget(self._fit_degree_spin)
 
         self._light_curve_controls_layout.addWidget(self._fit_smoothing_label)
+
+        self._light_curve_controls_layout.setKeepWithNext(self._fit_smoothing_label, True)
 
         self._light_curve_controls_layout.addWidget(self._fit_smoothing_spin)
 
@@ -31384,7 +31601,7 @@ class MainWindow(QMainWindow):
         curve_layout = QVBoxLayout(self._curve_page)
         curve_layout.setContentsMargins(0, 0, 0, 0)
         curve_layout.addLayout(self._light_curve_controls_layout)
-        curve_layout.addWidget(self._light_curve_widget)
+        curve_layout.addWidget(self._light_curve_widget, stretch=1)
         from photometry_app.ui.transit_dialog import TransitPlotPanel
         self._transit_plot = TransitPlotPanel(self)
         self._plot_pages = QStackedWidget()
@@ -31428,11 +31645,9 @@ class MainWindow(QMainWindow):
 
         self._display_section_menu = self._create_differential_section_menu(self._display_section_label, self._display_controls_group)
 
-        image_controls_layout = QHBoxLayout()
+        image_controls_layout = WrappingToolbarLayout(spacing=6, vertical_spacing=6)
 
         image_controls_layout.setContentsMargins(0, 0, 0, 0)
-
-        image_controls_layout.setSpacing(6)
 
         image_controls_layout.addWidget(self._display_section_label)
 
@@ -31452,7 +31667,7 @@ class MainWindow(QMainWindow):
 
         image_layout.addLayout(image_controls_layout)
 
-        image_layout.addWidget(self._image_view)
+        image_layout.addWidget(self._image_view, stretch=1)
 
         image_group.setLayout(image_layout)
 
@@ -31465,7 +31680,7 @@ class MainWindow(QMainWindow):
 
         info_tabs.addTab(self._detail_output, "QA Details")
 
-        info_tabs.setMinimumHeight(190)
+        info_tabs.setMinimumHeight(120)
 
         self._info_tabs = info_tabs
 
@@ -31494,6 +31709,8 @@ class MainWindow(QMainWindow):
         right_panel_layout.addWidget(self._differential_analysis_splitter, stretch=1)
 
         right_panel.setLayout(right_panel_layout)
+
+        right_panel.setMinimumWidth(360)
 
         self._update_fit_control_visibility()
 
@@ -31559,7 +31776,7 @@ class MainWindow(QMainWindow):
 
         sidebar_container.setLayout(left_panel_layout)
 
-        sidebar_container.setMinimumWidth(540)
+        sidebar_container.setMinimumWidth(360)
 
 
 
@@ -38332,26 +38549,92 @@ class MainWindow(QMainWindow):
         self._transient_frame_input.setReadOnly(True)
         self._transient_frame_input.setPlaceholderText("Current reviewed frame")
         self._transient_frame_input.setToolTip("Shows the currently displayed source frame for the selected transient candidate.")
+        self._transient_frame_time = QLabel()
+        self._transient_frame_time.hide()
         self._transient_search_button = QPushButton("Open")
         self._transient_search_button.setToolTip("Open a folder containing repeated sky images for Transient Finder.")
         self._transient_search_button.clicked.connect(self._handle_transient_primary_action)
+        self._transient_cancel_button = QPushButton("Cancel")
+        self._transient_cancel_button.clicked.connect(self._cancel_transient_search)
+        self._transient_cancel_button.hide()
         self._transient_min_frames_spin = QSpinBox()
-        self._transient_min_frames_spin.setRange(1, 99)
+        self._transient_min_frames_spin.setRange(2, 99)
         self._transient_min_frames_spin.setValue(2)
-        self._transient_min_frames_spin.setToolTip("Minimum number of solved frames used as evidence; strong appear/disappear events may be visible in fewer frames.")
+        self._transient_min_frames_spin.setToolTip("Minimum usable measurements in one filter. A flash can appear in just one image.")
         self._transient_detection_sigma_spin = QDoubleSpinBox()
         self._transient_detection_sigma_spin.setRange(1.0, 50.0)
         self._transient_detection_sigma_spin.setSingleStep(0.5)
         self._transient_detection_sigma_spin.setDecimals(1)
         self._transient_detection_sigma_spin.setValue(5.0)
         self._transient_detection_sigma_spin.setSuffix(" sigma")
-        self._transient_detection_sigma_spin.setToolTip("Point-source detection threshold above the clipped background noise.")
+        self._transient_detection_sigma_spin.setToolTip("Minimum source S/N after filtering for the star profile. The change test is separate.")
         self._transient_roi_margin_spin = QSpinBox()
         self._transient_roi_margin_spin.setRange(0, 45)
         self._transient_roi_margin_spin.setValue(3)
         self._transient_roi_margin_spin.setSuffix("%")
         self._transient_roi_margin_spin.setToolTip("Exclude this border percentage from transient candidate detection to avoid corner and edge artifacts.")
         self._transient_roi_margin_spin.valueChanged.connect(self._handle_transient_roi_margin_changed)
+        self._transient_psf_combo = QComboBox()
+        self._transient_psf_combo.setAccessibleName("PSF subtraction")
+        self._transient_psf_combo.addItem("Spatial", "spatial")
+        self._transient_psf_combo.addItem("Global", "global")
+        self._transient_psf_combo.addItem("Off", "off")
+        self._transient_psf_combo.setToolTip(
+            "Choose how to match star profiles for image subtraction.\n"
+            "Spatial adapts across the field when enough stars are available.\n"
+            "Global uses one profile per frame. Off runs direct photometry only.\n"
+            "Run Search again to apply changes."
+        )
+        self._transient_reference_combo = QComboBox()
+        self._transient_reference_combo.setAccessibleName("Subtraction reference")
+        self._transient_reference_combo.addItem("Leave one out", 0)
+        for count in range(2, 33):
+            self._transient_reference_combo.addItem(f"First {count}", count)
+        self._transient_reference_combo.setMaxVisibleItems(12)
+        self._transient_reference_combo.setToolTip(
+            "Leave one out compares each image with other images in the same filter.\n"
+            "Choose First N only if the earliest N images in each filter predate the event.\n"
+            "Each image needs a valid, unique DATE-OBS within its filter. Failed frames still\n"
+            "count toward the first N slots. Only later images are searched.\n"
+            "Reference selection requires PSF subtraction. Run Search again to apply changes."
+        )
+        self._transient_joint_fit_checkbox = QCheckBox("Fit host")
+        self._transient_joint_fit_checkbox.setChecked(True)
+        self._transient_joint_fit_checkbox.setToolTip(
+            "Fit the steady light of a host galaxy and a changing point source together.\n"
+            "With PSF subtraction enabled, choose First N with at least 3 usable pre-event images.\n"
+            "Clear this option to use PSF subtraction alone. Run Search again to apply changes."
+        )
+        self._transient_covariance_fit_checkbox = QCheckBox("Covariance")
+        self._transient_covariance_fit_checkbox.setChecked(True)
+        self._transient_covariance_fit_checkbox.setToolTip(
+            "With Fit host enabled, estimate correlations between nearby pixels and account for\n"
+            "shared noise from the reference images when combining later visits.\n"
+            "The Difference tab shows the individual frame and any combined score.\n"
+            "Clear this option to use the previous joint fit. Run Search again to apply changes."
+        )
+        self._transient_field_calibration_checkbox = QCheckBox("Field stars")
+        self._transient_field_calibration_checkbox.setChecked(True)
+        self._transient_field_calibration_checkbox.setToolTip(
+            "Estimate the host-fit PSF from stars across the image, including outside the ROI.\n"
+            "The search area stays inside the ROI. Keep the original field around the galaxy.\n"
+            "Enable Scale to also estimate the relative flux scale from these stars.\n"
+            "Clear to use the previous covariance fit. Run Search again to apply changes."
+        )
+        self._transient_field_photometry_checkbox = QCheckBox("Scale")
+        self._transient_field_photometry_checkbox.setAccessibleName("Scale brightness using field stars")
+        self._transient_field_photometry_checkbox.setChecked(True)
+        self._transient_field_photometry_checkbox.setToolTip(
+            "Match field stars to estimate the relative brightness of each exposure for the host fit.\n"
+            "Clear to keep the field PSF and use a ring around the nucleus (annulus) for scaling.\n"
+            "The same fallback applies if too few stars match. Run Search again to apply changes."
+        )
+        self._transient_psf_combo.currentIndexChanged.connect(self._sync_transient_reference_control)
+        self._transient_reference_combo.currentIndexChanged.connect(self._sync_transient_reference_control)
+        self._transient_joint_fit_checkbox.toggled.connect(self._sync_transient_reference_control)
+        self._transient_covariance_fit_checkbox.toggled.connect(self._sync_transient_reference_control)
+        self._transient_field_calibration_checkbox.toggled.connect(self._sync_transient_reference_control)
+        self._sync_transient_reference_control()
         self._transient_status_label = QLabel("Select an image folder, then click Search to check WCS and find variable point sources.")
         self._transient_status_label.setWordWrap(True)
         self._transient_status_label.hide()
@@ -38359,27 +38642,30 @@ class MainWindow(QMainWindow):
         self._transient_progress_bar.setRange(0, 1)
         self._transient_progress_bar.setValue(0)
         self._transient_progress_bar.setTextVisible(False)
-        self._transient_results_table = QTableWidget(0, 10)
+        self._transient_results_table = QTableWidget(0, 13)
         self._transient_results_table.setHorizontalHeaderLabels([
-            "Candidate",
-            "RA",
-            "Dec",
-            "Frames",
-            "Median SNR",
-            "Nearest Gaia",
-            "First UTC",
-            "Last UTC",
-            "Label",
-            "ML Score",
+            "Candidate", "Change score", "Filter", "Seen", "Flux ratio", "RA", "Dec", "Nearest Gaia",
+            "Label", "ML Score", "Median S/N", "First UTC", "Last UTC",
         ])
+        for col, tip in (
+            (1, "Δ marks a signed frame S/N or a combined host-fit score. Other values give the direct change S/N. "
+                "Sorted by absolute strength. See Difference for individual measurements."),
+            (3, "Frames above the source threshold, including a positive difference / usable measurements."),
+            (4, "Maximum relative flux divided by the faintest flux, with a one-error floor on the denominator."),
+            (10, "Median filtered source S/N in the peak detections."),
+        ):
+            self._transient_results_table.horizontalHeaderItem(col).setToolTip(tip)
         transient_header = self._transient_results_table.horizontalHeader()
         transient_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         transient_header.setStretchLastSection(True)
-        for column_index, column_width in enumerate((92, 118, 118, 70, 96, 190, 168, 168, 120, 130)):
+        self._transient_results_table.verticalHeader().hide()
+        for column_index, column_width in enumerate((96, 106, 74, 65, 85, 110, 110, 190, 120, 130, 110, 168, 168)):
             self._transient_results_table.setColumnWidth(column_index, column_width)
         self._transient_results_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self._transient_results_table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
         self._transient_results_table.setSortingEnabled(True)
+        self._transient_results_table.sortItems(1, Qt.SortOrder.DescendingOrder)
+        self._transient_results_table.setColumnWidth(1, max(106, transient_header.sectionSizeHint(1)))
         self._transient_results_table.itemSelectionChanged.connect(self._handle_transient_result_selection_changed)
         self._transient_training_label_combo = QComboBox()
         self._transient_training_label_combo.setToolTip("Assign a training label to the selected transient candidate.")
@@ -38402,7 +38688,7 @@ class MainWindow(QMainWindow):
         self._transient_training_status_label.setWordWrap(True)
         self._transient_training_label_combo.hide()
         self._transient_save_label_button.hide()
-        self._transient_quick_label_button.hide()
+        self._transient_quick_label_button.setText("Review labels")
         self._transient_training_status_label.hide()
         self._transient_steps_output = QPlainTextEdit()
         self._transient_steps_output.setReadOnly(True)
@@ -38461,19 +38747,49 @@ class MainWindow(QMainWindow):
         self._transient_image_view = AnnotatedImageView(self)
         self._transient_image_view.set_message("Open a transient folder to preview candidate source frames.")
 
+        # Move the subtraction controls together onto a second line when space is tight.
+        header = QFormLayout()
+        header.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        header.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        header.setHorizontalSpacing(8)
+        header.setVerticalSpacing(4)
+        self._transient_header_layout = header
+        search_group = QWidget()
+        search_row = QHBoxLayout(search_group)
+        search_row.setContentsMargins(0, 0, 0, 0)
+        search_row.setSpacing(8)
+        search_row.addWidget(self._transient_search_button)
+        search_row.addWidget(self._transient_cancel_button)
+        search_row.addWidget(QLabel("Min Frames"))
+        search_row.addWidget(self._transient_min_frames_spin)
+        search_row.addWidget(QLabel("Threshold"))
+        search_row.addWidget(self._transient_detection_sigma_spin)
+        search_row.addWidget(QLabel("ROI"))
+        search_row.addWidget(self._transient_roi_margin_spin)
         workflow_row = QHBoxLayout()
         workflow_row.setSpacing(8)
-        self._transient_header_layout = workflow_row
-        workflow_row.addWidget(self._transient_search_button)
+        workflow_row.addWidget(QLabel("PSF"))
+        workflow_row.addWidget(self._transient_psf_combo)
+        workflow_row.addWidget(QLabel("Reference"))
+        workflow_row.addWidget(self._transient_reference_combo)
+        fit_controls = QVBoxLayout()
+        fit_controls.setSpacing(2)
+        fit_controls.addWidget(self._transient_joint_fit_checkbox)
+        fit_controls.addWidget(self._transient_covariance_fit_checkbox)
+        field_controls = QHBoxLayout()
+        field_controls.setSpacing(8)
+        field_controls.addWidget(self._transient_field_calibration_checkbox)
+        field_controls.addWidget(self._transient_field_photometry_checkbox)
+        fit_controls.addLayout(field_controls)
+        workflow_row.addLayout(fit_controls)
+        self._transient_frame_input.setMinimumWidth(self.fontMetrics().horizontalAdvance("Reviewed frame name") + 12)
+        current_frame = QVBoxLayout()
+        current_frame.setSpacing(2)
+        current_frame.addWidget(self._transient_frame_input)
+        current_frame.addWidget(self._transient_frame_time)
+        workflow_row.addLayout(current_frame, 1)
         workflow_row.addWidget(self._transient_train_model_button)
-        workflow_row.addWidget(QLabel("Min Frames"))
-        workflow_row.addWidget(self._transient_min_frames_spin)
-        workflow_row.addWidget(QLabel("Threshold"))
-        workflow_row.addWidget(self._transient_detection_sigma_spin)
-        workflow_row.addWidget(QLabel("ROI"))
-        workflow_row.addWidget(self._transient_roi_margin_spin)
-        workflow_row.addStretch(1)
-        self._transient_frame_input.hide()
+        header.addRow(search_group, workflow_row)
 
         self._transient_results_group = QWidget()
         self._transient_results_group.setObjectName("transientResultsCard")
@@ -38482,14 +38798,38 @@ class MainWindow(QMainWindow):
         results_layout = QVBoxLayout()
         results_layout.setContentsMargins(12, 10, 12, 12)
         results_layout.setSpacing(8)
+        summary_row = QHBoxLayout()
+        self._transient_count_label = QLabel("Candidates")
+        self._transient_visibility = QComboBox()
+        self._transient_visibility.addItems(["All candidates", "Seen once", "Seen repeatedly"])
+        self._transient_visibility.setToolTip("Filter by the number of frames above the source threshold. CSV includes all candidates.")
+        self._transient_visibility.currentIndexChanged.connect(self._filter_transient_rows)
+        self._transient_results_table.model().layoutChanged.connect(self._sync_transient_row_visibility)
+        self._transient_visibility.setEnabled(False)
+        self._transient_csv_button = QPushButton("Export CSV")
+        self._transient_csv_button.setToolTip("Save the full light curves for all candidates, including non-detections.")
+        self._transient_csv_button.setEnabled(False)
+        self._transient_csv_button.clicked.connect(self._export_transient_measurements)
+        summary_row.addWidget(self._transient_count_label)
+        summary_row.addWidget(self._transient_visibility)
+        summary_row.addStretch(1)
+        summary_row.addWidget(self._transient_quick_label_button)
+        summary_row.addWidget(self._transient_csv_button)
+        results_layout.addLayout(summary_row)
         results_layout.addWidget(self._transient_results_table)
         self._transient_results_group.setLayout(results_layout)
 
         self._transient_results_tabs = QTabWidget()
         self._transient_results_tabs.setDocumentMode(True)
+        self._transient_curve = TransientCurvePanel()
+        self._transient_curve.frame_selected.connect(self._review_transient_frame)
         self._transient_results_tabs.addTab(self._transient_steps_output, "Work Log")
         self._transient_results_tabs.addTab(self._transient_details_output, "Inspector")
-        self._transient_results_tabs.setCurrentIndex(0)
+        self._transient_results_tabs.addTab(self._transient_curve, "Light curve")
+        self._transient_difference = TransientDifferencePanel()
+        self._transient_difference.frame_selected.connect(self._review_transient_frame)
+        self._transient_results_tabs.addTab(self._transient_difference, "Difference")
+        self._transient_results_tabs.setCurrentWidget(self._transient_steps_output)
 
         self._transient_results_splitter = QSplitter(Qt.Orientation.Vertical)
         self._transient_results_splitter.setChildrenCollapsible(True)
@@ -38501,7 +38841,7 @@ class MainWindow(QMainWindow):
         self._transient_results_splitter.setSizes([460, 240])
         self._transient_results_splitter.splitterMoved.connect(self._handle_transient_splitter_sizes_changed)
 
-        self._transient_results_panel_restore_handle = QPushButton("▲  Work Log · Inspector")
+        self._transient_results_panel_restore_handle = QPushButton("▲  Restore candidate details")
         self._transient_results_panel_restore_handle.setFlat(True)
         self._transient_results_panel_restore_handle.setCursor(Qt.CursorShape.SizeVerCursor)
         self._transient_results_panel_restore_handle.setToolTip(
@@ -38564,7 +38904,7 @@ class MainWindow(QMainWindow):
         self._transient_main_splitter.splitterMoved.connect(self._handle_transient_splitter_sizes_changed)
         self._transient_splitter_settings_sync_enabled = True
 
-        layout.addLayout(workflow_row)
+        layout.addLayout(header)
         layout.addWidget(self._transient_progress_bar)
         layout.addWidget(self._transient_main_splitter, stretch=1)
         self._sync_transient_image_display_controls()
@@ -39770,6 +40110,12 @@ class MainWindow(QMainWindow):
         coordinates.setRowMinimumHeight(2, 5)
         layout.addLayout(coordinates)
         separator()
+        self._sky_view_planet_card = PlanetCard(panel.content)
+        self._sky_view_planet_card.frameRequested.connect(lambda: self._sky_view_canvas.frame_planet_system())
+        self._sky_view_planet_card.bodyRequested.connect(
+            lambda code: self._go_to_sky_view_search_result(BODIES[code].as_object(), track=False))
+        self._sky_view_planet_card.geometryChanged.connect(self._refresh_sky_view_overlay_geometry)
+        layout.addWidget(self._sky_view_planet_card)
         self._sky_view_night_panel = ObjectNightPanel(panel.content)
         layout.addWidget(self._sky_view_night_panel)
         separator()
@@ -39839,7 +40185,9 @@ class MainWindow(QMainWindow):
         visibility_changed = False
         if hasattr(self, "_sky_view_object_panel"):
             target_visible = sky_object is not None
-            if self._sky_view_object_panel.isVisible() != target_visible:
+            # The parent can be temporarily hidden while the mode changes.
+            # Preserve the selection's explicit visibility across those changes.
+            if self._sky_view_object_panel.isHidden() == target_visible:
                 self._sky_view_object_panel.setVisible(target_visible)
                 visibility_changed = True
 
@@ -39892,7 +40240,13 @@ class MainWindow(QMainWindow):
             if not same_object:
                 title, aliases = object_names(sky_object)
                 set_text_if_changed(self._sky_view_object_name_label, title)
-                aliases_text = "  ·  ".join(aliases[:4])
+                body = atlas_body(sky_object)
+                if body and body.parent_id:
+                    aliases_text = "Moon of " + BODIES[body.parent_id].name
+                elif body and body.mpc_number:
+                    aliases_text = f"Minor planet {body.mpc_number}"
+                else:
+                    aliases_text = "  ·  ".join(aliases[:4])
                 set_text_if_changed(self._sky_view_object_catalog_label, aliases_text)
                 self._sky_view_object_catalog_label.setToolTip("  ·  ".join(aliases))
                 self._sky_view_object_catalog_label.setVisible(bool(aliases))
@@ -39916,7 +40270,7 @@ class MainWindow(QMainWindow):
                     self._sky_view_image_credit_rule.setVisible(bool(credit_html))
 
             if hasattr(self, "_sky_view_astrobin_button"):
-                self._sky_view_astrobin_button.setEnabled(True)
+                self._sky_view_astrobin_button.setEnabled(math.isfinite(sky_object.ra_deg))
                 if self._sky_view_astrobin_button.isHidden():
                     self._sky_view_astrobin_button.show()
 
@@ -39937,6 +40291,11 @@ class MainWindow(QMainWindow):
         canvas = getattr(self, "_sky_view_canvas", None)
         zone = getattr(getattr(self, "_settings", None), "observation_timezone", "UTC")
         self._sky_view_night_panel.set_target(sky_object, canvas, zone)
+        if canvas is not None:
+            self._sky_view_planet_card.set_target(atlas_body(sky_object), canvas._planet_states,
+                                                  canvas._observation_time_utc,
+                                                  pending=canvas._planet_sampler.pending,
+                                                  failed=canvas._planet_sampler.failed)
         self._sync_sky_view_tracking_button()
         overlay = getattr(self, "_sky_view_overlay_container", None)
         if sky_object and overlay and layout_changed:
@@ -39983,7 +40342,7 @@ class MainWindow(QMainWindow):
         selected = canvas.selected_object()
         tracking = canvas.is_tracking_selected()
         button.blockSignals(True)
-        button.setEnabled(selected is not None)
+        button.setEnabled(selected is not None and math.isfinite(selected.ra_deg))
         button.setChecked(tracking)
         button.setText("Tracking" if tracking else "Track")
         if selected is None:
@@ -40078,7 +40437,7 @@ class MainWindow(QMainWindow):
         menu = getattr(self, "_sky_view_tonight_menu", None)
         if isinstance(menu, QMenu) and menu.isVisible():
             menu.close()
-        self._go_to_sky_view_search_result(sky_object)
+        self._go_to_sky_view_search_result(sky_object, track=False)
 
     def _handle_sky_view_tonight_target_frame_requested(self, sky_object: object) -> None:
         if not isinstance(sky_object, SkyAtlasObject):
@@ -40087,7 +40446,7 @@ class MainWindow(QMainWindow):
         menu = getattr(self, "_sky_view_tonight_menu", None)
         if isinstance(menu, QMenu) and menu.isVisible():
             menu.close()
-        self._go_to_sky_view_search_result(sky_object)
+        self._go_to_sky_view_search_result(sky_object, track=False)
         canvas = getattr(self, "_sky_view_canvas", None)
         if canvas is None:
             return
@@ -40165,7 +40524,9 @@ class MainWindow(QMainWindow):
         base_objects = getattr(canvas, "_base_objects", canvas._objects)
         panel.set_enabled_subtypes(canvas.enabled_object_subtypes(), emit=False)
         panel.set_imaged_only(canvas.imaged_only_filter(), emit=False)
-        panel.set_object_counts(count_objects_by_subtype(base_objects))
+        counts = count_objects_by_subtype(base_objects)
+        counts["solar_comet"] = len(canvas._comets)
+        panel.set_object_counts(counts)
         panel.set_imaged_count(len(getattr(canvas, "_deep_sky_image_objects", ())))
 
     def _create_sky_view_fov_menu(self, panel: QWidget) -> QMenu:
@@ -40667,6 +41028,8 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _format_sky_view_ra_value(ra_deg: float) -> str:
+        if not math.isfinite(ra_deg):
+            return "—"
 
         tenths = round((ra_deg % 360.0) * 2400) % (24 * 36000)
         hours, remainder = divmod(tenths, 36000)
@@ -40675,6 +41038,8 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _format_sky_view_dec_value(dec_deg: float) -> str:
+        if not math.isfinite(dec_deg):
+            return "—"
 
         clamped_dec = max(-90.0, min(90.0, float(dec_deg)))
 
@@ -40685,6 +41050,10 @@ class MainWindow(QMainWindow):
         return f"{sign}{degrees:02d}° {minutes:02d}′ {tenths / 10:04.1f}″"
 
     def _sky_view_object_alt_az_degrees(self, sky_object: SkyAtlasObject) -> tuple[float | None, float | None]:
+        body = atlas_body(sky_object)
+        if body:
+            state = self._sky_view_canvas._planet_states.get(body.id)
+            return (state.altitude, state.azimuth) if state else (None, None)
 
         if not hasattr(self, "_sky_view_canvas") or not self._sky_view_canvas._observer_site_configured:
 
@@ -41205,6 +41574,9 @@ class MainWindow(QMainWindow):
         seen_keys: set[tuple[str, float, float]] = set()
 
         for sky_object in (*special_results, *catalog_results):
+            if atlas_body(sky_object):
+                combined_results.append(sky_object)
+                continue
 
             object_key = (
                 sky_object.name.casefold(),
@@ -41259,7 +41631,8 @@ class MainWindow(QMainWindow):
             seen_names.add(name_key)
             seen_coords.add(coord_key)
             deduped.append(sky_object)
-        return tuple(deduped)
+        return (*(b.as_object() for b in BODIES.values()),
+                *(comet_body(c).as_object() for c in self._sky_view_canvas._comets), *deduped)
 
     def _perform_sky_view_search(self, query: str) -> SkyAtlasObject | None:
 
@@ -41279,7 +41652,7 @@ class MainWindow(QMainWindow):
 
             self._go_to_sky_view_search_result(self._sky_view_search_results[0])
 
-            return self._sky_view_search_results[0]
+            return self._sky_view_canvas.selected_object()
 
         if stripped:
 
@@ -41326,19 +41699,26 @@ class MainWindow(QMainWindow):
 
         self._sky_view_canvas.set_objects((*self._sky_view_catalog_objects, sky_object))
 
-    def _go_to_sky_view_search_result(self, sky_object: SkyAtlasObject) -> None:
+    def _go_to_sky_view_search_result(self, sky_object: SkyAtlasObject, *, track: bool = True) -> None:
 
         if sky_object.catalog == "Solar System" and sky_object.name == "Sun":
             sky_object = self._sky_view_canvas.solar_object()
-        else:
+        elif self._sky_view_canvas._is_moon_sky_object(sky_object):
+            sky_object = self._current_sky_view_moon_search_object() or sky_object
+        elif not atlas_body(sky_object):
             self._pin_sky_view_search_object(sky_object)
 
-        self._sky_view_canvas.set_selected_object(sky_object, center=True)
+        self._sky_view_canvas.set_selected_object(sky_object, center=not track)
+        if track:
+            self._sky_view_canvas.set_tracking_selected(True)
+        sky_object = self._sky_view_canvas.selected_object()
         QTimer.singleShot(0, self._sky_view_canvas.setFocus)
 
         self._sync_sky_view_object_panel(sky_object)
 
-        self._sky_view_status_label.setText(f"Centered on {sky_object.name}.")
+        action = "Tracking" if self._sky_view_canvas.is_tracking_selected() else "Centered on"
+        self._sky_view_status_label.setText(f"{action} {sky_object.name}." if math.isfinite(sky_object.ra_deg)
+                                            else f"Selected {sky_object.name}.")
 
         self._sky_view_detail_label.setText(self._format_sky_view_object_details(sky_object))
 
@@ -41414,6 +41794,8 @@ class MainWindow(QMainWindow):
         )
 
         dialog.objectChosen.connect(self._go_to_sky_view_search_result)
+        dialog.cometsChanged.connect(canvas.reload_comets)
+        dialog.cometsChanged.connect(self._refresh_sky_view_object_filter_counts)
 
         dialog.finished.connect(lambda _result, dialog_ref=dialog: self._forget_sky_view_search_dialog(dialog_ref))
 
@@ -42948,6 +43330,8 @@ class MainWindow(QMainWindow):
             self.setWindowState(previous)
 
     def _format_sky_view_object_details(self, sky_object: SkyAtlasObject) -> str:
+        if not math.isfinite(sky_object.ra_deg):
+            return f"{sky_object.name} · Position unavailable"
 
         magnitude = "-" if sky_object.magnitude is None else f"{sky_object.magnitude:.2f}"
 
@@ -60008,9 +60392,9 @@ class MainWindow(QMainWindow):
 
                         fallback_sizes=[700, 260],
 
-                        minimum_first=260,
+                        minimum_first=180,
 
-                        minimum_second=180,
+                        minimum_second=120,
 
                     )
 
@@ -60030,9 +60414,9 @@ class MainWindow(QMainWindow):
 
                         fallback_sizes=[360, 500],
 
-                        minimum_first=220,
+                        minimum_first=180,
 
-                        minimum_second=220,
+                        minimum_second=150,
 
                     )
 
@@ -60052,9 +60436,9 @@ class MainWindow(QMainWindow):
 
                         fallback_sizes=[700, 980],
 
-                        minimum_first=540,
+                        minimum_first=360,
 
-                        minimum_second=420,
+                        minimum_second=360,
 
                     )
 
@@ -60592,6 +60976,7 @@ class MainWindow(QMainWindow):
         self._start_transient_search()
 
     def _set_transient_folder_path(self, root_path: Path) -> None:
+        self._reset_transient_review()
         self._current_transient_root_path = root_path
         self._root_path_input.setText(str(root_path))
         if root_path.exists():
@@ -60623,7 +61008,9 @@ class MainWindow(QMainWindow):
         self._root_path_input.setText(str(root_path))
         self._load_settings_for_root(root_path, preserve_app_mode=True)
         settings = self._ensure_settings()
+        self._reset_transient_review()
         self._current_transient_search_result = None
+        self._update_transient_frame_display(self._current_transient_source_image)
         self._transient_training_predictions.clear()
         self._transient_results_table.setSortingEnabled(False)
         self._transient_results_table.setRowCount(0)
@@ -60632,8 +61019,21 @@ class MainWindow(QMainWindow):
             self._transient_quick_label_button.setEnabled(False)
         self._transient_steps_output.clear()
         self._transient_details_output.clear()
+        psf = self._transient_psf_combo.currentData()
+        use_subtraction = psf != "off"
+        reference_count = self._transient_reference_combo.currentData() if use_subtraction else 0
+        reference = self._transient_reference_combo.currentText() if use_subtraction else "unused"
+        joint_fit = reference_count >= 3 and self._transient_joint_fit_checkbox.isChecked()
+        covariance_fit = joint_fit and self._transient_covariance_fit_checkbox.isChecked()
+        field_calibration = covariance_fit and self._transient_field_calibration_checkbox.isChecked()
+        field_photometry = field_calibration and self._transient_field_photometry_checkbox.isChecked()
         self._append_transient_workflow_note(
-            f"Started transient search for {root_path} with minimum {self._transient_min_frames_spin.value()} frame(s), threshold {self._transient_detection_sigma_spin.value():.1f} sigma, and ROI border {self._transient_roi_margin_spin.value()}%."
+            f"Started transient search for {root_path} with minimum {self._transient_min_frames_spin.value()} "
+            f"frame(s), threshold {self._transient_detection_sigma_spin.value():.1f} sigma, "
+            f"ROI border {self._transient_roi_margin_spin.value()}%, PSF subtraction {psf}, "
+            f"reference {reference}, host fit {'on' if joint_fit else 'off'}, "
+            f"covariance {'on' if covariance_fit else 'off'}, field stars {'on' if field_calibration else 'off'}, "
+            f"field scale {'on' if field_photometry else 'off'}."
         )
         self._transient_status_label.setText("Checking image WCS, solving missing astrometry when possible, and searching for variable point sources.")
         self.statusBar().showMessage("Transient Finder search started.", 5000)
@@ -60644,6 +61044,13 @@ class MainWindow(QMainWindow):
             min_frame_count=self._transient_min_frames_spin.value(),
             detection_sigma=self._transient_detection_sigma_spin.value(),
             edge_margin_fraction=self._transient_roi_margin_fraction(),
+            use_subtraction=use_subtraction,
+            spatial_psf=psf == "spatial",
+            reference_frame_count=reference_count,
+            joint_fit=joint_fit,
+            covariance_fit=covariance_fit,
+            field_calibration=field_calibration,
+            field_photometry=field_photometry,
             parent=self,
         )
         self._transient_search_worker.progress_updated.connect(self._handle_transient_search_progress)
@@ -60652,11 +61059,99 @@ class MainWindow(QMainWindow):
         self._transient_search_worker.search_cancelled.connect(self._handle_transient_search_cancelled)
         self._transient_search_worker.start()
 
+    def _reset_transient_review(self) -> None:
+        self._transient_blink_button.setChecked(False)
+        self._transient_curve.show_candidate(None, None)
+        self._transient_difference.show_candidate(None)
+        self._transient_results_tabs.setCurrentWidget(self._transient_steps_output)
+        self._transient_count_label.setText("Candidates")
+        self._transient_visibility.blockSignals(True)
+        self._transient_visibility.setCurrentIndex(0)
+        self._transient_visibility.blockSignals(False)
+        self._transient_visibility.setEnabled(False)
+        self._transient_csv_button.setEnabled(False)
+        self._transient_quick_label_button.setEnabled(False)
+
+    def _cancel_transient_search(self) -> None:
+        if self._transient_search_worker is not None:
+            self._transient_search_worker.request_cancel()
+            self._transient_cancel_button.setEnabled(False)
+            self._handle_transient_search_progress("Stopping after the current operation…")
+
+    def _review_transient_frame(self, path: Path) -> None:
+        if not path.exists():
+            self.statusBar().showMessage(f"Image unavailable: {path}", 5000)
+            return
+        self._transient_blink_button.setChecked(False)
+        self._set_current_transient_image_path(path, reset_view=False, focus_candidate=True)
+
+    def _sync_transient_row_visibility(self) -> list[int]:
+        # Sorting moves the items, but hidden sections belong to row numbers.
+        table = self._transient_results_table
+        index = self._transient_visibility.currentIndex()
+        visible = []
+        for row in range(table.rowCount()):
+            item = table.item(row, 0)
+            if item is None:
+                continue
+            candidate = item.data(_TRANSIENT_CANDIDATE_ROLE)
+            show = index == 0 or (index == 1 and candidate.frame_count == 1) or (index == 2 and candidate.frame_count > 1)
+            table.setRowHidden(row, not show)
+            if show:
+                visible.append(row)
+        self._transient_count_label.setText(f"{len(visible)} / {table.rowCount()}")
+        return visible
+
+    def _filter_transient_rows(self, index: int) -> None:
+        self._transient_blink_button.setChecked(False)
+        table = self._transient_results_table
+        table.clearSelection()
+        visible = self._sync_transient_row_visibility()
+        if visible:
+            table.setCurrentCell(visible[0], 0)
+            table.selectRow(visible[0])
+        else:
+            self._refresh_transient_image_view(reset_view=False, focus_candidate=False)
+
+    def _export_transient_measurements(self) -> None:
+        result = self._current_transient_search_result
+        if result is None or not result.candidates:
+            return
+        name, _ = QFileDialog.getSaveFileName(
+            self, "Export candidate light curves", str(result.root_path / "transient_curves.csv"), "CSV files (*.csv)"
+        )
+        if not name:
+            return
+        try:
+            count = export_transient_curves(result, Path(name))
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Export failed", str(exc))
+            return
+        self._handle_transient_search_progress(f"Saved {count} measurements to {name}")
+
+    def _sync_transient_reference_control(self) -> None:
+        psf = self._transient_psf_combo
+        reference = self._transient_reference_combo
+        reference.setEnabled(psf.isEnabled() and psf.currentData() != "off")
+        host = self._transient_joint_fit_checkbox
+        host.setEnabled(reference.isEnabled() and reference.currentData() >= 3)
+        covariance = self._transient_covariance_fit_checkbox
+        covariance.setEnabled(host.isEnabled() and host.isChecked())
+        stars = self._transient_field_calibration_checkbox
+        stars.setEnabled(covariance.isEnabled() and covariance.isChecked())
+        self._transient_field_photometry_checkbox.setEnabled(stars.isEnabled() and stars.isChecked())
+
     def _set_transient_search_busy(self, is_busy: bool) -> None:
         self._transient_search_button.setEnabled(not is_busy)
+        self._transient_search_button.setVisible(not is_busy)
+        self._transient_cancel_button.setVisible(is_busy)
+        self._transient_cancel_button.setEnabled(is_busy)
+        self._transient_train_model_button.setEnabled(not is_busy)
         self._transient_min_frames_spin.setEnabled(not is_busy)
         self._transient_detection_sigma_spin.setEnabled(not is_busy)
         self._transient_roi_margin_spin.setEnabled(not is_busy)
+        self._transient_psf_combo.setEnabled(not is_busy)
+        self._sync_transient_reference_control()
         if is_busy:
             self._transient_search_button.setText("Searching...")
             self._set_transient_primary_button_attention(False)
@@ -60678,6 +61173,7 @@ class MainWindow(QMainWindow):
         self._current_transient_search_result = result
         self._transient_search_worker = None
         self._set_transient_search_busy(False)
+        self._update_transient_frame_display(self._current_transient_source_image)
         self._populate_transient_results_table(result.candidates)
         self._append_transient_workflow_note(result.report_text)
         self._transient_status_label.setText(
@@ -60690,6 +61186,7 @@ class MainWindow(QMainWindow):
         if result.candidates:
             self._transient_results_table.setCurrentCell(0, 0)
             self._transient_results_table.selectRow(0)
+            self._transient_results_tabs.setCurrentWidget(self._transient_curve)
 
     def _handle_transient_search_failed(self, message: str) -> None:
         self._transient_search_worker = None
@@ -60712,6 +61209,8 @@ class MainWindow(QMainWindow):
             self._transient_steps_output.appendPlainText("\n".join(f"[{timestamp}] {line}" for line in lines))
 
     def _populate_transient_results_table(self, candidates: tuple[TransientCandidate, ...]) -> None:
+        self._transient_visibility.setEnabled(bool(candidates))
+        self._transient_csv_button.setEnabled(any(c.measurements for c in candidates))
         sorting_enabled = self._transient_results_table.isSortingEnabled()
         self._transient_results_table.setSortingEnabled(False)
         self._transient_results_table.setRowCount(len(candidates))
@@ -60725,22 +61224,31 @@ class MainWindow(QMainWindow):
                 nearest_sort = candidate.nearest_catalog_separation_arcsec
             values: list[tuple[str, float | int | str | None]] = [
                 (candidate.candidate_id, candidate.candidate_id),
+                (f"Δ {candidate.difference.joint_snr or candidate.difference.snr:+.1f}" if candidate.difference else
+                 f"{candidate.variability_snr:.1f}", candidate.variability_snr),
+                (candidate.filter_name or "—", candidate.filter_name or ""),
+                (f"{candidate.frame_count}/{len(candidate.blink_paths)}" if candidate.blink_paths
+                 else str(candidate.frame_count), candidate.frame_count),
+                (f"{candidate.flux_ratio:.2f}×", candidate.flux_ratio),
                 (f"{candidate.ra_deg:.6f}", candidate.ra_deg),
                 (f"{candidate.dec_deg:.6f}", candidate.dec_deg),
-                (str(candidate.frame_count), candidate.frame_count),
-                (f"{candidate.median_snr:.1f}", candidate.median_snr),
                 (nearest_text, nearest_sort),
-                (self._format_transient_observation_time(candidate.first_observation), candidate.first_observation.timestamp() if candidate.first_observation is not None else None),
-                (self._format_transient_observation_time(candidate.last_observation), candidate.last_observation.timestamp() if candidate.last_observation is not None else None),
                 self._transient_training_label_cell(candidate),
                 self._transient_training_prediction_cell(candidate),
+                (f"{candidate.median_snr:.1f}", candidate.median_snr),
+                (self._format_transient_observation_time(candidate.first_observation), candidate.first_observation.timestamp() if candidate.first_observation is not None else None),
+                (self._format_transient_observation_time(candidate.last_observation), candidate.last_observation.timestamp() if candidate.last_observation is not None else None),
             ]
             for column_index, (text, sort_value) in enumerate(values):
                 item = _SourceResultsTableItem(text, sort_value)
                 if column_index == 0:
                     item.setData(_TRANSIENT_CANDIDATE_ROLE, candidate)
+                if column_index == 1 and candidate.difference and candidate.difference.joint_snr:
+                    method = "Covariance-aware combined score" if candidate.difference.covariance_fit else "Combined S/N"
+                    item.setToolTip(f"{method} across science visits. See Difference for the single-frame S/N.")
                 self._transient_results_table.setItem(row_index, column_index, item)
         self._transient_results_table.setSortingEnabled(sorting_enabled)
+        self._sync_transient_row_visibility()
         self._transient_results_table.resizeRowsToContents()
         if hasattr(self, "_transient_quick_label_button"):
             self._transient_quick_label_button.setEnabled(bool(candidates))
@@ -60748,6 +61256,8 @@ class MainWindow(QMainWindow):
 
     def _handle_transient_result_selection_changed(self) -> None:
         candidate = self._selected_transient_candidate()
+        self._transient_curve.show_candidate(candidate, self._current_transient_source_image)
+        self._transient_difference.show_candidate(candidate)
         if candidate is None:
             self._transient_details_output.clear()
             self._sync_transient_image_controls()
@@ -60757,8 +61267,13 @@ class MainWindow(QMainWindow):
         self._start_transient_image_preload(self._transient_candidate_frame_paths(candidate))
         self._transient_details_output.setPlainText(self._format_transient_candidate_details(candidate))
         if candidate.detections:
-            current_paths = {detection.source_path.resolve() for detection in candidate.detections if detection.source_path.exists()}
-            if self._current_transient_source_image is None or self._current_transient_source_image.resolve() not in current_paths:
+            image = self._current_transient_source_image
+            # Keep the selected epoch when inspecting another source, even
+            # on a frame where forced photometry produced a non-detection.
+            keep = image is not None and (image in candidate.blink_paths or (
+                not candidate.measurements and self._transient_overlay_position_for_image(candidate, image) is not None
+            ))
+            if not keep:
                 self._set_current_transient_image_path(candidate.detections[0].source_path, reset_view=False, focus_candidate=focus_candidate)
             else:
                 self._refresh_transient_image_view(reset_view=False, focus_candidate=focus_candidate)
@@ -60773,7 +61288,8 @@ class MainWindow(QMainWindow):
         selection_model = self._transient_results_table.selectionModel()
         if selection_model is None:
             return []
-        selected_rows = {index.row() for index in selection_model.selectedRows()}
+        selected_rows = {index.row() for index in selection_model.selectedRows()
+                         if not self._transient_results_table.isRowHidden(index.row())}
         if not selected_rows:
             return []
         ordered_rows: list[int] = []
@@ -60800,9 +61316,39 @@ class MainWindow(QMainWindow):
             "",
             f"Detections: {candidate.detection_count}",
             f"Max SNR: {candidate.max_snr:.1f}",
-            f"Variability SNR: {candidate.variability_snr:.1f}",
+            f"Change score  {candidate.variability_snr:.1f}",
             f"Flux ratio: {candidate.flux_ratio:.1f}",
         ]
+        if candidate.difference is not None:
+            peak = candidate.difference
+            lines.append("")
+            if peak.joint_fit:
+                method = "Joint fit with covariance" if peak.covariance_fit else "Joint fit"
+                lines.append(f"{method}   ·   Frame S/N  {peak.snr:+.2f}   (science minus host model)")
+                if peak.field_calibration:
+                    lines.append("Host calibration   ·   Field stars across the image")
+                    lines.append("Scale uncertainties reflect internal scatter. Galaxy residuals can bias the fitted flux.")
+                if peak.joint_snr > 0:
+                    label = "Combined score" if peak.covariance_fit else "Combined S/N"
+                    lines.append(f"{label}  {peak.joint_snr:.2f}")
+                    if peak.joint_science:
+                        lines.append("Contributing science images")
+                        lines.extend(f"  {path.name}" for path in peak.joint_science)
+                lines.append(f"Point-source flux  {peak.flux:+.5g} ± {peak.error:.3g}   (science scale)")
+            else:
+                lines.extend([
+                    f"PSF difference S/N  {peak.snr:+.2f}   (science minus reference)",
+                    f"PSF model  {'Spatial' if peak.spatial_psf else 'Global'}",
+                    f"Reference  {'Pre-event stack' if peak.pre_event else 'Leave one out'}",
+                    f"Difference flux  {peak.flux:+.5g} ± {peak.error:.3g}   (subtraction scale)",
+                ])
+            lines.extend([
+                f"Science image  {peak.source_path.name}",
+                f"Flux scale  {peak.anchor.name}" if peak.joint_fit else f"Scale and grid  {peak.anchor.name}",
+                f"Direct change S/N  {candidate.direct_change_snr:.1f}",
+                "Reference images at this position",
+                *(f"  {path.name}" for path in peak.references),
+            ])
         label_record = self._transient_training_label_record(candidate)
         if label_record is not None:
             lines.append(f"Training label: {self._format_transient_training_label(label_record.label)}")
@@ -60814,11 +61360,46 @@ class MainWindow(QMainWindow):
                 f"Nearest Gaia: {candidate.nearest_catalog_name or 'Gaia source'} at {candidate.nearest_catalog_separation_arcsec:.2f} arcsec"
             )
         lines.append("")
+        if candidate.measurements:
+            lines.append(f"Matched-resolution change S/N  {candidate.confirmation_snr:.1f}")
+            lines.append("Forced flux and uncertainty on the reference frame scale")
+            if candidate.frame_count == 1:
+                lines.append("Only one frame clears the threshold. Check for a moving object or a detector artifact.")
+            result = self._current_transient_search_result
+            frames = {f.source_path: f for f in result.frame_results} if result else {}
+            fixed = any(f.is_reference for f in frames.values())
+            field_fit = candidate.difference and candidate.difference.field_calibration
+            for measurement in candidate.measurements:
+                stamp = self._format_transient_observation_time(measurement.observation_time)
+                frame = frames.get(measurement.source_path)
+                if fixed and frame:
+                    stamp = f"{'Reference' if frame.is_reference else 'Science'}   {stamp}"
+                details = ""
+                if frame and frame.relative_scale is not None and frame.fwhm_px is not None:
+                    method = f"{frame.comparison_count} stars" if frame.comparison_count >= 3 else "fallback"
+                    details = f"   FWHM {frame.fwhm_px:.2f} px   scale {frame.relative_scale:.3g} ({method})"
+                if frame and frame.subtraction_scale is not None and not (candidate.difference and candidate.difference.joint_fit):
+                    details += "   Spatial PSF" if frame.spatial_psf else "   Global PSF"
+                if frame and frame.gaia_offset_arcsec is not None:
+                    details += f"   Check WCS (Gaia offset {frame.gaia_offset_arcsec:.2f} arcsec)"
+                lines.append(f"{stamp}   {measurement.flux:.5g} ± {measurement.flux_uncertainty:.3g}{details}")
+                if frame and (field_fit or frame.field_psf or frame.field_scale is not None):
+                    stars = f"{frame.field_star_count} stars" if frame.field_star_count != 1 else "1 star"
+                    model = f"{frame.field_psf} PSF from {stars}" if frame.field_psf else "fallback PSF"
+                    scale = "fallback scale"
+                    if frame.field_scale is not None:
+                        scale = f"relative scale {frame.field_scale:.4g}"
+                        if frame.field_scale_error is not None:
+                            scale += f" ± {frame.field_scale_error:.2%}"
+                        scale += f" ({frame.field_matches} matches)"
+                    lines.append(f"    Field stars   ·   {model}   ·   {scale}")
+            lines.append("")
         lines.append("Per-frame detections:")
         for detection in candidate.detections:
             time_text = self._format_transient_observation_time(detection.observation_time)
+            kind = "difference" if detection.is_difference else "source"
             lines.append(
-                f"- {detection.source_path.name}: {time_text}, x={detection.x:.1f}, y={detection.y:.1f}, "
+                f"- {detection.source_path.name} ({kind})  {time_text}, x={detection.x:.1f}, y={detection.y:.1f}, "
                 f"RA={detection.ra_deg:.6f}, Dec={detection.dec_deg:.6f}, SNR={detection.snr:.1f}"
             )
         return "\n".join(lines)
@@ -60951,8 +61532,12 @@ class MainWindow(QMainWindow):
             return
         label_text, label_sort = self._transient_training_label_cell(candidate)
         score_text, score_sort = self._transient_training_prediction_cell(candidate)
-        self._transient_results_table.setItem(row_index, _TRANSIENT_LABEL_COLUMN, _SourceResultsTableItem(label_text, label_sort))
-        self._transient_results_table.setItem(row_index, _TRANSIENT_SCORE_COLUMN, _SourceResultsTableItem(score_text, score_sort))
+        table = self._transient_results_table
+        sorting_enabled = table.isSortingEnabled()
+        table.setSortingEnabled(False)
+        table.setItem(row_index, _TRANSIENT_LABEL_COLUMN, _SourceResultsTableItem(label_text, label_sort))
+        table.setItem(row_index, _TRANSIENT_SCORE_COLUMN, _SourceResultsTableItem(score_text, score_sort))
+        table.setSortingEnabled(sorting_enabled)
 
     def _selected_transient_row_index(self) -> int | None:
         current_row = self._transient_results_table.currentRow()
@@ -61019,7 +61604,7 @@ class MainWindow(QMainWindow):
         if self._transient_search_worker is not None and self._transient_search_worker.isRunning():
             return "Transient Finder is searching the selected folder."
         if self._transient_folder_ready():
-            return "Search the opened transient folder for repeated uncataloged point-source candidates."
+            return "Search for stationary sources that change brightness within the same filter."
         return "Open a folder containing repeated sky images for Transient Finder."
 
     def _first_supported_transient_image_path(self, root_path: Path) -> Path | None:
@@ -61041,37 +61626,30 @@ class MainWindow(QMainWindow):
         self._sync_transient_image_controls()
 
     def _update_transient_frame_display(self, image_path: Path | None) -> None:
+        if hasattr(self, "_transient_curve"):
+            self._transient_curve.show_frame(image_path)
         if not hasattr(self, "_transient_frame_input"):
             return
         if image_path is None:
             self._transient_frame_input.clear()
+            self._transient_frame_time.clear()
+            self._transient_frame_time.hide()
             self._transient_frame_input.setToolTip("Shows the currently displayed source frame for the selected transient candidate.")
             return
         label = image_path.name
-        observation_text = self._transient_frame_observation_label(image_path)
-        if observation_text:
-            label = f"{label} | {observation_text}"
-        self._transient_frame_input.setText(label)
-        self._transient_frame_input.setToolTip(str(image_path))
-
-    def _transient_frame_observation_label(self, image_path: Path) -> str:
+        frame = self._transient_frame_result_for_image(image_path)
         result = self._current_transient_search_result
-        if result is None:
-            return ""
-        try:
-            image_resolved = image_path.resolve()
-        except Exception:
-            return ""
-        for frame_result in result.frame_results:
-            try:
-                if frame_result.source_path.resolve() != image_resolved:
-                    continue
-            except Exception:
-                continue
-            if frame_result.metadata.date_obs is None:
-                return ""
-            return _coerce_utc_datetime(frame_result.metadata.date_obs).strftime("%Y-%m-%d %H:%M:%S UTC")
-        return ""
+        timestamp = ""
+        if frame and frame.metadata.date_obs is not None:
+            timestamp = f"{self._format_transient_observation_time(frame.metadata.date_obs)} UTC"
+        self._transient_frame_time.setText(timestamp)
+        self._transient_frame_time.setVisible(bool(timestamp))
+        if frame and result and any(f.is_reference and f.metadata.filter_name == frame.metadata.filter_name
+                                    for f in result.frame_results):
+            label = f"{'Reference' if frame.is_reference else 'Science'} · {label}"
+        self._transient_frame_input.setText(label)
+        self._transient_frame_input.setCursorPosition(0)
+        self._transient_frame_input.setToolTip("\n".join(s for s in (label, timestamp, str(image_path)) if s))
 
     def _sync_transient_image_display_controls(self) -> None:
         if not hasattr(self, "_transient_image_stretch_combo"):
@@ -61208,17 +61786,29 @@ class MainWindow(QMainWindow):
 
         candidate = self._selected_transient_candidate()
 
-        status_text = (
-
-            self._format_transient_candidate_details(candidate)
-
-            if candidate is not None
-
-            else f"Reviewing {image_path.name}"
-
+        if candidate is None:
+            return self._build_image_info_panel(image_path, None, [], "Select a candidate to inspect its measurements.")
+        position = (
+            ImageInfoItem("RA", f"{candidate.ra_deg:.6f}°"),
+            ImageInfoItem("Dec", f"{candidate.dec_deg:.6f}°"),
+            ImageInfoItem("Change score", f"{candidate.variability_snr:.1f}"),
         )
-
-        return self._build_image_info_panel(image_path, None, [], status_text)
+        sections = [ImageInfoSection("Candidate", position)]
+        current = next((m for m in candidate.measurements if m.source_path == image_path), None)
+        if current is not None:
+            items = [
+                ImageInfoItem("UTC", self._format_transient_observation_time(current.observation_time)),
+                ImageInfoItem("Relative flux", f"{current.flux:.5g} ± {current.flux_uncertainty:.3g}"),
+                ImageInfoItem("Source S/N", f"{current.source_snr:.1f}"),
+            ]
+            frame = self._transient_frame_result_for_image(image_path)
+            if frame and frame.fwhm_px is not None:
+                items.append(ImageInfoItem("FWHM", f"{frame.fwhm_px:.2f} px"))
+            if candidate.difference and candidate.difference.source_path == image_path:
+                title = "Host fit S/N" if candidate.difference.joint_fit else "PSF difference"
+                items.append(ImageInfoItem(title, f"{candidate.difference.snr:+.1f} σ"))
+            sections.append(ImageInfoSection("Current frame", tuple(items)))
+        return ImageInfoPanel(candidate.candidate_id, candidate.filter_name, tuple(sections))
 
     def _toggle_transient_info_panel(self) -> None:
 
@@ -61289,12 +61879,13 @@ class MainWindow(QMainWindow):
         return overlays
 
     def _selected_transient_focus_coordinates(self) -> tuple[float, float] | None:
-        detection = self._selected_transient_detection_for_current_image()
-        if detection is not None:
-            return float(detection.x), float(detection.y)
         candidate = self._selected_transient_candidate()
         if candidate is None or not candidate.detections:
             return None
+        if self._current_transient_source_image is not None:
+            point = self._transient_overlay_position_for_image(candidate, self._current_transient_source_image)
+            if point is not None:
+                return point
         detection = candidate.detections[0]
         return float(detection.x), float(detection.y)
 
@@ -61321,7 +61912,7 @@ class MainWindow(QMainWindow):
         image_path: Path,
     ) -> tuple[float, float] | None:
         detection = self._transient_detection_for_image(candidate, image_path)
-        if detection is not None:
+        if detection is not None and (not candidate.difference or detection.is_difference):
             return float(detection.x), float(detection.y)
         frame_result = self._transient_frame_result_for_image(image_path)
         if frame_result is None or frame_result.wcs_path is None:
@@ -61329,6 +61920,9 @@ class MainWindow(QMainWindow):
         try:
             wcs = WCS(read_header(frame_result.wcs_path))
             x_value, y_value = wcs.world_to_pixel_values(float(candidate.ra_deg), float(candidate.dec_deg))
+            if candidate.difference:
+                x_value += frame_result.registration_dx_px
+                y_value += frame_result.registration_dy_px
         except Exception:
             return None
         if not (np.isfinite(x_value) and np.isfinite(y_value)):
@@ -61488,7 +62082,7 @@ class MainWindow(QMainWindow):
             self._transient_blink_button.blockSignals(True)
             self._transient_blink_button.setChecked(False)
             self._transient_blink_button.blockSignals(False)
-            self.statusBar().showMessage("Select a transient candidate with at least two detections before blinking.", 5000)
+            self.statusBar().showMessage("Select a candidate with at least two measured frames before blinking.", 5000)
             return
         if self._current_transient_source_image is None or self._current_transient_source_image.resolve() not in {path.resolve() for path in paths}:
             self._set_current_transient_image_path(paths[0], reset_view=False, focus_candidate=True)
@@ -64640,6 +65234,7 @@ class MainWindow(QMainWindow):
 
         self._interrupt_and_drop_worker("_transient_search_worker")
 
+        self._reset_transient_review()
         self._current_transient_search_result = None
 
         self._current_transient_source_image = None
@@ -84659,13 +85254,6 @@ class MainWindow(QMainWindow):
             self._create_differential_gear_icon(color_hex=muted_text)
         )
 
-        self._results_filter_button.setFixedSize(
-            _MODE_TOOLBAR_BUTTON_HEIGHT,
-            _MODE_TOOLBAR_BUTTON_HEIGHT,
-        )
-
-        self._results_filter_button.setIconSize(QSize(20, 20))
-
         self._results_filter_button.setStyleSheet(
 
             "QPushButton {"
@@ -84676,7 +85264,7 @@ class MainWindow(QMainWindow):
 
             f"border: 1px solid {card_border};"
 
-            f"border-radius: {_MODE_TOOLBAR_BUTTON_RADIUS_PX}px;"
+            "border-radius: 6px;"
 
             "padding: 0px;"
 
@@ -85142,6 +85730,12 @@ class MainWindow(QMainWindow):
 
             )
 
+            tab_bar_height = self._results_tabs.tabBar().sizeHint().height()
+            corner_size = max(24, min(32, tab_bar_height - 2 if tab_bar_height >= 28 else tab_bar_height))
+            icon_size = max(14, corner_size - 8)
+            self._results_filter_button.setFixedSize(corner_size, corner_size)
+            self._results_filter_button.setIconSize(QSize(icon_size, icon_size))
+
         if hasattr(self, "_info_tabs"):
 
             self._apply_tab_widget_chrome(
@@ -85163,6 +85757,8 @@ class MainWindow(QMainWindow):
                 hover_bg=hover_bg,
 
             )
+
+        self._sync_light_curve_toolbar_button_widths()
 
     def _apply_asteroid_mode_chrome(self) -> None:
 
@@ -85982,7 +86578,12 @@ class MainWindow(QMainWindow):
 
         self._transient_search_button.setFixedHeight(_MODE_TOOLBAR_BUTTON_HEIGHT)
 
-        for button in (self._transient_train_model_button,):
+        self._transient_curve.set_colors(muted_text, accent_name)
+        self._transient_results_table.setStyleSheet(
+            f"QTableWidget::item:selected {{ background-color: {accent_name}; color: {accent_text}; }}"
+            "QTableWidget::item { padding: 3px; }"
+        )
+        for button in (self._transient_train_model_button, self._transient_cancel_button):
 
             button.setFixedHeight(_MODE_TOOLBAR_BUTTON_HEIGHT)
 
@@ -90515,33 +91116,31 @@ class MainWindow(QMainWindow):
 
             return
 
-        widths = [self._fold_plot_button.sizeHint().width(), self._light_curve_filter_button.sizeHint().width()]
+        synced_buttons = [self._fold_plot_button, self._light_curve_filter_button]
 
         if hasattr(self, "_oc_button"):
 
-            widths.append(self._oc_button.sizeHint().width())
+            synced_buttons.append(self._oc_button)
 
         if hasattr(self, "_light_curve_select_button"):
 
-            self._light_curve_select_button.setMinimumWidth(0)
+            synced_buttons.append(self._light_curve_select_button)
 
-            self._light_curve_select_button.setMaximumWidth(16777215)
+        widths: list[int] = []
 
-            widths.append(self._light_curve_select_button.sizeHint().width())
+        for button in synced_buttons:
+
+            button.setMinimumWidth(0)
+
+            button.setMaximumWidth(16777215)
+
+            widths.append(button.sizeHint().width())
 
         target_width = max(widths)
 
-        self._fold_plot_button.setFixedWidth(target_width)
+        for button in synced_buttons:
 
-        self._light_curve_filter_button.setFixedWidth(target_width)
-
-        if hasattr(self, "_oc_button"):
-
-            self._oc_button.setFixedWidth(target_width)
-
-        if hasattr(self, "_light_curve_select_button"):
-
-            self._light_curve_select_button.setFixedWidth(target_width)
+            button.setFixedWidth(target_width)
 
     def _update_fit_period_summary_label(self) -> None:
 
@@ -96405,7 +97004,7 @@ class MainWindow(QMainWindow):
         )
         if dialog.exec() == QDialog.DialogCode.Accepted and dialog.atlas_target is not None:
             self._handle_app_mode_changed(AppMode.SKY_VIEW)
-            self._go_to_sky_view_search_result(dialog.atlas_target)
+            self._go_to_sky_view_search_result(dialog.atlas_target, track=False)
 
     def _open_scan_comps_dialog(self) -> None:
         if self._period_job_active():
@@ -104162,6 +104761,7 @@ class MainWindow(QMainWindow):
 
                 results.append(moon_object)
 
+        results.extend(search_bodies(query, self._sky_view_canvas._comets))
         return tuple(results)
 
     def _current_sky_view_moon_search_object(self) -> SkyAtlasObject | None:
@@ -104197,11 +104797,15 @@ class MainWindow(QMainWindow):
 
             apparent_magnitude = -12.7 - 2.5 * math.log10(illuminated_fraction)
 
+            # Match the same apparent direction the Moon layer tracks. The
+            # catalog transform already includes a local aberration correction.
+            direction = canvas._horizon_vector_from_az_alt(moon_state.azimuth_deg, moon_state.altitude_deg)
+            ra, dec = canvas._vector_to_equatorial(canvas._horizon_to_equatorial_vector(direction))
             return SkyAtlasObject(
                 name="Moon",
                 object_type="Natural Satellite",
-                ra_deg=float(moon_state.ra_deg) % 360.0,
-                dec_deg=float(moon_state.dec_deg),
+                ra_deg=ra,
+                dec_deg=dec,
                 magnitude=apparent_magnitude,
                 catalog="Solar System",
                 aliases=("Luna", "Earth's Moon"),
@@ -104913,7 +105517,7 @@ class MainWindow(QMainWindow):
             if selected and self._sky_view_object_panel.isVisible():
                 minute = int(resolved_time.timestamp() // 60)
                 last_sync_wall = getattr(self, "_sky_view_card_last_sync_wall_time", None)
-                if getattr(self, "_sky_view_card_minute", None) != minute and (
+                if (atlas_body(selected) or getattr(self, "_sky_view_card_minute", None) != minute) and (
                     last_sync_wall is None or (wall_time - float(last_sync_wall)) >= 0.20
                 ):
                     self._sky_view_card_minute = minute

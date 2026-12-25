@@ -8,10 +8,9 @@ import math
 
 from astropy import units as u
 from astropy.coordinates import SkyCoord
-from astropy.stats import sigma_clipped_stats
 from astropy.wcs import WCS
 import numpy as np
-from photutils.detection import DAOStarFinder
+from scipy.spatial import cKDTree
 
 from photometry_app.core.catalogs import CatalogService, summarize_catalog_service_error
 from photometry_app.core.image_io import read_header, read_header_and_shape, read_photometry_image_data
@@ -19,7 +18,10 @@ from photometry_app.core.local_wcs import recover_wcs_racing_available_solvers
 from photometry_app.core.models import CatalogStar, FileScanResult, ObservationMetadata, SolvedField, WcsStatus
 from photometry_app.core.scanner import scan_fits_tree
 from photometry_app.core.settings import AppSettings, resolve_astrometry_timeout_seconds
-from photometry_app.core.wcs import extract_solved_field, infer_astrometry_solve_hints, validate_wcs
+from photometry_app.core.transient_photometry import FrameProfile, detect_peaks, forced_photometry
+from photometry_app.core.transient_scene import distinct_hosts, joint_peaks
+from photometry_app.core.transient_subtraction import DifferencePeak, SubtractionResult, subtract
+from photometry_app.core.wcs import celestial_wcs, extract_solved_field, infer_astrometry_solve_hints, validate_wcs
 
 
 _TRANSIENT_ASTROMETRY_CACHE_NAME = "transient-wcs"
@@ -32,8 +34,6 @@ _DEFAULT_EDGE_MARGIN_FRACTION = 0.0
 _DEFAULT_GAIA_VETO_MAGNITUDE_LIMIT = 18.0
 _DEFAULT_MAX_FRAME_DETECTIONS = 25_000
 _DEFAULT_MAX_CANDIDATE_COUNT = 500
-_DEFAULT_VARIABILITY_SIGMA = 7.0
-_DEFAULT_MIN_FLUX_RATIO = 2.0
 
 
 @dataclass(slots=True)
@@ -45,6 +45,33 @@ class TransientFrameResult:
     wcs_path: Path | None
     solved_via_astrometry: bool = False
     reasons: list[str] = field(default_factory=list)
+    fwhm_px: float | None = None
+    sky_noise: float | None = None
+    relative_scale: float | None = None
+    comparison_count: int = 0
+    gaia_offset_arcsec: float | None = None
+    subtraction_scale: float | None = None
+    registration_dx_px: float = 0.
+    registration_dy_px: float = 0.
+    spatial_psf: bool = False
+    is_reference: bool = False
+    field_star_count: int = 0
+    field_psf: str | None = None
+    field_scale: float | None = None
+    field_scale_error: float | None = None
+    field_matches: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class TransientMeasurement:
+    """Forced flux in reference-frame units, including non-detections."""
+
+    source_path: Path
+    observation_time: datetime | None
+    flux: float
+    flux_uncertainty: float
+    snr: float
+    source_snr: float = 0.
 
 
 @dataclass(slots=True)
@@ -60,6 +87,7 @@ class TransientSourceDetection:
     peak_value: float
     nearest_catalog_name: str | None = None
     nearest_catalog_separation_arcsec: float | None = None
+    is_difference: bool = False
 
 
 @dataclass(slots=True)
@@ -80,6 +108,11 @@ class TransientCandidate:
     variability_snr: float = 0.0
     flux_ratio: float = 0.0
     blink_paths: tuple[Path, ...] = ()
+    measurements: tuple[TransientMeasurement, ...] = ()
+    filter_name: str | None = None
+    confirmation_snr: float = 0.
+    difference: DifferencePeak | None = None
+    direct_change_snr: float = 0.
 
 
 @dataclass(slots=True)
@@ -99,36 +132,22 @@ class TransientSearchResult:
 @dataclass(slots=True)
 class _DetectionGroup:
     detections: list[TransientSourceDetection]
-
-    def add(self, detection: TransientSourceDetection) -> None:
-        for index, existing in enumerate(self.detections):
-            if existing.source_path == detection.source_path:
-                if detection.snr > existing.snr:
-                    self.detections[index] = detection
-                return
-        self.detections.append(detection)
+    difference: DifferencePeak | None = None
+    counterpart: int | None = None
 
     def center(self) -> tuple[float, float]:
+        if self.difference is not None:
+            return self.difference.ra_deg, self.difference.dec_deg
         return _mean_sky_position(self.detections)
 
 
 @dataclass(slots=True)
 class _FrameMeasurementContext:
     frame_result: TransientFrameResult
-    data: np.ndarray
     wcs: WCS
-    global_stddev: float
-
-
-@dataclass(slots=True)
-class _CandidateFrameSignal:
-    frame_result: TransientFrameResult
-    x: float
-    y: float
-    flux: float
-    flux_uncertainty: float
-    snr: float
-    peak_snr: float
+    profile: FrameProfile
+    margin: int
+    data: np.ndarray | None
 
 
 def search_transients_in_folder(
@@ -145,14 +164,31 @@ def search_transients_in_folder(
     gaia_veto_magnitude_limit: float = _DEFAULT_GAIA_VETO_MAGNITUDE_LIMIT,
     max_frame_detections: int = _DEFAULT_MAX_FRAME_DETECTIONS,
     max_candidate_count: int = _DEFAULT_MAX_CANDIDATE_COUNT,
+    use_subtraction: bool = True,
+    spatial_psf: bool = True,
+    reference_frame_count: int = 0,
+    joint_fit: bool = True,
+    covariance_fit: bool = True,
+    field_calibration: bool = True,
+    field_photometry: bool = True,
     catalog_service: CatalogService | None = None,
     astrometry_client_factory: Callable[[str], object] | None = None,
     progress_callback: Callable[[str], None] | None = None,
     cancel_callback: Callable[[], bool] | None = None,
 ) -> TransientSearchResult:
+    """Reserve the first N dated exposures per filter or use leave-one-out at zero.
+
+    With covariance fitting, field_calibration uses comparison stars across
+    the image. Set field_photometry=False to keep the independent stellar
+    profile but use the host annulus for relative brightness.
+    """
+    if reference_frame_count and (not use_subtraction or not 2 <= reference_frame_count <= 32
+                                  or int(reference_frame_count) != reference_frame_count):
+        raise ValueError("A pre-event stack needs subtraction and 2 to 32 reference frames.")
+    reference_frame_count = int(reference_frame_count)
     root_path = Path(root_path).expanduser()
     notes: list[str] = []
-    min_frame_count = max(1, int(min_frame_count))
+    min_frame_count = max(2, int(min_frame_count))
     detection_sigma = max(0.5, float(detection_sigma))
     detection_fwhm = max(0.8, float(detection_fwhm))
     grouping_radius_arcsec = max(0.1, float(grouping_radius_arcsec))
@@ -194,6 +230,17 @@ def search_transients_in_folder(
         )
         return _build_result(root_path, tuple(frame_results), len(files), len(solved_frames), astrometry_solved_count, 0, 0, (), notes)
 
+    by_filter: dict[str, list[TransientFrameResult]] = {}
+    for frame in solved_frames:
+        by_filter.setdefault((frame.metadata.filter_name or "").strip(), []).append(frame)
+    if len(by_filter) > 1:
+        notes.append(f"Comparing {len(by_filter)} filters separately, including any unlabelled frames.")
+    if all(len(frames) < min_frame_count for frames in by_filter.values()):
+        notes.append(f"No single filter has {min_frame_count} solved frames.")
+        return _build_result(root_path, tuple(frame_results), len(files), len(solved_frames),
+                             astrometry_solved_count, 0, 0, (), notes)
+
+    _raise_if_cancelled(cancel_callback)
     resolved_catalog_service = catalog_service or CatalogService(settings.cache_dir / "catalogs")
     sequence_field = _combined_solved_field(solved_frames)
     gaia_stars = _query_gaia_veto_stars(
@@ -203,52 +250,155 @@ def search_transients_in_folder(
         notes,
         progress_callback,
     )
-    catalog_stars_by_key: dict[tuple[str, str], CatalogStar] = {
-        (star.catalog, star.source_id): star
-        for star in gaia_stars
-    }
-    frame_contexts = _load_frame_measurement_contexts(solved_frames, notes)
-    detections: list[TransientSourceDetection] = []
-
-    for index, frame_result in enumerate(solved_frames, start=1):
+    candidates: list[TransientCandidate] = []
+    detected_count = 0
+    for band, frames in by_filter.items():
+        if len(frames) < min_frame_count:
+            notes.append(f"Skipped {band or 'unlabelled'} with only {len(frames)} frame(s).")
+            continue
+        if reference_frame_count:
+            # Reserve by original acquisition order, before any solve/read/PSF
+            # failures. A failed reference must never promote a science visit.
+            inventory = [f for f in frame_results if (f.metadata.filter_name or "").strip() == band]
+            times = [_coerce_utc(f.metadata.date_obs) for f in inventory]
+            label = band or "unlabelled"
+            if None in times or len(set(times)) != len(times):
+                notes.append(f"Skipped {label}. A fixed stack requires distinct DATE-OBS times for every image.")
+                continue
+            if len(inventory) <= reference_frame_count:
+                notes.append(f"Skipped {label}. No later visit after {reference_frame_count} reference images.")
+                continue
+            inventory.sort(key=lambda f: _coerce_utc(f.metadata.date_obs))
+            for f in inventory[:reference_frame_count]:
+                f.is_reference = True
+            notes.append(f"{label} pre-event stack reserved {reference_frame_count} exposures through "
+                         f"{_coerce_utc(inventory[reference_frame_count-1].metadata.date_obs).isoformat()}.")
+        contexts = []
+        detections = []
+        retained_bytes = 0
+        for index, frame in enumerate(frames, start=1):
+            _raise_if_cancelled(cancel_callback)
+            _emit(progress_callback, f"[Transient {index}/{len(frames)}] Detecting point sources in {frame.source_path.name}.")
+            try:
+                assert frame.wcs_path is not None
+                header = read_header(frame.source_path)
+                wcs = celestial_wcs(header if frame.wcs_path == frame.source_path else read_header(frame.wcs_path))
+                data = _read_mono(frame.source_path)
+                margin = max(edge_margin_px, round(min(data.shape) * edge_margin_fraction))
+                profile, peaks = detect_peaks(
+                    data, header=header, fallback_fwhm=detection_fwhm, threshold=detection_sigma,
+                    margin=margin, limit=max_frame_detections,
+                )
+                sources = _project_peaks(frame, wcs, peaks, gaia_stars)
+            except Exception as exc:
+                notes.append(f"Skipped measurement for {frame.source_path.name} ({exc}).")
+                continue
+            frame.fwhm_px = profile.fwhm
+            frame.sky_noise = profile.noise
+            if frame.gaia_offset_arcsec is not None:
+                notes.append(
+                    f"Check WCS for {frame.source_path.name}. Bright peaks show a systematic "
+                    f"{frame.gaia_offset_arcsec:.2f} arcsec offset from Gaia. Positions are unchanged."
+                )
+            # For large sequences reload one image at a time during forced photometry.
+            keep = retained_bytes + data.nbytes <= 512 * 1024**2
+            contexts.append(_FrameMeasurementContext(frame, wcs, profile, margin, data if keep else None))
+            if keep:
+                retained_bytes += data.nbytes
+            del data
+            detections.extend(sources)
+            _emit(progress_callback, f"{len(sources)} peaks, FWHM {profile.fwhm:.2f} px.")
+        detected_count += len(detections)
+        if len(contexts) < min_frame_count:
+            continue
+        n_ref = sum(c.frame_result.is_reference for c in contexts)
+        if not detections and not (joint_fit and n_ref >= 3):
+            continue
+        if reference_frame_count and (n_ref < 2 or n_ref == len(contexts)):
+            notes.append(f"Skipped {band or 'unlabelled'}. Need two usable references and a later visit.")
+            continue
         _raise_if_cancelled(cancel_callback)
-        assert frame_result.solved_field is not None
-        _emit(progress_callback, f"[Transient {index}/{len(solved_frames)}] Detecting point sources in {frame_result.source_path.name}.")
-        frame_detections = _detect_uncataloged_sources(
-            frame_result,
-            gaia_stars,
-            detection_sigma=detection_sigma,
-            detection_fwhm=detection_fwhm,
-            catalog_match_radius_arcsec=catalog_match_radius_arcsec,
-            edge_margin_px=edge_margin_px,
-            edge_margin_fraction=edge_margin_fraction,
-            max_frame_detections=max_frame_detections,
+        widths = [c.profile.fwhm * 3600 * c.wcs.proj_plane_pixel_scales()[0].value for c in contexts]
+        radius = min(grouping_radius_arcsec, .85 * float(np.median(widths)))
+        groups = _group_detections(detections, grouping_radius_arcsec=radius) if detections else []
+        result = None
+        if use_subtraction:
+            direct_sky = SkyCoord([g.center() for g in groups], unit="deg") if groups else SkyCoord([], [], unit="deg")
+            _emit(progress_callback, "Registering stars and measuring same-filter PSFs.")
+            try:
+                result = subtract(
+                    contexts, detections, direct_sky,
+                    load=lambda c: c.data if c.data is not None else _read_mono(c.frame_result.source_path),
+                    check=lambda: _raise_if_cancelled(cancel_callback),
+                    progress=lambda msg: _emit(progress_callback, msg),
+                    # Keep extra residuals for the coverage and blend tests
+                    # while bounding stamp memory in pathological fields.
+                    threshold=detection_sigma, spatial=spatial_psf, check_impulses=joint_fit and n_ref >= 3,
+                    limit=min(max_frame_detections, max(2000, 8 * max_candidate_count)),
+                )
+            except (ValueError, OSError, ArithmeticError) as exc:
+                notes.append(f"Registration failed ({exc}). Using direct measurements.")
+                result = None
+            if result is not None:
+                for i, registration in result.registrations.items():
+                    frame = contexts[i].frame_result
+                    frame.subtraction_scale = registration.scale
+                    frame.spatial_psf = registration.field is not None
+                    frame.registration_dx_px, frame.registration_dy_px = map(float, registration.offset)
+                if spatial_psf:
+                    varying = sum(c.frame_result.spatial_psf for c in contexts)
+                    notes.append(f"Spatial PSF fit on {varying}/{len(result.registrations)} registered frames. "
+                                 "Other registered frames use a constant stellar profile.")
+                if n_ref:
+                    notes.append(f"Pre-event reference uses up to {result.reference_frames} of "
+                                 f"{n_ref} usable earlier visits. Only later visits are searched.")
+                notes.append(f"PSF subtraction used {result.frames}/{len(contexts)} {band or 'unlabelled'} "
+                             f"frames on {result.anchor.name}, with {len(result.peaks)} residual peaks.")
+            else:
+                notes.append(f"No reliable matched reference for {band or 'unlabelled'}. Using direct photometry.")
+            peaks = list(result.peaks) if result else []
+            if joint_fit and n_ref >= 3:
+                _emit(progress_callback, "Fitting local galaxy light and point sources.")
+                host_peaks, count = joint_peaks(
+                    contexts, n_ref, detections, threshold=detection_sigma, covariance=covariance_fit,
+                    notes=notes, spatial=spatial_psf, field_calibration=field_calibration and covariance_fit,
+                    field_photometry=field_photometry,
+                    load=lambda c: c.data if c.data is not None else _read_mono(c.frame_result.source_path),
+                    check=lambda: _raise_if_cancelled(cancel_callback),
+                    progress=lambda msg: _emit(progress_callback, msg),
+                )
+                unique = distinct_hosts(host_peaks, peaks)
+                peaks.extend(unique)
+                if count:
+                    notes.append(f"Joint fit used {count} local scenes in {band or 'unlabelled'}. "
+                                 f"Added {len(unique)} distinct positive residuals.")
+                else:
+                    notes.append(f"No suitable local host for a joint fit in {band or 'unlabelled'}.")
+            _attach_residuals(groups, direct_sky, peaks, contexts, gaia_stars)
+        if not groups:
+            continue
+        _emit(progress_callback, f"Measuring {len(groups)} fixed sky positions in {band or 'unlabelled'} frames.")
+        found = _measure_groups(
+            groups, contexts, min_frame_count=min_frame_count, detection_sigma=detection_sigma,
+            catalog_match_radius_arcsec=catalog_match_radius_arcsec, notes=notes,
+            progress_callback=progress_callback, cancel_callback=cancel_callback,
+            subtraction=result,
         )
-        detections.extend(frame_detections)
-        _emit(
-            progress_callback,
-            f"[Transient {index}/{len(solved_frames)}] Retained {len(frame_detections)} point-source detection(s) for variability screening in {frame_result.source_path.name}.",
-        )
+        notes.append(f"{band or 'Unlabelled'} retained {len(found)} of {len(groups)} sky positions.")
+        candidates.extend(found)
 
-    candidates, screened_group_count, evaluated_group_count = _build_candidates(
-        detections,
-        min_frame_count=min_frame_count,
-        grouping_radius_arcsec=grouping_radius_arcsec,
-        frame_contexts=frame_contexts,
-        detection_sigma=detection_sigma,
-        detection_fwhm=detection_fwhm,
-    )
-    catalog_star_count = len(catalog_stars_by_key)
-    if screened_group_count:
-        notes.append(
-            f"Rejected {screened_group_count} of {evaluated_group_count} source group(s) as static or seeing-driven."
-        )
+    _raise_if_cancelled(cancel_callback)
+    candidates.sort(key=lambda c: (-c.variability_snr, -c.flux_ratio, -c.max_snr))
+    for index, candidate in enumerate(candidates, start=1):
+        candidate.candidate_id = f"TF-{index:03d}"
+        candidate.summary_text = f"{candidate.candidate_id}: {candidate.summary_text}"
+    catalog_star_count = len({(star.catalog, star.source_id) for star in gaia_stars})
     if not candidates:
         notes.append("No variable point-source candidates were found across the solved frame sequence.")
     elif len(candidates) > max_candidate_count:
         notes.append(
             f"Candidate list capped at the strongest {max_candidate_count} object(s); "
-            f"{len(candidates)} repeated uncataloged source group(s) were found before capping."
+            f"{len(candidates)} variable source group(s) were found before capping."
         )
         candidates = candidates[:max_candidate_count]
 
@@ -258,7 +408,7 @@ def search_transients_in_folder(
         len(files),
         len(solved_frames),
         astrometry_solved_count,
-        len(detections),
+        detected_count,
         catalog_star_count,
         tuple(candidates),
         notes,
@@ -404,460 +554,358 @@ def _mean_solved_field_center(solved_fields: list[SolvedField]) -> tuple[float, 
     return _mean_sky_position(pseudo_detections)
 
 
-def _detect_uncataloged_sources(
-    frame_result: TransientFrameResult,
-    gaia_stars: list[CatalogStar],
-    *,
-    detection_sigma: float,
-    detection_fwhm: float,
-    catalog_match_radius_arcsec: float,
-    edge_margin_px: int,
-    edge_margin_fraction: float,
-    max_frame_detections: int = _DEFAULT_MAX_FRAME_DETECTIONS,
-) -> list[TransientSourceDetection]:
-    if frame_result.wcs_path is None:
-        return []
-    data = _as_mono_image(read_photometry_image_data(frame_result.source_path, dtype=float))
-    if data.size == 0:
-        return []
-    finite_mask = np.isfinite(data)
-    if not np.any(finite_mask):
-        return []
-    mean, median_value, stddev = sigma_clipped_stats(data, mask=~finite_mask)
-    del mean
-    if not math.isfinite(float(stddev)) or float(stddev) <= 0.0:
-        return []
-    finder = DAOStarFinder(
-        fwhm=detection_fwhm,
-        threshold=detection_sigma * float(stddev),
-        brightest=max_frame_detections,
-    )
-    sources = finder(data - float(median_value))
-    if sources is None or len(sources) == 0:
-        return []
+def _read_mono(path: Path) -> np.ndarray:
+    data = read_photometry_image_data(path, dtype=np.float32)
+    if data.ndim == 3:
+        if data.shape[0] in {1, 3} and data.shape[-1] not in {1, 3}:
+            data = np.moveaxis(data, 0, -1)
+        data = np.nanmean(data, axis=-1)
+    if data.ndim != 2:
+        raise ValueError("Expected a single image plane or a colour image.")
+    return data
 
-    wcs = WCS(read_header(frame_result.wcs_path))
-    height, width = data.shape
-    edge_margin = max(int(edge_margin_px), int(round(min(width, height) * max(0.0, min(0.45, float(edge_margin_fraction))))))
-    column_names = set(sources.colnames)
-    catalog_coords = _catalog_coordinates(gaia_stars)
-    source_rows = list(sources)
-    source_x_values: list[float] = []
-    source_y_values: list[float] = []
-    valid_rows: list[object] = []
-    for row in source_rows:
-        try:
-            x = float(row["xcentroid"])
-            y = float(row["ycentroid"])
-        except Exception:
-            continue
-        if not (math.isfinite(x) and math.isfinite(y)):
-            continue
-        if x < edge_margin or y < edge_margin or x > width - edge_margin - 1 or y > height - edge_margin - 1:
-            continue
-        source_x_values.append(x)
-        source_y_values.append(y)
-        valid_rows.append(row)
-    if not valid_rows:
+
+def _gaia_offset_warning(sky: SkyCoord, matched: SkyCoord, indices: np.ndarray,
+                         distances: np.ndarray, snr: np.ndarray) -> float | None:
+    """Flag a coherent translation only. Never shift a WCS or change the search."""
+    # Peaks arrive strongest first. Count each nearby reference at most once.
+    close = np.flatnonzero((distances <= 8.) & (snr >= 15.))
+    _, first = np.unique(indices[close], return_index=True)
+    if len(first) < 12:
+        return None
+    keep = close[first]
+    east, north = sky[keep].spherical_offsets_to(matched[keep])
+    offsets = np.column_stack((east.arcsec, north.arcsec))
+    center = np.median(offsets, axis=0)
+    distance = float(np.linalg.norm(center))
+    spread = np.median(np.linalg.norm(offsets - center, axis=1))
+    return distance if distance > max(1., 3*spread) else None
+
+
+def _project_peaks(frame: TransientFrameResult, wcs: WCS, peaks: np.ndarray,
+                   stars: list[CatalogStar]) -> list[TransientSourceDetection]:
+    if not len(peaks):
         return []
-    try:
-        sky_positions = wcs.pixel_to_world(np.asarray(source_x_values, dtype=float), np.asarray(source_y_values, dtype=float))
-    except Exception:
-        return []
-    nearest_indices: np.ndarray | None = None
-    nearest_separations_arcsec: np.ndarray | None = None
-    if catalog_coords is not None:
-        nearest_indices_raw, nearest_separation_raw, _distance = sky_positions.match_to_catalog_sky(catalog_coords)
-        nearest_indices = np.asarray(nearest_indices_raw, dtype=int).reshape(-1)
-        nearest_separations_arcsec = np.asarray(nearest_separation_raw.to_value(u.arcsec), dtype=float).reshape(-1)
-    detections: list[TransientSourceDetection] = []
-    for source_index, row in enumerate(valid_rows):
-        x = source_x_values[source_index]
-        y = source_y_values[source_index]
-        ra_deg = float(np.asarray(sky_positions.ra.deg).reshape(-1)[source_index])
-        dec_deg = float(np.asarray(sky_positions.dec.deg).reshape(-1)[source_index])
-        if not (math.isfinite(ra_deg) and math.isfinite(dec_deg)):
-            continue
-        flux = _finite_table_value(row, "flux", column_names, default=0.0)
-        peak_value = _finite_table_value(row, "peak", column_names, default=0.0)
-        snr = max(0.0, peak_value / float(stddev))
-        if snr < detection_sigma:
-            continue
-        nearest_name: str | None = None
-        nearest_separation: float | None = None
-        if nearest_indices is not None and nearest_separations_arcsec is not None and source_index < len(nearest_indices):
-            nearest_star = gaia_stars[int(nearest_indices[source_index])]
-            nearest_name = nearest_star.name or nearest_star.source_id
-            nearest_separation = float(nearest_separations_arcsec[source_index])
-        detections.append(
-            TransientSourceDetection(
-                source_path=frame_result.source_path,
-                observation_time=_coerce_utc(frame_result.metadata.date_obs),
-                x=x,
-                y=y,
-                ra_deg=ra_deg,
-                dec_deg=dec_deg,
-                snr=snr,
-                flux=flux,
-                peak_value=peak_value,
-                nearest_catalog_name=nearest_name,
-                nearest_catalog_separation_arcsec=nearest_separation,
-            )
+    sky = wcs.pixel_to_world(peaks[:, 0], peaks[:, 1]).icrs
+    valid = np.isfinite(sky.ra.deg) & np.isfinite(sky.dec.deg)
+    sky = sky[valid]
+    ra, dec = sky.ra.deg, sky.dec.deg
+    catalog = _catalog_coordinates(stars)
+    names: list[str | None] = [None] * len(sky)
+    distances: list[float | None] = [None] * len(sky)
+    if catalog is not None and len(sky):
+        indices, separation, _ = sky.match_to_catalog_sky(catalog)
+        names = [stars[i].name or stars[i].source_id for i in indices]
+        distances = separation.arcsec.tolist()
+        frame.gaia_offset_arcsec = _gaia_offset_warning(
+            sky, catalog[indices], indices, separation.arcsec, peaks[valid, 2],
         )
-    return detections
-
-
-def _load_frame_measurement_contexts(
-    frame_results: list[TransientFrameResult],
-    notes: list[str],
-) -> list[_FrameMeasurementContext]:
-    contexts: list[_FrameMeasurementContext] = []
-    for frame_result in frame_results:
-        if frame_result.wcs_path is None:
-            continue
-        try:
-            data = _as_mono_image(read_photometry_image_data(frame_result.source_path, dtype=float))
-            finite_mask = np.isfinite(data)
-            if data.size == 0 or not np.any(finite_mask):
-                continue
-            _mean, _median, stddev = sigma_clipped_stats(data, mask=~finite_mask)
-            global_stddev = float(stddev)
-            if not math.isfinite(global_stddev) or global_stddev <= 0.0:
-                continue
-            contexts.append(
-                _FrameMeasurementContext(
-                    frame_result=frame_result,
-                    data=data,
-                    wcs=WCS(read_header(frame_result.wcs_path)),
-                    global_stddev=global_stddev,
-                )
-            )
-        except Exception as exc:
-            notes.append(f"Skipped variability measurement for {frame_result.source_path.name}: {exc}")
-    return contexts
-
-
-def _build_candidates(
-    detections: list[TransientSourceDetection],
-    *,
-    min_frame_count: int,
-    grouping_radius_arcsec: float,
-    frame_contexts: list[_FrameMeasurementContext],
-    detection_sigma: float,
-    detection_fwhm: float,
-) -> tuple[list[TransientCandidate], int, int]:
-    if not detections or len(frame_contexts) < 2:
-        return [], 0, 0
-    groups = _group_detections(detections, grouping_radius_arcsec=grouping_radius_arcsec)
-    candidates, screened_group_count = _build_candidate_list(
-        groups,
-        min_frame_count=min_frame_count,
-        frame_contexts=frame_contexts,
-        detection_sigma=detection_sigma,
-        detection_fwhm=detection_fwhm,
-    )
-    return candidates, screened_group_count, len(groups)
+    return [
+        TransientSourceDetection(
+            frame.source_path, _coerce_utc(frame.metadata.date_obs),
+            float(x), float(y), float(ra[i]), float(dec[i]), float(snr), float(flux),
+            float(peak), names[i], distances[i],
+        )
+        for i, (x, y, snr, flux, peak) in enumerate(peaks[valid])
+    ]
 
 
 def _group_detections(
-    detections: list[TransientSourceDetection],
-    *,
-    grouping_radius_arcsec: float,
+    detections: list[TransientSourceDetection], *, grouping_radius_arcsec: float,
 ) -> list[_DetectionGroup]:
-    if len(detections) == 1:
-        return [_DetectionGroup(detections=[detections[0]])]
+    # Anchor at the strongest remaining peak. Connected components can join an
+    # entire trail through a chain of near neighbours and scale poorly in time.
+    sky = SkyCoord([d.ra_deg for d in detections], [d.dec_deg for d in detections], unit="deg")
+    xyz = sky.cartesian.xyz.value.T
+    tree = cKDTree(xyz)
+    chord = 2 * math.sin(math.radians(grouping_radius_arcsec / 3600) / 2)
+    assigned = np.zeros(len(detections), dtype=bool)
+    groups = []
+    for i in sorted(range(len(detections)), key=lambda i: -detections[i].snr):
+        if assigned[i]:
+            continue
+        by_path = {}
+        for j in tree.query_ball_point(xyz[i], chord):
+            if assigned[j]:
+                continue
+            assigned[j] = True
+            d = detections[j]
+            if d.source_path not in by_path or d.snr > by_path[d.source_path].snr:
+                by_path[d.source_path] = d
+        groups.append(_DetectionGroup(sorted(by_path.values(), key=_detection_sort_key)))
+    return groups
 
-    coordinates = SkyCoord([detection.ra_deg for detection in detections] * u.deg, [detection.dec_deg for detection in detections] * u.deg)
-    try:
-        left_indices, right_indices, _separations, _distances = coordinates.search_around_sky(
-            coordinates,
-            grouping_radius_arcsec * u.arcsec,
-        )
-    except Exception:
-        return _group_detections_incremental(
-            detections,
-            grouping_radius_arcsec=grouping_radius_arcsec,
-        )
 
-    parents = list(range(len(detections)))
-    ranks = [0] * len(detections)
-
-    def find(index: int) -> int:
-        while parents[index] != index:
-            parents[index] = parents[parents[index]]
-            index = parents[index]
-        return index
-
-    def union(left: int, right: int) -> None:
-        left_root = find(left)
-        right_root = find(right)
-        if left_root == right_root:
-            return
-        if ranks[left_root] < ranks[right_root]:
-            parents[left_root] = right_root
-        elif ranks[left_root] > ranks[right_root]:
-            parents[right_root] = left_root
-        else:
-            parents[right_root] = left_root
-            ranks[left_root] += 1
-
-    for left_index, right_index in zip(left_indices, right_indices, strict=False):
-        left = int(left_index)
-        right = int(right_index)
-        if left != right:
-            union(left, right)
-
-    grouped_detections: dict[int, list[TransientSourceDetection]] = {}
-    for index, detection in enumerate(detections):
-        grouped_detections.setdefault(find(index), []).append(detection)
-
-    groups: list[_DetectionGroup] = []
-    for group_detections in grouped_detections.values():
-        group = _DetectionGroup(detections=[])
-        for detection in sorted(group_detections, key=_detection_sort_key):
-            group.add(detection)
+def _attach_residuals(groups: list[_DetectionGroup], direct_sky: SkyCoord, peaks: list[DifferencePeak],
+                      contexts: list[_FrameMeasurementContext], stars: list[CatalogStar]) -> None:
+    """Seed positions on extended hosts even when no native peak was detected."""
+    if not peaks:
+        return
+    sky = SkyCoord([p.ra_deg for p in peaks], [p.dec_deg for p in peaks], unit="deg")
+    if len(direct_sky):
+        nearest, separation, _ = sky.match_to_catalog_sky(direct_sky)
+    catalog = _catalog_coordinates(stars)
+    if catalog is not None:
+        star_indices, distances, _ = sky.match_to_catalog_sky(catalog)
+    by_path = {c.frame_result.source_path: c for c in contexts}
+    for index, peak in enumerate(peaks):
+        # Keep the original groups intact for ensemble calibration and for
+        # direct recovery if this residual fails the coverage checks.
+        group = _DetectionGroup([], difference=peak)
         groups.append(group)
-    return groups
+        if len(direct_sky) and separation[index].arcsec <= peak.radius_arcsec:
+            group.counterpart = int(nearest[index])
+            if separation[index].arcsec <= .7*peak.radius_arcsec:
+                group.detections.extend(groups[group.counterpart].detections)
+        context = by_path[peak.source_path]
+        x, y = context.wcs.world_to_pixel(sky[index])
+        x += context.frame_result.registration_dx_px
+        y += context.frame_result.registration_dy_px
+        when = _coerce_utc(context.frame_result.metadata.date_obs)
+        star = stars[star_indices[index]] if catalog is not None else None
+        group.detections.append(TransientSourceDetection(
+            peak.source_path, when, float(x), float(y), peak.ra_deg, peak.dec_deg,
+            abs(peak.snr), peak.flux, peak.flux,
+            (star.name or star.source_id) if star else None,
+            float(distances[index].arcsec) if star else None, is_difference=True,
+        ))
 
 
-def _group_detections_incremental(
-    detections: list[TransientSourceDetection],
-    *,
-    grouping_radius_arcsec: float,
-) -> list[_DetectionGroup]:
-    groups: list[_DetectionGroup] = []
-    for detection in sorted(detections, key=_detection_sort_key):
-        matched_group = None
-        detection_coord = SkyCoord(detection.ra_deg * u.deg, detection.dec_deg * u.deg)
-        for group in groups:
-            center_ra, center_dec = group.center()
-            group_coord = SkyCoord(center_ra * u.deg, center_dec * u.deg)
-            if float(detection_coord.separation(group_coord).arcsec) <= grouping_radius_arcsec:
-                matched_group = group
-                break
-        if matched_group is None:
-            groups.append(_DetectionGroup(detections=[detection]))
+def _calibrate(contexts: list[_FrameMeasurementContext], flux: np.ndarray,
+               error: np.ndarray, notes: list[str] | None, direct: np.ndarray) -> None:
+    """Bring the same-filter measurements onto the best ensemble's flux scale."""
+    good = (flux > 10 * error) & direct
+    reference = int(np.argmax(good.sum(axis=1)))
+    exp = [1.0 if c.profile.count_rate else c.frame_result.metadata.exposure_seconds for c in contexts]
+    for i, context in enumerate(contexts):
+        overlap = good[i] & good[reference]
+        ratios = flux[i, overlap] / flux[reference, overlap]
+        if len(ratios):
+            center = np.median(ratios)
+            scatter = np.median(np.abs(ratios - center))
+            ratios = ratios[np.abs(ratios - center) <= max(.05*center, 4*scatter)]
+        frame = context.frame_result
+        if len(ratios) >= 3:
+            scale = float(np.median(ratios))
+            floor = .025
         else:
-            matched_group.add(detection)
-    return groups
+            current, base = exp[i], exp[reference]
+            if current and base and math.isfinite(current) and math.isfinite(base) and min(current, base) > 0:
+                scale = current / base
+                method = "exposure scaling"
+            else:
+                scale = 1.
+                method = "unity scaling (unknown exposure)"
+            floor = .04
+            if notes is not None:
+                notes.append(f"{frame.source_path.name} used {method} with fewer than three comparison stars.")
+        if notes is not None:
+            frame.comparison_count = len(ratios)
+            frame.relative_scale = scale
+        flux[i] /= scale
+        error[i] = np.hypot(error[i] / scale, floor * flux[i])
 
 
-def _build_candidate_list(
-    groups: list[_DetectionGroup],
-    *,
-    min_frame_count: int,
-    frame_contexts: list[_FrameMeasurementContext],
-    detection_sigma: float,
-    detection_fwhm: float,
-) -> tuple[list[TransientCandidate], int]:
-    candidates: list[TransientCandidate] = []
-    screened_group_count = 0
-    for group in groups:
-        detections_for_candidate = tuple(sorted(group.detections, key=_detection_sort_key))
-        ra_deg, dec_deg = _mean_sky_position(detections_for_candidate)
-        frame_signals = _measure_candidate_frame_signals(
-            ra_deg,
-            dec_deg,
-            frame_contexts,
-            detection_fwhm=detection_fwhm,
-        )
-        variability = _candidate_variability_metrics(frame_signals, detection_sigma=detection_sigma)
-        if variability is None or len(frame_signals) < min_frame_count:
-            screened_group_count += 1
-            continue
-        variability_snr, flux_ratio = variability
-        frame_count = sum(1 for signal in frame_signals if signal.flux > 0.0 and signal.snr >= detection_sigma)
-        if frame_count < 1:
-            screened_group_count += 1
-            continue
-        observation_times = [detection.observation_time for detection in detections_for_candidate if detection.observation_time is not None]
-        snr_values = [detection.snr for detection in detections_for_candidate if math.isfinite(detection.snr)]
-        nearest_catalog = min(
-            (
-                (detection.nearest_catalog_separation_arcsec, detection.nearest_catalog_name)
-                for detection in detections_for_candidate
-                if detection.nearest_catalog_separation_arcsec is not None
-            ),
-            default=(None, None),
-            key=lambda item: float("inf") if item[0] is None else float(item[0]),
-        )
-        if nearest_catalog[0] is not None and float(nearest_catalog[0]) <= 5.0 and flux_ratio < _DEFAULT_MIN_FLUX_RATIO:
-            screened_group_count += 1
-            continue
-        median_snr = float(np.median(snr_values)) if snr_values else 0.0
-        max_snr = max(snr_values) if snr_values else 0.0
-        candidate_id = f"TF-{len(candidates) + 1:03d}"
-        first_observation = min(observation_times) if observation_times else None
-        last_observation = max(observation_times) if observation_times else None
-        catalog_text = "no nearby Gaia source"
-        if nearest_catalog[0] is not None:
-            catalog_name = nearest_catalog[1] or "nearest Gaia source"
-            catalog_text = f"nearest Gaia source {catalog_name} at {float(nearest_catalog[0]):.2f} arcsec"
-        summary_text = (
-            f"{candidate_id}: RA {ra_deg:.6f} deg, Dec {dec_deg:.6f} deg; "
-            f"variable by {variability_snr:.1f} sigma (flux ratio {flux_ratio:.1f}); "
-            f"seen above threshold in {frame_count}/{len(frame_signals)} frame(s), median SNR {median_snr:.1f}, {catalog_text}."
-        )
-        blink_paths = tuple(signal.frame_result.source_path for signal in sorted(frame_signals, key=_signal_sort_key))
-        candidates.append(
-            TransientCandidate(
-                candidate_id=candidate_id,
-                ra_deg=ra_deg,
-                dec_deg=dec_deg,
-                frame_count=frame_count,
-                detection_count=len(detections_for_candidate),
-                first_observation=first_observation,
-                last_observation=last_observation,
-                median_snr=median_snr,
-                max_snr=max_snr,
-                nearest_catalog_name=nearest_catalog[1],
-                nearest_catalog_separation_arcsec=nearest_catalog[0],
-                detections=detections_for_candidate,
-                summary_text=summary_text,
-                variability_snr=variability_snr,
-                flux_ratio=flux_ratio,
-                blink_paths=blink_paths,
-            )
-        )
-    candidates.sort(key=lambda candidate: (-candidate.variability_snr, -candidate.flux_ratio, -candidate.max_snr, candidate.candidate_id))
-    for index, candidate in enumerate(candidates, start=1):
-        candidate.candidate_id = f"TF-{index:03d}"
-        candidate.summary_text = candidate.summary_text.replace(candidate.summary_text.split(":", 1)[0], candidate.candidate_id, 1)
-    return candidates, screened_group_count
+def _contrasts(flux: np.ndarray, error: np.ndarray) -> np.ndarray:
+    """Compare single excursions and contiguous bright/faint intervals.
+
+    These are screening statistics, not calibrated false-alarm probabilities.
+    Both sides must carry independent information for a contrast to count.
+    """
+    valid = np.isfinite(flux) & np.isfinite(error) & (error > 0)
+    weight = np.where(valid, 1 / error**2, 0)
+    numerator = np.where(valid, weight * flux, 0)
+    total_w = weight.sum(axis=0)
+    total_f = numerator.sum(axis=0)
+
+    def contrast(w, f):
+        rest = total_w - w
+        with np.errstate(divide="ignore", invalid="ignore"):
+            delta = f/w - (total_f - f)/rest
+            return np.where((w > 0) & (rest > 0), delta/np.sqrt(1/w + 1/rest), 0)
+
+    excursions = contrast(weight, numerator)
+    if len(flux) < 4:
+        return excursions
+    steps = contrast(weight.cumsum(axis=0)[1:-2], numerator.cumsum(axis=0)[1:-2])
+    return np.vstack((excursions, steps))
 
 
-def _measure_candidate_frame_signals(
-    ra_deg: float,
-    dec_deg: float,
-    frame_contexts: list[_FrameMeasurementContext],
-    *,
-    detection_fwhm: float,
-) -> list[_CandidateFrameSignal]:
-    aperture_radius_px = max(3.0, float(detection_fwhm) * 1.75)
-    annulus_inner_radius_px = aperture_radius_px + max(3.0, float(detection_fwhm) * 1.25)
-    annulus_outer_radius_px = annulus_inner_radius_px + max(4.0, float(detection_fwhm) * 1.75)
-    coordinate = SkyCoord(ra_deg * u.deg, dec_deg * u.deg)
-    signals: list[_CandidateFrameSignal] = []
-    for context in frame_contexts:
+def _post_event_contrasts(flux, error, n_ref):
+    """Test each later visit and their joint level against the same earlier mean."""
+    def weighted(f, e):
+        valid = np.isfinite(f) & np.isfinite(e) & (e > 0)
+        weights = np.divide(1., e**2, out=np.zeros_like(e), where=valid)
+        total = weights.sum(axis=0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return np.where(valid, weights*f, 0.).sum(axis=0)/total, 1./total
+
+    base, variance = weighted(flux[:n_ref], error[:n_ref])
+    later, uncertainty = flux[n_ref:], error[n_ref:]
+    scores = (later-base) / np.sqrt(uncertainty**2+variance)
+    if len(later) > 1:
+        joint, var = weighted(later, uncertainty)
+        scores = np.vstack((scores, (joint-base)/np.sqrt(var+variance)))
+    return np.where(np.isfinite(scores), scores, 0.)
+
+
+def _supported_changes(flux, error, check_flux, check_error, cancel_callback, n_ref=0):
+    """Evaluate contrasts in chunks so temporary arrays stay bounded."""
+    scores = np.zeros(flux.shape[1])
+    support = np.zeros_like(scores)
+    chunk = max(1, 250_000 // len(flux))
+    for start in range(0, len(scores), chunk):
+        _raise_if_cancelled(cancel_callback)
+        sl = slice(start, start+chunk)
+        if n_ref:
+            primary = _post_event_contrasts(flux[:, sl], error[:, sl], n_ref)
+            secondary = _post_event_contrasts(check_flux[:, sl], check_error[:, sl], n_ref)
+        else:
+            primary = _contrasts(flux[:, sl], error[:, sl])
+            secondary = _contrasts(check_flux[:, sl], check_error[:, sl])
+        # Require the same contrast and sign at both angular resolutions.
+        # They use the same photons and are not independent evidence.
+        same_sign = secondary * np.sign(primary)
+        supported = np.where(same_sign >= 3., np.abs(primary), 0)
+        best = supported.argmax(axis=0)
+        scores[sl] = supported.max(axis=0)
+        support[sl] = same_sign[best, np.arange(len(best))]
+    return scores, support
+
+
+def _measure_groups(
+    groups: list[_DetectionGroup], contexts: list[_FrameMeasurementContext], *,
+    min_frame_count: int, detection_sigma: float, catalog_match_radius_arcsec: float,
+    notes: list[str], progress_callback: Callable[[str], None] | None,
+    cancel_callback: Callable[[], bool] | None,
+    subtraction: SubtractionResult | None = None,
+) -> list[TransientCandidate]:
+    ra, dec = zip(*(group.center() for group in groups))
+    sky = SkyCoord(np.asarray(ra), np.asarray(dec), unit="deg")
+    flux = np.full((len(contexts), len(groups)), np.nan)
+    error = np.full_like(flux, np.nan)
+    check_flux = np.full_like(flux, np.nan)
+    check_error = np.full_like(flux, np.nan)
+    direct = np.array([g.difference is None for g in groups])
+    scales = np.array([context.wcs.proj_plane_pixel_scales()[0].value for context in contexts])
+    width = max(scales[i] * c.profile.fwhm for i, c in enumerate(contexts))
+    for i, context in enumerate(contexts):
+        _raise_if_cancelled(cancel_callback)
+        path = context.frame_result.source_path
+        _emit(progress_callback, f"[Measure {i+1}/{len(contexts)}] {path.name}")
         try:
-            x_value, y_value = context.wcs.world_to_pixel(coordinate)
-            x = float(np.asarray(x_value).reshape(-1)[0])
-            y = float(np.asarray(y_value).reshape(-1)[0])
-        except Exception:
-            continue
-        measurement = _measure_aperture_signal(
-            context.data,
-            x,
-            y,
-            global_stddev=context.global_stddev,
-            aperture_radius_px=aperture_radius_px,
-            annulus_inner_radius_px=annulus_inner_radius_px,
-            annulus_outer_radius_px=annulus_outer_radius_px,
-        )
-        if measurement is None:
-            continue
-        flux, flux_uncertainty, snr, peak_snr = measurement
-        signals.append(
-            _CandidateFrameSignal(
-                frame_result=context.frame_result,
-                x=x,
-                y=y,
-                flux=flux,
-                flux_uncertainty=flux_uncertainty,
-                snr=snr,
-                peak_snr=peak_snr,
+            x, y = context.wcs.world_to_pixel(sky)
+            # Residual positions are on the anchor grid. The existing
+            # direct groups retain their own native WCS convention.
+            x[~direct] += context.frame_result.registration_dx_px
+            y[~direct] += context.frame_result.registration_dy_px
+            data = context.data if context.data is not None else _read_mono(path)
+            flux[i], error[i], check_flux[i], check_error[i] = forced_photometry(
+                data, x, y, context.profile, context.margin, width / scales[i],
+                check_wings=subtraction is not None,
             )
+            del data
+        except Exception as exc:
+            notes.append(f"Skipped forced photometry for {path.name} ({exc}).")
+        context.data = None
+    _raise_if_cancelled(cancel_callback)
+    # Source detection uses statistical noise. The fractional calibration
+    # floor is for inter-epoch changes only and must not cap the user's S/N.
+    source_snr = flux / error
+    _calibrate(contexts, flux, error, notes, direct)
+    _calibrate(contexts, check_flux, check_error, None, direct)
+    valid = np.isfinite(flux) & np.isfinite(error) & (error > 0)
+    snr = flux / error
+    n_ref = sum(c.frame_result.is_reference for c in contexts)
+    scores, support = _supported_changes(flux, error, check_flux, check_error, cancel_callback, n_ref)
+    measured = valid.sum(axis=0)
+    threshold = np.sqrt(5.5**2 + 2 * np.log(np.maximum(1, measured-1)))
+    above = valid & (source_snr >= detection_sigma)
+    by_path = {c.frame_result.source_path: i for i, c in enumerate(contexts)}
+    residual = np.array([max(abs(g.difference.snr), g.difference.joint_snr) if g.difference is not None
+                         and valid[by_path[g.difference.source_path], j] else 0.
+                         for j, g in enumerate(groups)])
+    # In a well-covered field a direct flux change should leave some
+    # matching residual. Do not veto an event where subtraction lacks data.
+    supported = np.ones(len(groups), dtype=bool)
+    if subtraction is not None:
+        incomplete = np.any(valid[n_ref:, direct] & ~subtraction.coverage[n_ref:], axis=0)
+        supported[direct] = incomplete | (subtraction.support >= 4.3)
+    eligible = above.any(axis=0)
+    for j in np.flatnonzero(residual):
+        # A significant positive residual can be visible even if the
+        # direct local sky is dominated by galaxy structure.
+        peak = groups[j].difference
+        if peak.snr > 0:
+            eligible[j] = True
+            # A stack can qualify even when no single image clears the
+            # threshold. Don't count that stack as a separate detection.
+            if peak.snr >= detection_sigma:
+                above[by_path[peak.source_path], j] = True
+        elif groups[j].counterpart is None and residual[j] < 8.:
+            # A weak negative wing without a source in the reference is
+            # particularly susceptible to subtraction artifacts.
+            residual[j] = 0.
+    accepted = ((measured >= min_frame_count) & eligible
+                & ((direct & supported & (scores >= threshold)) | (residual > 0)))
+    if n_ref:
+        accepted &= (valid[:n_ref].sum(axis=0) >= 2) & valid[n_ref:].any(axis=0)
+    for j in np.flatnonzero(accepted & ~direct):
+        if groups[j].counterpart is not None:
+            accepted[groups[j].counterpart] = False
+    candidates = []
+    for j in np.flatnonzero(accepted):
+        _raise_if_cancelled(cancel_callback)
+        measurements = tuple(
+            TransientMeasurement(
+                context.frame_result.source_path, _coerce_utc(context.frame_result.metadata.date_obs),
+                float(flux[i, j]), float(error[i, j]), float(snr[i, j]), float(source_snr[i, j]),
+            )
+            for i, context in enumerate(contexts) if valid[i, j]
         )
-    return signals
-
-
-def _measure_aperture_signal(
-    data: np.ndarray,
-    x: float,
-    y: float,
-    *,
-    global_stddev: float,
-    aperture_radius_px: float,
-    annulus_inner_radius_px: float,
-    annulus_outer_radius_px: float,
-) -> tuple[float, float, float, float] | None:
-    if not (math.isfinite(x) and math.isfinite(y)):
-        return None
-    height, width = data.shape
-    pad = int(math.ceil(annulus_outer_radius_px)) + 2
-    x_center = int(round(x))
-    y_center = int(round(y))
-    if x_center < pad or y_center < pad or x_center >= width - pad or y_center >= height - pad:
-        return None
-    cutout = np.asarray(data[y_center - pad : y_center + pad + 1, x_center - pad : x_center + pad + 1], dtype=float)
-    yy, xx = np.indices(cutout.shape, dtype=float)
-    xx += x_center - pad
-    yy += y_center - pad
-    radii = np.hypot(xx - x, yy - y)
-    aperture_mask = radii <= aperture_radius_px
-    annulus_mask = (radii >= annulus_inner_radius_px) & (radii <= annulus_outer_radius_px)
-    annulus_values = cutout[annulus_mask]
-    annulus_values = annulus_values[np.isfinite(annulus_values)]
-    if annulus_values.size < 10:
-        return None
-    aperture_values = cutout[aperture_mask]
-    aperture_values = aperture_values[np.isfinite(aperture_values)]
-    if aperture_values.size < 4:
-        return None
-    _mean, local_background, local_stddev = sigma_clipped_stats(annulus_values)
-    local_noise = float(local_stddev)
-    if not math.isfinite(local_noise) or local_noise <= 0.0:
-        local_noise = float(np.nanstd(annulus_values))
-    if not math.isfinite(local_noise) or local_noise <= 0.0:
-        local_noise = global_stddev
-    local_noise = max(local_noise, global_stddev * 0.25, 1e-6)
-    flux = float(np.sum(aperture_values - float(local_background)))
-    flux_uncertainty = local_noise * math.sqrt(float(aperture_values.size))
-    snr = flux / max(flux_uncertainty, 1e-6)
-    peak_snr = (float(np.nanmax(aperture_values)) - float(local_background)) / max(local_noise, 1e-6)
-    return flux, flux_uncertainty, snr, peak_snr
-
-
-def _candidate_variability_metrics(
-    frame_signals: list[_CandidateFrameSignal],
-    *,
-    detection_sigma: float,
-) -> tuple[float, float] | None:
-    if len(frame_signals) < 2:
-        return None
-    finite_signals = [
-        signal
-        for signal in frame_signals
-        if math.isfinite(signal.flux) and math.isfinite(signal.flux_uncertainty) and signal.flux_uncertainty > 0.0
-    ]
-    if len(finite_signals) < 2:
-        return None
-    brightest_signal = max(finite_signals, key=lambda signal: signal.flux)
-    faintest_signal = min(finite_signals, key=lambda signal: signal.flux)
-    if brightest_signal.flux <= 0.0 or brightest_signal.snr < detection_sigma:
-        return None
-    flux_delta = brightest_signal.flux - faintest_signal.flux
-    delta_uncertainty = math.hypot(brightest_signal.flux_uncertainty, faintest_signal.flux_uncertainty)
-    if flux_delta <= 0.0 or delta_uncertainty <= 0.0:
-        return None
-    variability_snr = flux_delta / delta_uncertainty
-    noise_floor = max(brightest_signal.flux_uncertainty, faintest_signal.flux_uncertainty, 1.0)
-    flux_ratio = (brightest_signal.flux + noise_floor) / max(faintest_signal.flux, noise_floor)
-    absence_snr = max(2.0, detection_sigma * 0.55)
-    has_absent_epoch = faintest_signal.flux <= 0.0 or faintest_signal.snr <= absence_snr
-    brightest_peak_signal = max(finite_signals, key=lambda signal: signal.peak_snr)
-    faintest_peak_signal = min(finite_signals, key=lambda signal: signal.peak_snr)
-    peak_ratio = (brightest_peak_signal.peak_snr + 1.0) / max(faintest_peak_signal.peak_snr + 1.0, 1.0)
-    host_background_candidate = (
-        variability_snr >= max(28.0, detection_sigma * 5.0)
-        and flux_ratio >= 1.35
-        and peak_ratio >= 1.45
-    )
-    if variability_snr < max(_DEFAULT_VARIABILITY_SIGMA, detection_sigma * 1.25):
-        return None
-    if flux_ratio < _DEFAULT_MIN_FLUX_RATIO and not has_absent_epoch and not host_background_candidate:
-        return None
-    return float(variability_snr), float(flux_ratio)
+        paths = tuple(m.source_path for m in measurements)
+        detections = tuple(d for d in groups[j].detections if d.source_path in paths and not d.is_difference)
+        position = None
+        if groups[j].difference:
+            position = groups[j].detections[-1]
+            if all(d.source_path != position.source_path for d in detections):
+                detections = tuple(sorted((*detections, position), key=_detection_sort_key))
+        if not detections:
+            continue
+        brightest = max(measurements, key=lambda m: m.flux)
+        faintest = min(measurements, key=lambda m: m.flux)
+        ratio = brightest.flux / max(faintest.flux, faintest.flux_uncertainty)
+        times = [d.observation_time for d in detections if d.observation_time is not None]
+        nearest = position or min(detections, key=lambda d: d.nearest_catalog_separation_arcsec
+                      if d.nearest_catalog_separation_arcsec is not None else math.inf)
+        distance = nearest.nearest_catalog_separation_arcsec
+        catalog_text = "no Gaia comparison"
+        if distance is not None:
+            label = "Gaia match" if distance <= catalog_match_radius_arcsec else "nearest Gaia"
+            catalog_text = f"{label} {nearest.nearest_catalog_name} at {distance:.2f} arcsec"
+        count = int(above[:, j].sum())
+        band = contexts[0].frame_result.metadata.filter_name
+        change = residual[j] if residual[j] else scores[j]
+        method = f"PSF difference S/N {groups[j].difference.snr:+.1f}" if residual[j] else f"change S/N {change:.1f}"
+        if residual[j] and groups[j].difference.joint_fit:
+            method = f"joint host fit S/N {change:+.1f}"
+            if groups[j].difference.covariance_fit and groups[j].difference.joint_snr:
+                method = f"combined host fit score {change:+.1f}"
+        candidates.append(TransientCandidate(
+            candidate_id="", ra_deg=ra[j], dec_deg=dec[j],
+            frame_count=count, detection_count=len(detections),
+            first_observation=min(times, default=None), last_observation=max(times, default=None),
+            median_snr=float(np.median([d.snr for d in detections])), max_snr=max(d.snr for d in detections),
+            nearest_catalog_name=nearest.nearest_catalog_name,
+            nearest_catalog_separation_arcsec=distance, detections=detections,
+            summary_text=(f"RA {ra[j]:.6f} deg, Dec {dec[j]:.6f} deg, {band or 'unlabelled'}, "
+                          f"{method}, flux ratio {ratio:.1f}, "
+                          f"above threshold in {count}/{len(paths)} frames, {catalog_text}."),
+            variability_snr=float(change), flux_ratio=ratio, blink_paths=paths,
+            measurements=measurements, filter_name=band, confirmation_snr=float(support[j]),
+            difference=groups[j].difference if residual[j] else None, direct_change_snr=float(scores[j]),
+        ))
+    return candidates
 
 
 def _build_result(
@@ -928,22 +976,6 @@ def _catalog_coordinates(stars: list[CatalogStar]) -> SkyCoord | None:
     return SkyCoord([star.ra_deg for star in stars] * u.deg, [star.dec_deg for star in stars] * u.deg)
 
 
-def _nearest_catalog_match(
-    ra_deg: float,
-    dec_deg: float,
-    stars: list[CatalogStar],
-    catalog_coords: SkyCoord | None,
-) -> tuple[str | None, float | None]:
-    if catalog_coords is None or not stars:
-        return None, None
-    coordinate = SkyCoord(ra_deg * u.deg, dec_deg * u.deg)
-    index, separation, _distance = coordinate.match_to_catalog_sky(catalog_coords)
-    match_index = int(np.asarray(index).reshape(-1)[0])
-    separation_arcsec = float(np.asarray(separation.to_value(u.arcsec)).reshape(-1)[0])
-    star = stars[match_index]
-    return star.name or star.source_id, separation_arcsec
-
-
 def _mean_sky_position(detections: tuple[TransientSourceDetection, ...] | list[TransientSourceDetection]) -> tuple[float, float]:
     if not detections:
         return 0.0, 0.0
@@ -961,29 +993,6 @@ def _mean_sky_position(detections: tuple[TransientSourceDetection, ...] | list[T
     return ra_deg, dec_deg
 
 
-def _as_mono_image(data: np.ndarray) -> np.ndarray:
-    image = np.asarray(data, dtype=float)
-    if image.ndim == 2:
-        return image
-    if image.ndim == 3:
-        if image.shape[0] in {1, 3} and image.shape[-1] not in {1, 3}:
-            image = np.moveaxis(image, 0, -1)
-        if image.shape[-1] == 1:
-            return np.asarray(image[:, :, 0], dtype=float)
-        return np.asarray(np.nanmean(image, axis=-1), dtype=float)
-    return np.asarray(image.reshape(image.shape[-2:]), dtype=float) if image.ndim > 3 else np.asarray([], dtype=float)
-
-
-def _finite_table_value(row: object, column_name: str, column_names: set[str], *, default: float) -> float:
-    if column_name not in column_names:
-        return default
-    try:
-        value = float(row[column_name])
-    except Exception:
-        return default
-    return value if math.isfinite(value) else default
-
-
 def _file_sort_key(file_result: FileScanResult) -> tuple[datetime, str]:
     timestamp = _coerce_utc(file_result.metadata.date_obs) or datetime.min.replace(tzinfo=UTC)
     return timestamp, file_result.path.name.lower()
@@ -992,11 +1001,6 @@ def _file_sort_key(file_result: FileScanResult) -> tuple[datetime, str]:
 def _detection_sort_key(detection: TransientSourceDetection) -> tuple[datetime, str, float]:
     timestamp = detection.observation_time or datetime.min.replace(tzinfo=UTC)
     return timestamp, detection.source_path.name.lower(), -detection.snr
-
-
-def _signal_sort_key(signal: _CandidateFrameSignal) -> tuple[datetime, str]:
-    timestamp = _coerce_utc(signal.frame_result.metadata.date_obs) or datetime.min.replace(tzinfo=UTC)
-    return timestamp, signal.frame_result.source_path.name.lower()
 
 
 def _coerce_utc(value: datetime | None) -> datetime | None:

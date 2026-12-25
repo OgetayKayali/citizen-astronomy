@@ -1,18 +1,30 @@
 """Validated image downloads and atomic evidence writes."""
 from __future__ import annotations
 
+from contextlib import suppress
 import hashlib
 import json
 import re
 import time
 from urllib.parse import urlsplit
+import warnings
 from astropy.io import fits
 
+from photometry_app.core.research_storage import is_disk_full
 
-def write_json(path, value):
+
+def write_json(path, value, *, storage=None):
+    data = json.dumps(value, allow_nan=False, indent=2).encode("utf8")
+    if storage:
+        storage.check_free(path.parent, len(data))
     temp = path.with_suffix(".part")
-    temp.write_text(json.dumps(value, allow_nan=False, indent=2), encoding="utf8")
-    temp.replace(path)
+    try:
+        temp.write_bytes(data)
+        temp.replace(path)
+    except OSError:
+        with suppress(OSError):
+            temp.unlink(missing_ok=True)
+        raise
 
 
 def digest(path):
@@ -47,15 +59,17 @@ def download(url, path, session, *, before_write=None):
                         handle.write(chunk)
                         if handle.tell() > 80_000_000:
                             raise ValueError("Oversize product")
-            with fits.open(path) as hdus:
-                image = next(hdu for hdu in hdus if hdu.is_image and hdu.header.get("NAXIS")==2)
-                if image.data.size < 10000 or (not atlas and path.name.endswith("sciimg.fits") and "OBSJD" not in image.header):
-                    raise ValueError("Invalid science image")
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", category=fits.verify.VerifyWarning)
+                with fits.open(path) as hdus:
+                    image = next(hdu for hdu in hdus if hdu.is_image and hdu.data is not None and hdu.data.ndim == 2)
+                    if image.data.size < 10000 or (not atlas and path.name.endswith("sciimg.fits") and "OBSJD" not in image.header):
+                        raise ValueError("Invalid science image")
             return digest(path)
         except Exception as exc:
             if created:
                 path.unlink()
-            if retry == 2 or isinstance(exc, InterruptedError):
+            if retry == 2 or isinstance(exc, InterruptedError) or is_disk_full(exc):
                 raise
             print("Retrying", str(exc), flush=True)
             time.sleep(5 * (retry+1))

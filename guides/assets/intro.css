@@ -68,6 +68,15 @@ main article { display: flex; flex-direction: column; align-items: start }
 article .label { margin: 20px 0 6px }
 article p:not(.label) { margin: 9px 0 14px; font-size: .94rem }
 article > a { margin-top: auto }
+.home-tools { display: grid; grid-template-columns: 1fr 1fr; background: var(--panel); padding-block: clamp(32px,3vw,48px) }
+.home-tools article { position: relative; padding-left: clamp(90px,9vw,136px) }
+.home-tools article:first-child { padding-right: 3vw }
+.home-tools article + article { border-left: 1px solid #324857; padding-left: calc(clamp(90px,9vw,136px) + 3vw) }
+.home-tools svg { position: absolute; left: 0; top: 0; width: clamp(76px,7.6vw,112px); color: var(--accent) }
+.home-tools article + article svg { left: 3vw }
+.home-tools h2 { font-size: clamp(1.5rem,2.1vw,2rem); letter-spacing: -.04em }
+.home-tools article p { max-width: 58ch; margin: 12px 0 16px; text-wrap: pretty }
+.home-tools a span { margin-left: .35em }
 .projects figure { width: 100%; overflow: hidden; border: 1px solid var(--edge); background: var(--panel); border-radius: 6px }
 .projects .screen { border: 0; border-radius: 0 }
 .projects img, .projects video { display: block; width: 100%; aspect-ratio: 1.55; object-fit: contain }
@@ -108,6 +117,10 @@ footer span { margin-right: auto }
     .projects figcaption { font-size: .75rem; padding-inline: 9px }
 }
 @media (max-width: 860px) {
+    .home-tools { grid-template-columns: 1fr; gap: 24px }
+    .home-tools article:first-child { padding-right: 0 }
+    .home-tools article + article { border: 0; border-top: 1px solid var(--edge); padding: 24px 0 0 90px }
+    .home-tools article + article svg { left: 0; top: 24px }
     .hero, #explore, #install { grid-template-columns: 1fr; gap: 28px }
     .intro, #explore p:not(.label) { max-width: 60ch }
     main h1 { font-size: clamp(2.45rem,11vw,4rem) }
@@ -116,6 +129,9 @@ footer span { margin-right: auto }
     .films { justify-content: space-between }
 }
 @media (max-width: 640px) {
+    .home-tools article, .home-tools article + article { padding-left: 0 }
+    .home-tools svg { width: 48px }
+    .home-tools h2 { display: flex; align-items: center; min-height: 44px; padding-left: 60px }
     .projects, .lessons { grid-template-columns: minmax(0,1fr) }
     .lessons article:nth-child(n) { grid-column: auto }
     .projects figcaption { flex-direction: row; justify-content: space-between; padding-top: 0; min-height: 46px; font-size: .8rem }

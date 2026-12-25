@@ -14,6 +14,8 @@ from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPixmap, 
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
 from photometry_app.core.sky_atlas import sky_atlas_bayer_designation
+from photometry_app.core.sky_atlas_bodies import BY_NAME, Body, atlas_body
+from photometry_app.core.sky_atlas_ephemeris import altitude_track
 from photometry_app.core.variable_ephemeris import TonightScheduleSample, _observer_location, _resolve_timezone, _sample_tonight_schedule
 
 
@@ -47,7 +49,7 @@ def category_color(kind):
         return "#8de4d2"
     if "star" in kind and "cloud" not in kind:
         return "#b7d9ff"
-    if kind in ("natural satellite", "moon", "planet", "dwarf planet"):
+    if kind in ("natural satellite", "moon", "planet", "dwarf planet", "asteroid", "comet"):
         return "#f5c8a8"
     return "#b5cadc"
 
@@ -71,7 +73,7 @@ class ObjectCardScroll(QScrollArea):
 
 
 def _analytic_track_samples(start_utc, end_utc, lat, lon, elev, ra, dec, body, sample_count=289):
-    """Fast vectorized ERFA/NumPy overnight altitude sampler (<0.5 ms vs ~100 ms Astropy)."""
+    """Sample the target and twilight together across the local observing night."""
     duration_seconds = max(60.0, (end_utc - start_utc).total_seconds())
     offsets = [
         start_utc + timedelta(seconds=duration_seconds * index / (sample_count - 1))
@@ -113,6 +115,10 @@ def _analytic_track_samples(start_utc, end_utc, lat, lon, elev, ra, dec, body, s
         from photometry_app.ui.moon_system import analytic_moon_altitudes_deg
 
         star_alts = analytic_moon_altitudes_deg(offsets, float(lat), float(lon), float(elev))
+    elif isinstance(body, Body) or body in BY_NAME:
+        star_alts = altitude_track(body if isinstance(body, Body) else BY_NAME[body], offsets, (lat, lon, elev))
+        if star_alts is None or not np.all(np.isfinite(star_alts)):
+            return ()
     elif ra is not None and dec is not None:
         ra_rad = math.radians(float(ra))
         dec_rad = math.radians(float(dec))
@@ -144,6 +150,10 @@ def _track(key):
     # Sample elapsed time in UTC so clock changes preserve both occurrences of a local hour.
     start_utc = start.astimezone(UTC)
     end_utc = end.astimezone(UTC)
+    if isinstance(body, Body) or body in BY_NAME:
+        # A missing satellite kernel must not fall through to a fixed RA/Dec
+        # or an Astropy lookup for an unsupported moon name.
+        return _analytic_track_samples(start_utc, end_utc, lat, lon, elev, ra, dec, body)
     if body in (None, "sun", "moon"):
         try:
             samples = _analytic_track_samples(start_utc, end_utc, lat, lon, elev, ra, dec, body, sample_count=289)
@@ -425,6 +435,8 @@ class ObjectNightPanel(QWidget):
             local = now.astimezone(zone)
             day = local.date() - timedelta(days=int(local.hour < 12))
             body = obj.name.casefold() if obj.catalog.casefold() == "solar system" else None
+            if obj.comet:
+                body = atlas_body(obj)
             target_identity = (
                 zone_name,
                 canvas._observer_latitude_deg,

@@ -4,18 +4,20 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
+from time import monotonic
 from uuid import uuid4
 
 from PySide6.QtCore import QCoreApplication, QProcess, QProcessEnvironment
 
 
-def _run_cached_case(app, exe, lease, report):
+def _run_case(app, exe, lease, report=None):
     with tempfile.TemporaryDirectory(prefix="cast-worker-test-") as directory:
         root = Path(directory)
         dest = root / "CitizenAstronomy" / "Research" / lease["id"]
-        dest.mkdir(parents=True)
-        fingerprint = hashlib.sha256(json.dumps(lease["manifest"], sort_keys=True).encode()).hexdigest()
-        (dest / "submission.json").write_text(json.dumps(dict(fingerprint=fingerprint, report=report)))
+        if report is not None:
+            dest.mkdir(parents=True)
+            fingerprint = hashlib.sha256(json.dumps(lease["manifest"], sort_keys=True).encode()).hexdigest()
+            (dest / "submission.json").write_text(json.dumps(dict(fingerprint=fingerprint, report=report)))
         worker = QProcess(app)
         env = QProcessEnvironment.systemEnvironment()
         env.insert("LOCALAPPDATA", directory)
@@ -26,25 +28,39 @@ def _run_cached_case(app, exe, lease, report):
             raise RuntimeError(worker.errorString())
         try:
             worker.write(json.dumps(dict(lease=lease, cores=1, scratch=directory)).encode() + b"\n")
-            for expected in ("Preparing analysis", "Checking report", "report"):
-                if not worker.canReadLine():
-                    worker.waitForReadyRead(90000)
+            # A cached report skips importing the TESS pipeline. For a fresh tile
+            # stop at the checkpoint before the first network request.
+            stages = (("Preparing analysis", "Checking report", "report") if report is not None
+                      else ("Preparing analysis", "Reading TESS cube metadata", "cancelled"))
+            for expected in stages:
+                deadline = monotonic() + 90
+                while not worker.canReadLine() and worker.state() != QProcess.ProcessState.NotRunning:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        break
+                    worker.waitForReadyRead(max(1, int(remaining * 1000)))
                 if not worker.canReadLine():
                     raise RuntimeError(f"Missing {expected}, status {worker.state()}, "
                                        f"exit {worker.exitCode()}, stderr {bytes(worker.readAllStandardError())[:500]!r}")
                 event = json.loads(bytes(worker.readLine()))
-                if expected == "report":
+                if expected == "cancelled":
+                    if event.get("error") != "EOFError":
+                        raise RuntimeError(f"Expected a cancelled worker, received {event}")
+                elif expected == "report":
                     if event.get("report") != report:
                         raise RuntimeError(f"Invalid report {event}")
                 elif event.get("stage") != expected:
                     raise RuntimeError(f"Expected {expected}, received {event}")
+                elif expected == "Reading TESS cube metadata":
+                    worker.closeWriteChannel()
                 else:
                     worker.write(b"go\n")
                 print(expected, flush=True)
             if worker.state() != QProcess.ProcessState.NotRunning:
                 if not worker.waitForFinished(15000):
                     raise RuntimeError("Worker failed to exit")
-            if worker.exitCode() or worker.exitStatus() != QProcess.ExitStatus.NormalExit:
+            expected_exit = 0 if report is not None else 1
+            if worker.exitCode() != expected_exit or worker.exitStatus() != QProcess.ExitStatus.NormalExit:
                 raise RuntimeError("Worker failed")
         finally:
             if worker.state() != QProcess.ProcessState.NotRunning:
@@ -56,7 +72,7 @@ def check(exe):
     app = QCoreApplication.instance() or QCoreApplication([])
     ztf_batch = dict(id="ztf_20190209_000570_zr_c07_q3", ra=143., dec=17.,
                      frames=[[f"20190209{100000*i}", 2458523.5+i/10, 30, 2] for i in range(1, 5)])
-    _run_cached_case(
+    _run_case(
         app, exe,
         dict(id=str(uuid4()), manifest=ztf_batch),
         dict(tracks=1, unmatched=0, coverage=4, sample=[], shuffled=0),
@@ -75,11 +91,17 @@ def check(exe):
             jitter_rms_px=0.01, inverted_hits=0, candidates=[],
         ),
     )
-    _run_cached_case(
-        app, exe,
-        dict(id=str(uuid4()), engine_version="cast-tess-diff-v1", science_version=3, manifest=tess_batch),
-        tess_report,
-    )
+    lease = dict(id=str(uuid4()), engine_version="cast-tess-diff-v1", science_version=3, manifest=tess_batch)
+    _run_case(app, exe, lease, tess_report)
+    _run_case(app, exe, lease)
+    eb = dict(lease, id=str(uuid4()), engine_version="cast-tess-eb-v1", science_version=4)
+    eb_report = dict(tess_report, science=dict(
+        version=4, engine=eb["engine_version"], assignment=eb["id"], id=tess_batch["id"],
+        sector=56, camera=2, ccd=3, tile_sha256="a"*64, n_cadences_good=390,
+        targets_owned=4, targets_searched=4, skipped_tics=[], candidates=[],
+    ))
+    _run_case(app, exe, eb, eb_report)
+    _run_case(app, exe, eb)
 
 
 if __name__ == "__main__":

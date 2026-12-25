@@ -175,18 +175,41 @@ def query_field(
             }
             query = {"epoch_utc": epoch, "params": params, "ok": False, "predictions": []}
             queries.append(query)
-            for attempt in range(2):
+            for attempt in range(4):
                 query["retrieved_utc"] = datetime.now(UTC).isoformat()
                 try:
                     response = session.get(_URL, params=params, timeout=(10, 45))
                     response.raise_for_status()
                     ticket, predictions = _parse_cone(response.content, params)
                 except requests.RequestException as exc:
-                    if attempt == 0 and (exc.response is None or exc.response.status_code in (502, 503, 504)):
-                        time.sleep(2)
+                    status = exc.response.status_code if exc.response is not None else None
+                    if attempt < 3 and (status is None or status in (429, 500, 502, 503, 504)):
+                        retry_after = exc.response.headers.get("Retry-After", "") if exc.response is not None else ""
+                        wait = (2, 5, 10)[attempt]
+                        if retry_after.isdigit():
+                            wait = max(wait, min(30, int(retry_after)))
+                        time.sleep(wait)
                         continue
                     query["error"] = str(exc)[:500]
                 except (ValueError, KeyError, TypeError, ET.ParseError) as exc:
+                    msg = str(exc).lower()
+                    if attempt < 3 and any(
+                        m in msg
+                        for m in (
+                            "connection closed",
+                            "connection reset",
+                            "connection refused",
+                            "timed out",
+                            "temporarily unavailable",
+                            "resource temporarily",
+                            "too many",
+                            "service unavailable",
+                            "broken pipe",
+                            "try again",
+                        )
+                    ):
+                        time.sleep((2, 5, 10)[attempt])
+                        continue
                     query["error"] = f"Invalid catalog response ({exc})"
                 else:
                     query.update(ok=True, ticket=ticket, predictions=predictions)
@@ -322,7 +345,11 @@ def _jpl_nearest(response: dict, params: dict) -> tuple[float | None, str | None
     signature = response["signature"]
     if signature["version"] != "1.1" or signature["source"] != "NASA/JPL Small-Body Identification API":
         raise ValueError("Unknown JPL SB_IDENT response version or source")
-    if response.get("error") or response.get("warning"):
+    if response.get("error"):
+        raise ValueError("JPL error or warning")
+    warning = response.get("warning")
+    empty_warning = isinstance(warning, str) and warning.strip().lower() == "no matching records"
+    if warning and not empty_warning:
         raise ValueError("JPL error or warning")
     for key, value in params.items():
         echoed = response["summary"][key]
@@ -331,6 +358,10 @@ def _jpl_nearest(response: dict, params: dict) -> tuple[float | None, str | None
                 continue
         if echoed != value:
             raise ValueError(f"Mismatched JPL {key}")
+    if empty_warning:
+        if response.get("data_second_pass") or response.get("n_second_pass") not in (None, 0):
+            raise ValueError("Incomplete JPL second-pass data")
+        return None, None
     count = response["n_second_pass"]
     rows = response.get("data_second_pass", [])
     if type(count) is not int or not isinstance(rows, list) or count != len(rows):

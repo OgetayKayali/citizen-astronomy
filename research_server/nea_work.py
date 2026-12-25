@@ -7,17 +7,21 @@ import math
 import re
 
 if __package__:
-    from . import tess_work, ztf_work
+    from . import oc_work, tess_work, ztf_work
 else:
+    import oc_work
     import tess_work
     import ztf_work
 
 NEA_ENGINE = "cast-nea-track-v1"
 NEA_FOLLOWUP = "cast-nea-followup-v1"
 TESS_ENGINE = tess_work.TESS_ENGINE
+EB_ENGINE = tess_work.EB_ENGINE
 TESS_FOLLOWUP = tess_work.TESS_FOLLOWUP
-SURVEY_ENGINES = (ztf_work.ENGINE, NEA_ENGINE, TESS_ENGINE)
-FOLLOWUP_ENGINES = (ztf_work.RECOVERY, NEA_FOLLOWUP, TESS_FOLLOWUP)
+OC_ENGINE = oc_work.OC_ENGINE
+OC_FOLLOWUP = oc_work.OC_FOLLOWUP
+SURVEY_ENGINES = (ztf_work.ENGINE, NEA_ENGINE, *tess_work.TESS_SURVEYS, OC_ENGINE)
+FOLLOWUP_ENGINES = (ztf_work.RECOVERY, NEA_FOLLOWUP, TESS_FOLLOWUP, OC_FOLLOWUP)
 ALL_ENGINES = (*SURVEY_ENGINES, *FOLLOWUP_ENGINES)
 
 NOIRLAB = "https://astroarchive.noirlab.edu/api/retrieve/"
@@ -432,7 +436,15 @@ def validate_nea_report(data: dict, frame_count: int, *, followup: bool = False)
 
 
 def expand_any(unit: dict, engine: str | None = None) -> dict:
-    if engine in (TESS_ENGINE, TESS_FOLLOWUP) or tess_work.is_tess_manifest(unit):
+    if engine == OC_ENGINE and oc_work.is_oc_followup(unit):
+        raise ValueError("O-C survey requires a survey batch")
+    if engine == OC_FOLLOWUP and not oc_work.is_oc_followup(unit):
+        raise ValueError("O-C follow-up requires a follow-up batch")
+    if engine in oc_work.OC_ENGINES or oc_work.is_oc_manifest(unit):
+        return oc_work.expand_oc(unit)
+    if engine == EB_ENGINE and tess_work.is_tess_followup(unit):
+        raise ValueError("Binary Star Survey requires a survey tile")
+    if engine in (*tess_work.TESS_SURVEYS, TESS_FOLLOWUP) or tess_work.is_tess_manifest(unit):
         return tess_work.expand_tess(unit)
     if engine in (NEA_ENGINE, NEA_FOLLOWUP) or is_nea_manifest(unit):
         return expand_nea(unit)
@@ -440,7 +452,9 @@ def expand_any(unit: dict, engine: str | None = None) -> dict:
 
 
 def compact_any(batch: dict, engine: str | None = None) -> dict:
-    if engine == TESS_ENGINE or tess_work.is_tess_manifest(batch):
+    if engine == OC_ENGINE or oc_work.is_oc_manifest(batch):
+        return oc_work.compact_oc(batch)
+    if engine in tess_work.TESS_SURVEYS or tess_work.is_tess_manifest(batch):
         return tess_work.compact_tess(batch)
     if engine == NEA_ENGINE:
         return compact_nea(batch)
@@ -451,7 +465,12 @@ def compact_any(batch: dict, engine: str | None = None) -> dict:
     return ztf_work.compact(batch)
 
 
-def validate_any_report(data: dict, frame_count: int, *, engine: str, science: bool = False) -> dict:
+def validate_any_report(data: dict, frame_count: int, *, engine: str, science: bool = False,
+                        unit=None, assignment=None) -> dict:
+    if engine in oc_work.OC_ENGINES:
+        return oc_work.validate_oc_report(data, unit, assignment, followup=(engine == OC_FOLLOWUP))
+    if engine == EB_ENGINE:
+        return tess_work.validate_eb_report(data, unit, assignment)
     if engine in (TESS_ENGINE, TESS_FOLLOWUP):
         return tess_work.validate_tess_report(data, frame_count, followup=(engine == TESS_FOLLOWUP))
     if engine in (NEA_ENGINE, NEA_FOLLOWUP):

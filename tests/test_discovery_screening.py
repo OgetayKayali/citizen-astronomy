@@ -222,3 +222,51 @@ def test_jpl_error_backoff(jpl):
         assert result["status"] == "unverified"
     get.assert_called_once()
     assert "backoff" in result["error"]
+
+
+def test_jpl_no_matching_records_warning_is_unmatched(jpl):
+    _, data = jpl
+    data.clear()
+    data.update(
+        signature={"version": "1.1", "source": "NASA/JPL Small-Body Identification API"},
+        warning="no matching records",
+    )
+    result = screening.jpl_veto(TRACK, observatory_code="I41")
+    assert result["status"] == "unmatched"
+    assert result["name"] is None
+    assert result["residual_arcsec"] is None
+
+
+@pytest.mark.parametrize("fault", [
+    {"warning": "truncated output", "n_second_pass": 0, "data_second_pass": []},
+    {"warning": "no matching records", "n_second_pass": 1, "data_second_pass": []},
+    {"warning": "no matching records", "data_second_pass": [["obj", "1.0"]]},
+])
+def test_jpl_other_or_inconsistent_warning_rejected(jpl, fault):
+    _, data = jpl
+    data.clear()
+    data.update(signature={"version": "1.1", "source": "NASA/JPL Small-Body Identification API"}, **fault)
+    assert screening.jpl_veto(TRACK, observatory_code="I41")["status"] == "unverified"
+
+
+def test_skybot_retries_transient_http_errors_up_to_four_attempts():
+    attempts = 0
+
+    def get(url, *, params, timeout):
+        nonlocal attempts
+        attempts += 1
+        response = requests.Response()
+        if attempts < 3:
+            response.status_code = 429 if attempts == 1 else 503
+            response.headers["Retry-After"] = "3"
+            return response
+        response.status_code = 200
+        response._content = _response(params, [("123", "Rock", "MB", 24, .1, 14.4, 0, 0, 0)])
+        return response
+
+    sleeps = []
+    with patch.object(requests.Session, "get", side_effect=get), patch.object(screening.time, "sleep", sleeps.append):
+        report = screening.query_field([TIMES[0]], **FIELD)
+    assert report["queries"][0]["ok"] is True
+    assert attempts == 3
+    assert sleeps == [3, 5]

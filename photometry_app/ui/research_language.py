@@ -37,11 +37,11 @@ _STAGES = {
     "Aligning follow-up images": "Lining up the follow-up images",
     "Testing predicted NEA trajectory": "Checking the predicted near-Earth asteroid path against background sky",
     "Checking track shape and SkyBoT": "Checking candidate trails and comparing with known objects",
-    "Reading TESS cube metadata": "Reading NASA TESS sector cube metadata",
-    "Cleaning background and tracking spacecraft jitter": "Cleaning TESS sky background and tracking spacecraft jitter",
-    "Extracting multi-aperture star photometry": "Measuring brightness of stars across the TESS tile",
-    "Running differential photometry and SysRem detrending": "Running differential photometry against quiet comparison stars",
-    "Searching for repeating transits, single dips, and inverted controls": "Searching for repeating transits, single dips, and null controls",
+    "Reading TESS cube metadata": "Reading the TESS image index",
+    "Cleaning background and tracking spacecraft jitter": "Correcting background light and spacecraft motion",
+    "Extracting multi-aperture star photometry": "Measuring star brightness",
+    "Running differential photometry and SysRem detrending": "Comparing nearby stars",
+    "Searching for repeating transits, single dips, and inverted controls": "Searching for transits",
     "Cleaning follow-up TESS cutout": "Cleaning multi-sector TESS follow-up cutout",
     "Measuring differential light curve in follow-up sector": "Measuring differential light curve in the follow-up sector",
     "Testing predicted transit ephemeris and phase controls": "Checking predicted transit times and phase-shifted controls",
@@ -60,8 +60,118 @@ def stage_text(stage):
     return _STAGES.get(stage, stage)
 
 
+def log_step(stage):
+    """Group repeated image, detector-row and speed-band checkpoints."""
+    for prefix, message in (
+        ("Downloading image", "Downloading telescope images"),
+        ("Downloading TESS", "Downloading the TESS pixel tile"),
+        ("Scanning speed band", "Searching for fast-moving asteroids"),
+        ("Running time-shuffled", "Checking for false matches"),
+        ("Searching for eclipses", "Searching light curves for eclipses"),
+        ("Searching for repeating", "Searching light curves for transits"),
+        ("Detecting sources", "Searching for asteroids in the images"),
+        ("Saving local evidence", "Saving measurements on this computer"),
+        ("Preparing TESS report", "Preparing the report for review"),
+    ):
+        if stage.startswith(prefix):
+            return message
+    return stage_text(stage)
+
+
+def local_result(report, batch):
+    """Describe validated local signals separately from reviewed My research findings."""
+    science = report.get("science", {})
+    version = science.get("version")
+    count = report.get("unmatched", 0)
+    coverage = report.get("coverage", 0)
+    shuffled = report.get("shuffled", 0)
+    if version in (3, 4):
+        sector = science.get("sector")
+        location = f" in TESS Sector {sector}" if sector else ""
+        if not coverage:
+            return "No usable stars in this tile. Measurements need review."
+        if version == 3 and (shuffled > 3 or count > 32):
+            return f"Measured {coverage:,} stars{location}. The control checks need review."
+        if "followup" in report:
+            if report["followup"].get("supported"):
+                return f"Another dip matches the predicted transit{location}. Review needed."
+            return f"Checked the predicted transit{location}. No supporting signal."
+        for candidate in science.get("candidates", []):
+            if version == 4 and candidate.get("shortlist"):
+                return f"Possible eclipsing binary · TIC {candidate['tic_id']}{location}. Review needed."
+            if version == 3 and candidate.get("quality"):
+                return f"Possible exoplanet transit · TIC {candidate['tic_id']}{location}. Review needed."
+        return f"Your computer checked {coverage:,} star{'s' if coverage != 1 else ''}{location}. No signal passed local checks."
+    tracks = science.get("tracks", [])
+    if not coverage or any(t.get("status") == "unverified" for t in tracks):
+        return "Image analysis complete. Catalog checks need review."
+    if version == 2:
+        reg = science.get("registration", {})
+        if (shuffled > 5 or count > 128 or reg.get("common_valid_frac", 0) < .13
+                or reg.get("max_holdout_median_px", 2) > 1):
+            return "Moving-object search complete. Quality checks need review."
+    elif version == 1 and ("split" not in report and coverage != len(science.get("hashes", []))
+                           or count > 64):
+        return "Moving-object search complete. Catalog checks need review."
+    if count and any(t.get("status") == "unmatched" and t.get("quality", True) for t in tracks):
+        return f"Possible asteroid candidate · {observations(batch)}. No initial catalog match."
+    if count:
+        return "Possible motion needs review."
+    return f"Your computer checked {coverage:,} image{'s' if coverage != 1 else ''}. No new candidates flagged."
+
+
+def _tess_report(item):
+    # Older servers sent only the batch key.
+    return ((item.get("engine_version") or "").startswith("cast-tess-")
+            or item.get("batch_key", "").startswith(("tess_", "tessfup_")))
+
+
+def research_finding(item):
+    """Only present server-vetted leads. Counts alone include artifacts."""
+    if item.get("verdict") == "rejected" or item.get("analysis") not in ("single", "reproduced"):
+        return None
+    finding = item.get("finding")
+    if finding == "followup":
+        if _tess_report(item):
+            return ("Your computer found another dip in starlight",
+                    "The signal appeared in another set of TESS observations. Its cause still needs checking.")
+        return ("Your computer helped trace a moving object",
+                "Follow-up images support the predicted path. The team can now check the orbit.")
+    if _tess_report(item):
+        if finding == "transit_repeat":
+            return ("Your search helped link dips in starlight",
+                    "TESS recorded dips in more than one observing sector. More checks are needed to tell what caused them.")
+        if finding == "transit":
+            return ("Your computer spotted a possible transit",
+                    "A star dimmed in the TESS images you analyzed. The team still needs to check what caused the dip.")
+    elif finding == "asteroid":
+        return ("Your computer helped identify an asteroid candidate",
+                "Images from different nights show a similar path. Catalog checks found no match. "
+                "More observations will help identify the object.")
+    elif finding == "motion":
+        return ("Your computer spotted a possible moving object",
+                "The signal has no catalog match so far. Observations from another night would help check the path.")
+    return None
+
+
 def report_summary(item):
     count, unknown = item["tracks"], item["unmatched"]
+    if item.get("engine_version") == "cast-tess-eb-v1":
+        stars = item.get("coverage", 0)
+        if not stars:
+            return "No usable stars in this tile. Coverage needs review."
+        if not count:
+            return f"Searched {stars:,} star{'s' if stars != 1 else ''} for eclipses. No candidates found."
+        return (f"Searched {stars:,} star{'s' if stars != 1 else ''} for eclipses. "
+                f"Flagged {unknown:,} of {count:,} possible binaries for review.")
+    if _tess_report(item):
+        stars = item.get("coverage")
+        measured = (f"Your computer measured the brightness of {stars:,} star{'s' if stars != 1 else ''}. "
+                    if stars else "")
+        if not count:
+            return measured + "No transit signals were detected."
+        return measured + (f"Initial checks flagged {unknown:,} of {count:,} possible "
+                           f"dip{'s' if count != 1 else ''} for further study.")
     if not count:
         return "No moving paths were detected in these images."
     found = f"Found {count:,} possible path{'s' if count != 1 else ''} across the images."

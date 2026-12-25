@@ -15,7 +15,10 @@ from functools import lru_cache
 from importlib import resources
 from pathlib import Path
 from time import perf_counter, sleep
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from .sky_atlas_comets import Comet
 from urllib.parse import quote, quote_plus
 
 import requests
@@ -196,6 +199,7 @@ class SkyAtlasObject:
     label_visible: bool = True
     selectable: bool = True
     designation_label: str = ""
+    comet: Comet | None = None
 
     @property
     def display_name(self) -> str:

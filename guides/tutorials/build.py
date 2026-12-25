@@ -128,9 +128,14 @@ def download(pack):
     return f'<a class="download-file" href="{DOWNLOADS}{pack}.zip" download>Download {name} <small>ZIP · {size}</small></a>'
 
 def inline(value):
-    """Only allow bold control labels and links to steps in this guide."""
+    """Only allow bold control labels and links to steps, shared images and https pages."""
     value = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escape(value))
-    return re.sub(r"\[([^\]]+)\]\(#([a-z0-9-]+)\)", r'<a href="#\2">\1</a>', value)
+    return re.sub(r"\[([^\]]+)\]\((#[a-z0-9-]+|\.\./images/[\w.-]+|https://[^\s()]+)\)", r'<a href="\2">\1</a>', value)
+
+
+def image_path(course, name):
+    """Screenshots live in images/<course>/; ../images/ names one shared with the reference guides."""
+    return name if name.startswith("../images/") else f"images/{course}/{name}"
 
 
 def page(title, description, body, *, index=False, css_version="observations-3"):
@@ -191,7 +196,7 @@ def capture(course, step):
         switches = f'<div class="frame-switch" role="group" aria-label="Compare screenshots" hidden>{buttons}</div>'
     images = []
     for frame, label in zip(frames, labels):
-        image = f'images/{course}/{escape(frame["image"])}'
+        image = escape(image_path(course, frame["image"]))
         caption = f'{escape(label)} · ' if len(frames) > 1 else ''
         images.append(f'''<a class="enlarge" href="{image}" aria-label="Enlarge {escape(label)} for {escape(step["title"])}">
 <img src="{image}" loading="lazy" alt="{escape(frame["alt"])}">
@@ -209,15 +214,18 @@ def article(course, step, group, number):
     if "example" in step:
         artifact = step["example"]
         example = f'<a class="sample" href="examples/{escape(artifact["file"])}">{escape(artifact["label"])} ↗</a>'
+    notes = "".join(f'<p class="before">{inline(note)}</p>\n' for note in step.get("notes", []))
+    upcoming = f'<p class="checkpoint" style="margin-bottom:1.25rem">{inline(step["upcoming"])}</p>\n' if "upcoming" in step else ""
+    position = escape(step["unnumbered"]) if "unnumbered" in step else f"Step {number:02}"
     return f"""<article class="lesson" id="{step["id"]}" aria-labelledby="title-{step["id"]}">
 
-<p class="overline">{escape(group)} <span aria-hidden="true">/</span> Step {number:02}</p>
+<p class="overline">{escape(group)} <span aria-hidden="true">/</span> {position}</p>
 <h2 tabindex="-1" id="title-{step["id"]}">{escape(step["title"])}</h2>
-<p class="before"><strong>Start here</strong> {inline(step["requires"])}</p>
+{upcoming}<p class="before"><strong>Start here</strong> {inline(step["requires"])}</p>
 <ol class="actions">{actions}</ol>
 {capture(course, step)}
 <div class="checkpoint"><strong>What you should see</strong><p>{inline(step["check"])}</p>{example}</div>
-<nav class="next" aria-label="Continue from {escape(step["title"])}">{"".join(choices)}
+{notes}<nav class="next" aria-label="Continue from {escape(step["title"])}">{"".join(choices)}
 <a class="back-topics" href="#tasks">Browse all steps</a></nav>
 </article>"""
 
@@ -243,9 +251,11 @@ def course_page(key, data, steps):
         setup = f'<p class="preset-note">{escape(data["dataset"])}</p>'
     topics = step_list(data["groups"])
     articles = []
+    number = 1
     for group in data["groups"]:
         for step in group["steps"]:
-            articles.append(article(key, step, group["title"], len(articles) + 1))
+            articles.append(article(key, step, group["title"], number))
+            number += "unnumbered" not in step
     title = escape(data["title"])
     css_version = "full-sequences" if key in FULL_PACKS else "observations-3"
     if key == "exoplanet-transit":
@@ -325,18 +335,18 @@ def build():
                  for key, data in courses.items()}
     for key, data in courses.items():
         steps = [s for group in data["groups"] for s in group["steps"]]
-        step_counts[key] = len(steps)
+        step_counts[key] = sum("unnumbered" not in s for s in steps)
         ids = guide_ids[key]
         if len(ids) != len(steps) or ids & {"main", "topics", "tasks"}:
             raise ValueError(f"Duplicated or reserved step ID in {key}")
         for s in steps:
             if not re.fullmatch(r"[a-z0-9-]+", s["id"]) or not s["actions"] or not s["alt"]:
                 raise ValueError(f"Incomplete step: {s['id']}")
-            if not (ROOT / "images" / key / s["image"]).is_file():
+            if not (ROOT / image_path(key, s["image"])).is_file():
                 raise FileNotFoundError(s["image"])
             if "comparison" in s:
                 second = s["comparison"]
-                if not second["alt"] or not second["label"] or not (ROOT / "images" / key / second["image"]).is_file():
+                if not second["alt"] or not second["label"] or not (ROOT / image_path(key, second["image"])).is_file():
                     raise ValueError(f"Incomplete comparison in {s['id']}")
             if "example" in s and not (ROOT / "examples" / s["example"]["file"]).is_file():
                 raise FileNotFoundError(s["example"]["file"])
@@ -344,8 +354,11 @@ def build():
                 if link["id"] not in guide_ids.get(link.get("guide", key), set()):
                     raise ValueError(f"Unknown branch from {key}#{s['id']}: {link}")
             destinations = set()
-            for value in [s["requires"], *s["actions"], s["check"]]:
+            for value in [s["requires"], *s["actions"], s["check"], *s.get("notes", [])]:
                 destinations.update(re.findall(r"\]\(#([\w-]+)\)", value))
+                for shared in re.findall(r"\]\((\.\./images/[^)]+)\)", value):
+                    if not (ROOT / shared).is_file():
+                        raise FileNotFoundError(shared)
             if destinations - ids:
                 raise ValueError(f"Unknown links from {s['id']}: {destinations - ids}")
         (ROOT / f"{key}.html").write_text(course_page(key, data, steps), encoding="utf-8")

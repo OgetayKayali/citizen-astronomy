@@ -1,0 +1,115 @@
+{
+  "source": "NASA/JPL Solar System Dynamics and NAIF",
+  "start": "2020-01-01",
+  "end_exclusive": "2041-01-01",
+  "kernels": [
+    {
+      "file": "sky_atlas_de440s.bsp",
+      "url": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/planets/de440s.bsp",
+      "sha256": "7aca33af17b63e2f284636ec9c59121ed5c8495192c1e9ab8df3e4d9c746fabf",
+      "targets": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        10,
+        199,
+        299,
+        399
+      ]
+    },
+    {
+      "file": "sky_atlas_mar099s.bsp",
+      "url": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/satellites/mar099s.bsp",
+      "sha256": "365ac04feb5a63e5259d57e986f53ab2ff08113308ba708ee5376d142f734c8e",
+      "targets": [
+        401,
+        402,
+        499
+      ]
+    },
+    {
+      "file": "sky_atlas_jup365.bsp",
+      "url": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/satellites/jup365.bsp",
+      "sha256": "43db56d6274da0f049e74351d66d43010157bd86fdb79e8946c18775dc25bcef",
+      "targets": [
+        501,
+        502,
+        503,
+        504,
+        599
+      ]
+    },
+    {
+      "file": "sky_atlas_sat441.bsp",
+      "url": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/satellites/sat441.bsp",
+      "sha256": "bec5ba5bc305f585e5392eb21f02f7e22e15476d30c8a69f0a4ec0f5e3dcca7e",
+      "targets": [
+        601,
+        602,
+        603,
+        604,
+        605,
+        606,
+        607,
+        608,
+        699
+      ]
+    },
+    {
+      "file": "sky_atlas_ura182.bsp",
+      "url": "https://ssd.jpl.nasa.gov/ftp/eph/satellites/bsp/ura182.bsp",
+      "sha256": "555073bef3942f3cff5262fb1c58140271e45626f76d47fb462d551d3c81f0c6",
+      "targets": [
+        701,
+        702,
+        703,
+        704,
+        705,
+        799
+      ]
+    },
+    {
+      "file": "sky_atlas_nep098_part-1.bsp",
+      "url": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/satellites/nep098_part-1.bsp",
+      "sha256": "1e21313d97fcddb3cf02db3689277d0cf137db44587e7ff9f3e0f7e8c016b0db",
+      "targets": [
+        801,
+        899
+      ]
+    },
+    {
+      "file": "sky_atlas_plu060.bsp",
+      "url": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/satellites/plu060.bsp",
+      "sha256": "ca6e431b5c186539f013f5d8b0daaf9b805ae184991cd87f1eefba681b7d285a",
+      "targets": [
+        9,
+        901,
+        902,
+        903,
+        904,
+        905,
+        999
+      ]
+    },
+    {
+      "file": "sky_atlas_minor.bsp",
+      "url": "https://ssd.jpl.nasa.gov/api/horizons.api",
+      "sha256": "38e717e55bd3e61a25fd809e9394e5de6e990caecc8ec10375fda36f4b7475a8",
+      "targets": [
+        2000001,
+        2000002,
+        2000003,
+        2000004,
+        2000010,
+        2136108,
+        2136199,
+        2136472
+      ]
+    }
+  ]
+}

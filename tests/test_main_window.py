@@ -78,7 +78,8 @@ from photometry_app.core.settings import AppSettings, ObservingSitePreset
 
 from photometry_app.core.synthetic_tracking import SyntheticTrackingFrameTarget, SyntheticTrackingResult, format_synthetic_tracking_summary, measure_synthetic_tracking_peak
 
-from photometry_app.core.transient import TransientCandidate, TransientFrameResult, TransientSearchResult, TransientSourceDetection
+from photometry_app.core.transient import TransientCandidate, TransientFrameResult, TransientMeasurement, TransientSearchResult, TransientSourceDetection
+from photometry_app.core.transient_subtraction import DifferencePeak
 
 from photometry_app.ui.dialogs import AdvancedSyntheticTrackingOptions, AstrostackGifExportDialog, AstrostackGifExportOptions, AsteroidDiscoveryDialog, AsteroidDiscoveryOptionsDialog, AsteroidDiscoveryRunOptions, AsteroidRecoveryDialog, CalibrationPipelineDialog, KnownObjectOrbit3DDialog, KnownObjectOrbit3DPlannerRequest, KnownObjectOrbit3DSearchEntry, KnownObjectTrajectoryDialog, LightCurveFilterDialog, LightCurveFilterSettings, MovingObjectTrajectoryDialog, PreviewSelectionDialog, ResultsViewFilterSettings, ScanResultsSummaryDialog, SettingsDialog, SyntheticTrackingPreviewDialog, ThemeCustomizeDialog, UpdateAvailableDialog, WorkflowCalibrationPipelineDialog
 
@@ -2277,6 +2278,65 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         self.assertEqual(self.window._transient_results_tabs.tabText(0), "Work Log")
         self.assertEqual(self.window._transient_results_tabs.tabText(1), "Inspector")
         self.assertEqual(self.window._transient_roi_margin_spin.value(), 3)
+        self.assertEqual(self.window._transient_psf_combo.currentText(), "Spatial")
+        reference = self.window._transient_reference_combo
+        self.assertEqual(reference.currentText(), "Leave one out")
+        self.assertEqual([reference.itemData(i) for i in range(reference.count())], [0, *range(2, 33)])
+        self.assertIn("DATE-OBS", reference.toolTip())
+        host = self.window._transient_joint_fit_checkbox
+        self.assertEqual(host.text(), "Fit host")
+        self.assertTrue(host.isChecked())
+        self.assertFalse(host.isEnabled())
+        self.assertIn("First N", host.toolTip())
+        covariance = self.window._transient_covariance_fit_checkbox
+        self.assertEqual(covariance.text(), "Covariance")
+        self.assertIn("shared noise", covariance.toolTip())
+        self.assertTrue(covariance.isChecked())
+        self.assertFalse(covariance.isEnabled())
+        stars = self.window._transient_field_calibration_checkbox
+        self.assertEqual(stars.text(), "Field stars")
+        self.assertIn("outside the ROI", stars.toolTip())
+        self.assertIn("relative flux scale", stars.toolTip())
+        self.assertTrue(stars.isChecked())
+        self.assertFalse(stars.isEnabled())
+        scale = self.window._transient_field_photometry_checkbox
+        self.assertEqual(scale.text(), "Scale")
+        self.assertTrue(scale.isChecked())
+        self.assertFalse(scale.isEnabled())
+        self.assertIn("keep the field PSF", scale.toolTip())
+        self.assertIn("annulus", scale.toolTip())
+        reference.setCurrentText("First 2")
+        self.assertFalse(host.isEnabled())
+        self.assertFalse(covariance.isEnabled())
+        reference.setCurrentText("First 3")
+        self.assertTrue(host.isEnabled())
+        self.assertTrue(covariance.isEnabled())
+        self.assertTrue(stars.isEnabled())
+        self.assertTrue(scale.isEnabled())
+        stars.click()
+        self.assertFalse(scale.isEnabled())
+        self.assertTrue(scale.isChecked())
+        stars.click()
+        self.assertTrue(scale.isEnabled())
+        scale.click()
+        self.assertTrue(stars.isChecked())
+        covariance.click()
+        self.assertFalse(stars.isEnabled())
+        self.assertFalse(scale.isEnabled())
+        self.assertTrue(stars.isChecked())
+        covariance.click()
+        self.assertTrue(stars.isEnabled())
+        self.assertTrue(scale.isEnabled())
+        self.assertFalse(scale.isChecked())
+        host.click()
+        self.assertFalse(covariance.isEnabled())
+        self.assertFalse(stars.isEnabled())
+        self.assertTrue(covariance.isChecked())
+        host.click()
+        self.assertTrue(covariance.isEnabled())
+        reference.setCurrentIndex(0)
+        self.assertFalse(covariance.isEnabled())
+        self.assertFalse(stars.isEnabled())
         self.assertEqual(self.window._transient_blink_interval_combo.currentData(), 350)
         self.assertFalse(self.window._transient_blink_button.isEnabled())
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -2407,6 +2467,354 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         self.assertIsNone(self.window._calibration_progress_dialog)
         progress_dialog_class.assert_not_called()
 
+    def test_transient_light_curve_selects_frames_and_filters_candidates(self) -> None:
+        root = Path(self._config_dir.name)
+        paths = (root / "a.fits", root / "b.fits")
+        for path in paths:
+            path.touch()
+        points = tuple(TransientMeasurement(path, None, flux, 3., flux/3, flux/3)
+                       for path, flux in zip(paths, (0., 60.), strict=True))
+        first = replace(self._build_transient_training_candidate("T001", root, snr=22, flux_ratio=4),
+                        measurements=points, blink_paths=paths, filter_name="g")
+        second = replace(first, candidate_id="T002", frame_count=2, variability_snr=10)
+        window = self.window
+        window._populate_transient_results_table((first, second))
+        with (patch.object(window, "_start_transient_image_preload"),
+              patch.object(window, "_refresh_transient_image_view")):
+            window._transient_results_table.selectRow(0)
+            panel = window._transient_curve
+            panel.bright.click()
+            self.assertEqual(window._current_transient_source_image, paths[1])
+            self.assertEqual(panel.plot.current, 1)
+            panel.faint.click()
+            self.assertEqual(panel.plot.current, 0)
+            QTest.keyClick(panel.plot, Qt.Key.Key_Right)
+            self.assertEqual(panel.plot.current, 1)
+            window._transient_visibility.setCurrentIndex(2)
+            self.assertEqual(window._selected_transient_candidate().candidate_id, "T002")
+            self.assertTrue(window._transient_results_table.isRowHidden(0))
+            self.assertEqual(panel.plot.current, 1)
+            window._transient_results_table.sortItems(0, Qt.SortOrder.DescendingOrder)
+            self.assertTrue(window._transient_results_table.isRowHidden(1))
+            self.assertFalse(window._transient_results_table.isRowHidden(0))
+            window._transient_results_table.selectAll()
+            self.assertEqual([c.candidate_id for c in window._selected_transient_candidates()], ["T002"])
+            self.assertEqual(window._transient_count_label.text(), "1 / 2")
+            window._transient_visibility.setCurrentIndex(0)
+            self.assertFalse(window._transient_results_table.isRowHidden(0))
+            self.assertFalse(window._transient_results_table.isRowHidden(1))
+            window._reset_transient_review()
+            self.assertEqual(panel.plot.points, ())
+            self.assertFalse(window._transient_csv_button.isEnabled())
+        worker = MagicMock()
+        window._transient_search_worker = worker
+        window._set_transient_search_busy(True)
+        self.assertFalse(window._transient_psf_combo.isEnabled())
+        self.assertFalse(window._transient_reference_combo.isEnabled())
+        window._transient_cancel_button.click()
+        worker.request_cancel.assert_called_once()
+        window._handle_transient_search_cancelled("cancelled")
+        self.assertTrue(window._transient_psf_combo.isEnabled())
+        self.assertTrue(window._transient_reference_combo.isEnabled())
+        self.assertTrue(window._transient_search_button.isEnabled())
+
+    def test_transient_psf_and_reference_modes_reach_detector(self):
+        window = self.window
+        window._handle_app_mode_changed(AppMode.TRANSIENT_FINDER)
+        psf = window._transient_psf_combo
+        reference = window._transient_reference_combo
+        host = window._transient_joint_fit_checkbox
+        covariance = window._transient_covariance_fit_checkbox
+        stars = window._transient_field_calibration_checkbox
+        scale = window._transient_field_photometry_checkbox
+        # Keep the worker wiring real without restyling every Qt window on each run.
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(window, "_apply_current_theme"):
+            window._set_transient_folder_path(Path(temp_dir))
+            with patch("photometry_app.ui.main_window.TransientSearchWorker.start"), patch(
+                "photometry_app.ui.workers.search_transients_in_folder",
+                side_effect=RuntimeError("Transient search cancelled."),
+            ) as search:
+                for mode, count, enabled, spatial, joint, cov, field, photometry in (
+                    ("Spatial", 0, True, True, False, False, False, False),
+                    ("Global", 5, True, False, True, True, True, True),
+                    ("Off", 0, False, False, False, False, False, False),
+                    ("Spatial", 5, True, True, True, True, True, True),
+                    ("Spatial", 5, True, True, True, True, True, False),
+                    ("Spatial", 5, True, True, True, True, False, False),
+                    ("Spatial", 5, True, True, True, False, False, False),
+                    ("Spatial", 5, True, True, False, False, False, False),
+                ):
+                    with self.subTest(mode=mode, count=count, joint=joint, covariance=cov, field=field, scale=photometry):
+                        psf.setCurrentText(mode)
+                        if mode == "Global":
+                            reference.setCurrentText("First 5")
+                        self.assertEqual(reference.isEnabled(), enabled)
+                        self.assertEqual(host.isEnabled(), count > 0)
+                        if count > 0 and not joint:
+                            host.click()
+                        self.assertEqual(covariance.isEnabled(), joint)
+                        if joint and not cov:
+                            covariance.click()
+                        self.assertEqual(stars.isEnabled(), cov)
+                        if cov and not field:
+                            stars.click()
+                        self.assertEqual(scale.isEnabled(), field)
+                        if field and not photometry:
+                            scale.click()
+                        window._start_transient_search()
+                        self.assertFalse(psf.isEnabled())
+                        self.assertFalse(reference.isEnabled())
+                        self.assertFalse(host.isEnabled())
+                        self.assertFalse(covariance.isEnabled())
+                        self.assertFalse(stars.isEnabled())
+                        self.assertFalse(scale.isEnabled())
+                        self.assertTrue(window._transient_search_button.isHidden())
+                        self.assertFalse(window._transient_cancel_button.isHidden())
+                        window._transient_search_worker.run()
+                        self.assertEqual(search.call_args.kwargs["use_subtraction"], enabled)
+                        self.assertEqual(search.call_args.kwargs["spatial_psf"], spatial)
+                        self.assertEqual(search.call_args.kwargs["reference_frame_count"], count)
+                        self.assertIs(search.call_args.kwargs["joint_fit"], joint)
+                        self.assertIs(search.call_args.kwargs["covariance_fit"], cov)
+                        self.assertIs(search.call_args.kwargs["field_calibration"], field)
+                        self.assertIs(search.call_args.kwargs["field_photometry"], photometry)
+                        self.assertIn("host fit " + ("on" if joint else "off"), window._transient_steps_output.toPlainText())
+                        self.assertIn("covariance " + ("on" if cov else "off"), window._transient_steps_output.toPlainText())
+                        self.assertIn("field stars " + ("on" if field else "off"), window._transient_steps_output.toPlainText())
+                        self.assertIn("field scale " + ("on" if photometry else "off"), window._transient_steps_output.toPlainText())
+                        self.assertIn("PSF subtraction " + mode.lower(), window._transient_steps_output.toPlainText())
+                        self.assertTrue(psf.isEnabled())
+                        self.assertEqual(reference.isEnabled(), enabled)
+                        self.assertEqual(host.isEnabled(), count > 0)
+                        self.assertEqual(covariance.isEnabled(), joint)
+                        self.assertEqual(stars.isEnabled(), cov)
+                        self.assertEqual(scale.isEnabled(), field)
+                self.assertEqual(search.call_count, 8)
+                reference.setCurrentIndex(0)
+                self.assertFalse(host.isEnabled())
+                reference.setCurrentText("First 8")
+                self.assertTrue(host.isEnabled())
+                self.assertFalse(host.isChecked())
+                host.click()
+                self.assertTrue(covariance.isEnabled())
+                self.assertFalse(covariance.isChecked())
+                covariance.click()
+                self.assertTrue(stars.isEnabled())
+                self.assertFalse(stars.isChecked())
+
+    def test_transient_header_wraps_before_controls_are_clipped(self):
+        window = self.window
+        window._handle_app_mode_changed(AppMode.TRANSIENT_FINDER)
+        window._transient_reference_combo.setCurrentText("First 8")
+        header = window._transient_header_layout
+        wide = header.sizeHint().width() + 100
+        narrow = header.minimumSize().width() + 10
+        self.assertLess(narrow, wide)
+        self.assertGreater(header.heightForWidth(narrow), header.heightForWidth(wide))
+        for width in (narrow, wide):
+            header.setGeometry(QRectF(0, 0, width, header.heightForWidth(width)).toRect())
+            host = window._transient_joint_fit_checkbox.geometry()
+            covariance = window._transient_covariance_fit_checkbox.geometry()
+            stars = window._transient_field_calibration_checkbox.geometry()
+            scale = window._transient_field_photometry_checkbox.geometry()
+            self.assertGreater(covariance.top(), host.bottom())
+            self.assertGreater(stars.top(), covariance.bottom())
+            self.assertLess(stars.bottom(), header.heightForWidth(width))
+            self.assertLess(stars.right(), scale.left())
+            self.assertEqual(stars.center().y(), scale.center().y())
+            self.assertGreaterEqual(scale.width(), window._transient_field_photometry_checkbox.minimumSizeHint().width())
+            self.assertLess(scale.right(), window._transient_frame_input.geometry().left())
+            self.assertGreater(covariance.left(), window._transient_reference_combo.geometry().right())
+            self.assertLess(covariance.right(), window._transient_frame_input.geometry().left())
+        table_header = window._transient_results_table.horizontalHeader()
+        self.assertGreaterEqual(table_header.sectionSize(1), table_header.sectionSizeHint(1))
+
+    def test_transient_difference_review_links_to_matched_exposure(self):
+        root = Path(self._config_dir.name)
+        paths = [root / f"epoch{i}.fits" for i in range(3)]
+        for path in paths:
+            path.touch()
+        series = tuple(TransientMeasurement(p, None, 15., 2., 7.5) for p in paths)
+        stamps = np.ones((3, 19, 19), dtype="f4")
+        stamps[2] = 0.
+        stamps[2, 9, 9] = -8.
+        peak = DifferencePeak(paths[2], tuple(paths[:2]), paths[0], -80., 10., 20., 5., 2., stamps)
+        candidate = replace(self._build_transient_training_candidate("T001", root, snr=22, flux_ratio=4),
+                            measurements=series, blink_paths=tuple(paths), difference=peak)
+        window = self.window
+        with (patch.object(window, "_start_transient_image_preload"),
+              patch.object(window, "_refresh_transient_image_view")):
+            window._populate_transient_results_table((candidate,))
+            window._transient_results_table.selectRow(0)
+            panel = window._transient_difference
+            self.assertEqual(len(panel.strip.images), 3)
+            self.assertEqual(panel.strip.images[-1].pixelColor(9, 9).red(), 0)
+            self.assertIn("-8.0", panel.readout.text())
+            self.assertIn("Leave one out", panel.readout.text())
+            self.assertIn("Global PSF", panel.readout.text())
+            self.assertIn(paths[1].name, window._transient_details_output.toPlainText())
+            panel.jump.click()
+            self.assertEqual(window._current_transient_source_image, paths[2])
+            self.assertEqual(window._transient_curve.plot.current, 2)
+            window._reset_transient_review()
+            self.assertFalse(panel.jump.isEnabled())
+            self.assertFalse(panel.strip.images)
+            self.assertEqual(panel.readout.text(), "")
+
+    def test_transient_pre_event_review_uses_measured_psf_and_reference_members(self):
+        window = self.window
+        root = Path(self._config_dir.name)
+        paths = [root / f"epoch{i}.fits" for i in range(3)]
+        frames = []
+        for i, path in enumerate(paths):
+            path.touch()
+            metadata = ObservationMetadata(datetime(2026, 5, i+1, tzinfo=UTC), "r", 60., 64, 64, "test")
+            frames.append(TransientFrameResult(
+                path, metadata, WcsStatus.SOLVED, None, path, is_reference=i < 2,
+                subtraction_scale=1., spatial_psf=i != 0,
+            ))
+        series = tuple(TransientMeasurement(f.source_path, f.metadata.date_obs, 15., 2., 7.5) for f in frames)
+        peak = DifferencePeak(paths[2], tuple(paths[:2]), paths[0], 80., 10., 20., 5., 2.,
+                              np.ones((3, 19, 19), dtype="f4"), pre_event=True, spatial_psf=True)
+        candidate = replace(self._build_transient_training_candidate("T001", root, snr=22, flux_ratio=4),
+                            measurements=series, blink_paths=tuple(paths), difference=peak)
+        result = TransientSearchResult(root, tuple(frames), 3, 3, 0, 1, 0, (candidate,), (), "OK")
+        window._current_transient_source_image = paths[0]
+        with (patch.object(window, "_start_transient_image_preload"),
+              patch.object(window, "_refresh_transient_image_view")):
+            window._handle_transient_search_completed(result)
+            window._transient_psf_combo.setCurrentText("Off")
+            panel = window._transient_difference
+            self.assertIn("Spatial PSF", panel.readout.text())
+            self.assertIn("Pre-event stack", panel.readout.text())
+            self.assertIn("2 reference images", panel.readout.text())
+            self.assertIn(paths[1].name, panel.readout.toolTip())
+            details = window._transient_details_output.toPlainText()
+            self.assertIn("Reference   2026-05-01", details)
+            self.assertIn("Global PSF", details)
+            self.assertIn("Science   2026-05-03", details)
+            self.assertTrue(window._transient_frame_input.text().startswith("Reference"))
+            panel.jump.click()
+            self.assertTrue(window._transient_frame_input.text().startswith("Science"))
+            self.assertEqual(window._transient_frame_time.text(), "2026-05-03 00:00:00 UTC")
+            self.assertEqual(window._current_transient_source_image, paths[2])
+
+    def test_transient_joint_fit_review_distinguishes_frame_and_combined_scores(self):
+        window = self.window
+        root = Path(self._config_dir.name)
+        paths = tuple(root / f"visit{i}.fits" for i in range(4))
+        for path in paths:
+            path.touch()
+        series = tuple(TransientMeasurement(p, None, 15., 2., 7.5) for p in paths)
+        peak = DifferencePeak(paths[3], paths[:2], paths[3], 41., 10., 20., 5., 2.,
+                              np.ones((3, 19, 19), dtype="f4"), pre_event=True, joint_fit=True, joint_snr=6.3,
+                              joint_science=paths[2:])
+        candidate = replace(self._build_transient_training_candidate("T001", root, snr=22, flux_ratio=4),
+                            measurements=series, blink_paths=paths, difference=peak)
+        with (patch.object(window, "_start_transient_image_preload"),
+              patch.object(window, "_refresh_transient_image_view")):
+            window._populate_transient_results_table((candidate,))
+            window._transient_results_table.selectRow(0)
+            panel = window._transient_difference
+            self.assertEqual(panel.strip.comparison_title, "Host model")
+            self.assertIn("host model", panel.strip.accessibleName())
+            self.assertIn("Joint fit", panel.readout.text())
+            self.assertIn("S/N +4.1", panel.readout.text())
+            self.assertIn("Combined S/N 6.3", panel.readout.text())
+            self.assertIn(paths[1].name, panel.readout.toolTip())
+            self.assertIn(paths[2].name, panel.readout.toolTip())
+            details = window._transient_details_output.toPlainText()
+            self.assertIn("science minus host model", details)
+            self.assertIn("Combined S/N  6.30", details)
+            self.assertNotIn("PSF model", details)
+            self.assertIn("Flux scale  visit3.fits", details)
+            self.assertEqual(window._transient_results_table.item(0, 1).text(), "Δ +6.3")
+            panel.jump.click()
+            self.assertEqual(window._current_transient_source_image, paths[3])
+            single = replace(candidate, difference=replace(peak, joint_snr=0., joint_science=paths[3:]))
+            panel.show_candidate(single)
+            self.assertNotIn("Combined", panel.readout.text())
+            self.assertNotIn("Combined", window._format_transient_candidate_details(single))
+            panel.show_candidate(replace(candidate, difference=replace(peak, joint_fit=False, joint_snr=0.)))
+            self.assertEqual(panel.strip.comparison_title, "Reference")
+            self.assertNotIn("Joint fit", panel.readout.text())
+
+    def test_transient_covariance_review_shows_actual_contributing_visits(self):
+        window = self.window
+        root = Path(self._config_dir.name)
+        paths = tuple(root / f"visit{i}.fits" for i in range(7))
+        for path in paths:
+            path.touch()
+        contributors = paths[4:6]
+        peak = DifferencePeak(paths[5], paths[:3], paths[5], 38., 10., 20., 5., 2.,
+                              np.ones((3, 19, 19), dtype="f4"), pre_event=True, joint_fit=True,
+                              joint_snr=5.7, joint_science=contributors, covariance_fit=True)
+        series = tuple(TransientMeasurement(p, None, 15., 2., 7.5) for p in paths)
+        candidate = replace(self._build_transient_training_candidate("T001", root, snr=22, flux_ratio=4),
+                            measurements=series, blink_paths=paths, difference=peak, variability_snr=5.7)
+        with (patch.object(window, "_start_transient_image_preload"),
+              patch.object(window, "_refresh_transient_image_view")):
+            window._populate_transient_results_table((candidate,))
+            window._transient_results_table.selectRow(0)
+            panel = window._transient_difference
+            self.assertIn("Joint fit with covariance", panel.readout.text())
+            self.assertIn("S/N +3.8", panel.readout.text())
+            self.assertIn("Combined score 5.7", panel.readout.text())
+            score = window._transient_results_table.item(0, 1)
+            self.assertEqual(score.text(), "Δ +5.7")
+            self.assertIn("Covariance", score.toolTip())
+            details = window._transient_details_output.toPlainText()
+            self.assertIn("Frame S/N  +3.80", details)
+            self.assertIn("Combined score  5.70", details)
+            for text in (details, panel.readout.toolTip()):
+                self.assertIn("Contributing science images\n", text)
+                for path in contributors:
+                    self.assertIn(path.name, text)
+                self.assertNotIn("Combined S/N", text)
+            for unused in (paths[3], paths[6]):
+                self.assertNotIn(unused.name, panel.readout.toolTip())
+            single = replace(candidate, difference=replace(peak, joint_snr=0., joint_science=(paths[5],)))
+            panel.show_candidate(single)
+            self.assertIn("covariance", panel.readout.text())
+            self.assertNotIn("Combined", panel.readout.text())
+            self.assertNotIn("Contributing", panel.readout.toolTip())
+            self.assertNotIn("Combined", window._format_transient_candidate_details(single))
+
+    def test_transient_field_star_review_reports_measured_scale_and_fallback(self):
+        window = self.window
+        root = Path(self._config_dir.name)
+        paths = tuple(root / f"visit{i}.fits" for i in range(4))
+        frames = []
+        for i, path in enumerate(paths):
+            metadata = ObservationMetadata(datetime(2026, 5, i+1, tzinfo=UTC), "r", 60., 64, 64, "test")
+            frames.append(TransientFrameResult(path, metadata, WcsStatus.SOLVED, None, path, is_reference=i < 3))
+        frames[0] = replace(frames[0], field_psf="global", field_star_count=5)
+        frames[3] = replace(frames[3], field_psf="spatial", field_star_count=21, field_matches=15,
+                            field_scale=.9762, field_scale_error=.0125)
+        peak = DifferencePeak(paths[3], paths[:3], paths[3], 65., 10., 20., 5., 2.,
+                              np.ones((3, 19, 19), dtype="f4"), pre_event=True, joint_fit=True,
+                              covariance_fit=True, field_calibration=True)
+        series = tuple(TransientMeasurement(f.source_path, f.metadata.date_obs, 15., 2., 7.5) for f in frames)
+        candidate = replace(self._build_transient_training_candidate("T001", root, snr=22, flux_ratio=4),
+                            measurements=series, blink_paths=paths, difference=peak)
+        window._current_transient_search_result = TransientSearchResult(
+            root, tuple(frames), 4, 4, 0, 1, 0, (candidate,), (), "OK")
+        # Review the search result even after the next run's settings change.
+        window._transient_field_calibration_checkbox.setChecked(False)
+        details = window._format_transient_candidate_details(candidate)
+        self.assertIn("Field stars across the image", details)
+        self.assertIn("global PSF from 5 stars   ·   fallback scale", details)
+        self.assertIn("fallback PSF   ·   fallback scale", details)
+        self.assertIn("spatial PSF from 21 stars", details)
+        self.assertIn("relative scale 0.9762 ± 1.25% (15 matches)", details)
+        panel = window._transient_difference
+        panel.show_candidate(candidate)
+        self.assertIn("Field stars", panel.readout.text())
+        self.assertIn("Inspector", panel.readout.toolTip())
+        panel.show_candidate(replace(candidate, difference=replace(peak, field_calibration=False)))
+        self.assertNotIn("Field stars", panel.readout.text())
+        self.assertNotIn("Field stars", panel.readout.toolTip())
+
     def test_transient_current_frame_field_updates_with_selected_image(self) -> None:
 
         image_path = Path(self._config_dir.name) / "frame_a.fit"
@@ -2416,6 +2824,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
             self.window._set_current_transient_image_path(image_path, reset_view=False, focus_candidate=False)
 
         self.assertEqual(self.window._transient_frame_input.text(), image_path.name)
+        self.assertTrue(self.window._transient_frame_time.isHidden())
 
     def test_transient_results_table_supports_extended_selection_and_select_all(self) -> None:
 
@@ -18247,6 +18656,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
             self.window._handle_app_mode_changed(AppMode.SKY_VIEW)
 
         self.window._perform_sky_view_search("sirius")
+        self.assertTrue(self.window._sky_view_canvas.is_tracking_selected())
 
         selected_object = self.window._sky_view_canvas.selected_object()
 
@@ -18290,6 +18700,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         self.window._sky_view_canvas.set_observation_time(datetime(2026, 5, 25, 21, 0, tzinfo=UTC))
         self.window._perform_sky_view_search("moon")
+        self.assertTrue(self.window._sky_view_canvas.is_tracking_selected())
 
         selected_object = self.window._sky_view_canvas.selected_object()
 
@@ -18336,6 +18747,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         assert selected_object is not None
 
         self.assertEqual(selected_object.name, "Andromeda Galaxy")
+        self.assertTrue(self.window._sky_view_canvas.is_tracking_selected())
 
         dialog.close()
 
@@ -56348,6 +56760,8 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
             self._app.processEvents()
             QTest.keyClick(window.focusWidget() or window, Qt.Key.Key_R,
                            Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+            # Qt keeps simulated modifiers held, which breaks row selection in later tests.
+            QTest.keyRelease(window, Qt.Key.Key_Shift, Qt.KeyboardModifier.NoModifier)
             self._app.processEvents()
 
         self.window._open_mode_launcher_screen()

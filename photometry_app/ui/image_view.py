@@ -2014,7 +2014,11 @@ class AnnotatedImageView(QWidget):
 
                 painter.setPen(QColor("white"))
 
-                painter.drawText(self.rect(), int(Qt.AlignmentFlag.AlignCenter), self._message)
+                painter.drawText(
+                    self.rect().adjusted(16, 16, -16, -16),
+                    int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap),
+                    self._message,
+                )
 
                 return
 

@@ -8,6 +8,7 @@ SHA-256 verification across independent volunteers.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import hashlib
 import io
 import json
@@ -19,6 +20,7 @@ from typing import Callable
 from astropy.io import fits
 from astropy.timeseries import BoxLeastSquares
 from research_server.tess_fits import _ByteRangeReader, _read_header_at, _round_fits, _wcs_from_row_or_header
+from research_server.tess_work import tess_signal_in_range
 import batman
 import numpy as np
 from scipy.ndimage import median_filter
@@ -90,7 +92,8 @@ def fetch_tess_tile(
     n_cadences = int(hdr1["NAXIS2"])
     nx_full = int(hdr1["NAXIS3"])
     ny_full = int(hdr1["NAXIS4"])
-    if n_planes not in (1, 2) or n_cadences < 10:
+    # Reject cubes outside the report protocol before requesting any tile rows.
+    if n_planes not in (1, 2) or not 10 <= n_cadences <= 50_000:
         raise ValueError("Unsupported TESS cube plane or cadence dimensions")
     if not (0 <= x0 < x1 <= nx_full and 0 <= y0 < y1 <= ny_full):
         raise ValueError("Tile pixel bounds exceed TESS FFI cube dimensions")
@@ -497,8 +500,10 @@ def _differential_detrend_tile(
     star_xy: np.ndarray,
     star_tmag: np.ndarray,
     star_contam: np.ndarray,
+    *,
+    planet_filters: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, list[dict]]:
-    """Apply leave-one-out Huber-IRLS differential photometry + self-gated PCA + rotation detrend."""
+    """Apply ensemble photometry, with optional planet-specific filtering."""
     n_stars, n_t = flux_mat.shape
     norm_raw = np.full_like(flux_mat, np.nan)
     norm_err = np.full_like(err_mat, np.nan)
@@ -529,7 +534,10 @@ def _differential_detrend_tile(
 
     # Build up to 3 common-mode basis vectors from quiet stars (after dividing by median ensemble)
     cbvs = np.zeros((0, n_t), dtype=float)
-    if len(quiet_pool) >= 6:
+    # A variable target can enter the global PCA basis and suppress its own
+    # eclipses differently in each aperture. Keep only leave-one-out ensemble
+    # correction for the stellar survey.
+    if planet_filters and len(quiet_pool) >= 6:
         q_idx = quiet_pool[:min(24, len(quiet_pool))]
         q_mat = norm_raw[q_idx].copy()
         for r in range(q_mat.shape[0]):
@@ -598,7 +606,7 @@ def _differential_detrend_tile(
                 if _mad(cand_y)[1] < 0.98 * y_sig:
                     y_ok = cand_y
 
-        y_rot = _rotation_detrend(t_ok, y_ok, window_days=1.5)
+        y_rot = _rotation_detrend(t_ok, y_ok, window_days=1.5) if planet_filters else y_ok
         white, red = _pont_red_noise(t_ok, y_rot, bin_hours=2.0)
         detrended[i, ok] = y_rot
         det_err[i, ok] = np.maximum(e_ok, white)
@@ -1026,19 +1034,33 @@ def _save_candidate_evidence(output: Path, cand: dict, t: np.ndarray, y: np.ndar
     )
 
 
-def analyse_tess_tile(
+@dataclass
+class TilePhotometry:
+    tile_sha256: str
+    time: np.ndarray
+    exposure: np.ndarray
+    bad_times: np.ndarray
+    cleaned: np.ndarray
+    good_idx: np.ndarray
+    star_xy: np.ndarray
+    tight: np.ndarray
+    error: np.ndarray
+    wide: np.ndarray
+    diagnostics: list[dict]
+    jitter_rms_px: float
+
+
+def measure_tess_tile(
     batch: dict,
-    output: Path,
     *,
+    planet_filters: bool,
     source_url: str | Path | None = None,
     session=None,
     before_write: Callable | None = None,
     checkpoint: Callable | None = None,
     frame_workers: Callable | None = None,
-) -> dict:
-    """Run true image-level differential photometry & transit search on one TESS FFI tile."""
-    started = time.monotonic()
-    output.mkdir(parents=True, exist_ok=True)
+) -> TilePhotometry:
+    """Extract both apertures once, preserving the mapping to original image cadences."""
     workers = frame_workers() if callable(frame_workers) else 4
 
     cube = fetch_tess_tile(
@@ -1052,10 +1074,9 @@ def analyse_tess_tile(
     err_cube = cube["err"]
     wcs = cube["wcs"]
     x0, y0 = cube["x0"], cube["y0"]
-    n_cad, ny, nx = flux_cube.shape
 
     # Step 1: Cadence quality & extreme scattered-light masking
-    frame_meds = np.nanmedian(flux_cube.reshape(n_cad, -1), axis=1)
+    frame_meds = np.nanmedian(flux_cube.reshape(len(flux_cube), -1), axis=1)
     med_sky, mad_sky = _mad(frame_meds[(quality & TESS_QUALITY_BAD_MASK) == 0])
     sky_ok = np.isfinite(frame_meds)
     if mad_sky > 0:
@@ -1085,13 +1106,46 @@ def analyse_tess_tile(
     exp_good = exptime_s[ext["good_idx"]]
 
     if checkpoint:
-        checkpoint("Running differential photometry and SysRem detrending", 68)
+        checkpoint("Running differential photometry and SysRem detrending" if planet_filters
+                   else "Measuring stellar differential photometry", 68)
     det_tight, err_tight, diag_tight = _differential_detrend_tile(
         t_good, ext["flux_tight"], ext["err_tight"], star_xy, star_tmag, star_contam,
+        planet_filters=planet_filters,
     )
     det_wide, _, _ = _differential_detrend_tile(
         t_good, ext["flux_wide"], ext["err_wide"], star_xy, star_tmag, star_contam,
+        planet_filters=planet_filters,
     )
+    idx = ext["good_idx"]
+    return TilePhotometry(
+        tile_sha256=cube["tile_sha256"], time=t_good, exposure=exp_good, bad_times=bad_times,
+        cleaned=cleaned, good_idx=idx, star_xy=star_xy, tight=det_tight, error=err_tight,
+        wide=det_wide, diagnostics=diag_tight,
+        jitter_rms_px=round(float(math.hypot(np.std(jx[idx]), np.std(jy[idx]))), 4),
+    )
+
+
+def analyse_tess_tile(
+    batch: dict,
+    output: Path,
+    *,
+    source_url: str | Path | None = None,
+    session=None,
+    before_write: Callable | None = None,
+    checkpoint: Callable | None = None,
+    frame_workers: Callable | None = None,
+) -> dict:
+    """Run true image-level differential photometry & transit search on one TESS FFI tile."""
+    started = time.monotonic()
+    output.mkdir(parents=True, exist_ok=True)
+    tile = measure_tess_tile(
+        batch, planet_filters=True, source_url=source_url, session=session,
+        before_write=before_write, checkpoint=checkpoint, frame_workers=frame_workers,
+    )
+    stars = batch["stars"]
+    t_good, exp_good = tile.time, tile.exposure
+    det_tight, err_tight, det_wide = tile.tight, tile.error, tile.wide
+    diag_tight, star_xy = tile.diagnostics, tile.star_xy
 
     if checkpoint:
         checkpoint("Searching for repeating transits, single dips, and inverted controls", 78)
@@ -1135,9 +1189,9 @@ def analyse_tess_tile(
             continue
 
         vet = _vet_candidate(
-            ti, yi, ei, yw, expi, ext["good_idx"][ok], cleaned, star,
+            ti, yi, ei, yw, expi, tile.good_idx[ok], tile.cleaned, star,
             float(star_xy[i, 0]), float(star_xy[i, 1]),
-            hit, inv_snr, white_sig, red_sig, bad_times,
+            hit, inv_snr, white_sig, red_sig, tile.bad_times,
         )
         entry = dict(
             tic_id=int(star["tic_id"]),
@@ -1158,9 +1212,14 @@ def analyse_tess_tile(
             red_noise_ppm=float(d["red_ppm"]),
             **vet,
         )
-        candidates.append(entry)
         if vet["quality"]:
             _save_candidate_evidence(output, entry, ti, yi)
+        # Preserve the curve for inspection, but never rank an outlier ahead of
+        # a usable detection when selecting the 64 candidates for this tile.
+        if not tess_signal_in_range(entry):
+            entry["quality"] = False
+            entry["vetting_flags"] = [*entry["vetting_flags"], "measurement_out_of_range"]
+        candidates.append(entry)
 
     candidates.sort(key=lambda c: (not c["quality"], -c["red_snr"]))
     candidates = candidates[:64]
@@ -1173,14 +1232,14 @@ def analyse_tess_tile(
         sector=int(batch["sector"]),
         camera=int(batch["camera"]),
         ccd=int(batch["ccd"]),
-        tile_sha256=cube["tile_sha256"],
-        n_cadences_total=int(n_cad),
+        tile_sha256=tile.tile_sha256,
+        n_cadences_total=len(tile.cleaned),
         n_cadences_good=int(len(t_good)),
         span_days=round(float(t_good[-1] - t_good[0]), 4),
         stars_catalog=len(stars),
         stars_measured=int(stars_measured),
         median_red_ppm=round(float(np.median(red_ppms)) if red_ppms else 0.0, 1),
-        jitter_rms_px=round(float(math.hypot(np.std(jx[ext["good_idx"]]), np.std(jy[ext["good_idx"]]))), 4),
+        jitter_rms_px=tile.jitter_rms_px,
         inverted_hits=int(inverted_hits),
         candidates=candidates,
         seconds=round(time.monotonic() - started, 3),

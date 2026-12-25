@@ -12,6 +12,8 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QPushButton,
                                QSizePolicy, QTextBrowser, QVBoxLayout, QWidget)
 
+from photometry_app.ui.flow_layout import WrappingToolbarLayout
+
 
 def _catalog_transit_targets(planets, rows):
     # Older observations recorded the host ID without its catalog.
@@ -84,9 +86,13 @@ class TransitPlotPanel(QWidget):
         self._plot_key = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        actions = QHBoxLayout()
+        actions = WrappingToolbarLayout(spacing=6, vertical_spacing=6)
+        actions.setContentsMargins(0, 0, 0, 0)
         self.selector = QComboBox()
         self.selector.setAccessibleName("Planet and observing run")
+        self.selector.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.selector.setMinimumContentsLength(14)
+        self.selector.setMaximumWidth(280)
         self.selector.currentIndexChanged.connect(self._select)
         actions.addWidget(self.selector)
         self.axis_control = QWidget()

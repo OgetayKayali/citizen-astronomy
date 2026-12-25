@@ -29,7 +29,7 @@ def verify_bloom(panel, output):
 
     from PySide6.QtGui import QImage
     try:
-        panel.look.update(sky=0., detail=0., zoom=1.)
+        panel.look.update(sky=0., milky=0., corona=0., activity=0., detail=0., zoom=1., adaptive=False)
         panel.custom_tint.setChecked(True)
         panel.tints = [[1., 1., 1.], [0., 0., 0.]]
         model.set("inclination", 90)
@@ -53,7 +53,8 @@ def verify_bloom(panel, output):
         cy = height/2-g[1]*scale
         edge = int(np.ceil(cx+model.get("radius_a")*scale))
         profile = (on.astype(float)-off)[round(cy)-2:round(cy)+3, edge+3:edge+150, :].mean(axis=(0, 2))
-        assert profile[0] > 5 and profile[-1] < 1, (profile[0], profile[-1])
+        # The glare has faint wide wings, so require a strong falloff instead of a hard cutoff.
+        assert profile[0] > 5 and profile[-1] < .1*profile[0], (profile[0], profile[-1])
         assert np.max(np.diff(profile)) <= 1, "Halo has a secondary bright ring or wave"
         (output / "bloom-checks.json").write_text(json.dumps({
             "eclipse_bloom_energy": energy,
@@ -115,9 +116,9 @@ def main():
         tabs.setCurrentIndex(i)
         QTest.qWait(80)
         panel.grab().save(str(output / f"tab-{i}.png"))
-    assert len(panel.scene.bloom.targets) == 10
-    assert panel.scene.bloom.size == (round(panel.scene.width()*panel.scene.devicePixelRatioF()),
-                                     round(panel.scene.height()*panel.scene.devicePixelRatioF()))
+    assert len(panel.scene.camera.targets) == 2*panel.scene.camera.levels
+    assert panel.scene.camera.size == (round(panel.scene.width()*panel.scene.devicePixelRatioF()),
+                                      round(panel.scene.height()*panel.scene.devicePixelRatioF()))
     panel.close()
     if "--main" in sys.argv:
         from photometry_app.core.models import AppMode

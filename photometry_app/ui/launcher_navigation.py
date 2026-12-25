@@ -234,19 +234,22 @@ class ResearchActivity(QFrame):
             self._fit(self.width())
             return
         run = worker.run
-        state = ("Stopping" if run.reason else "Paused" if run.held else "Pausing" if run.pausing
-                 else "Waiting" if run.next_claim else "Running")
-        self.state.setText("●  " + state)
+        self.state.setText("●  " + run.state_label)
         self.campaign.setText(worker.active_campaign.text())
         self.campaign.setToolTip(escape(self.campaign.text()))
-        if run.next_claim:
+        if run.checking_for_work:
+            self.detail.setText(worker.check_summary())
+        elif run.waiting:
             self.detail.setText(f"{run.completed} submitted")
         else:
             limit = f" of {run.limit}" if run.limit else ""
             stage = self.detail.fontMetrics().elidedText(run.stage, Qt.TextElideMode.ElideRight, 235)
             self.detail.setText(f"Batch {run.completed + 1}{limit}  ·  {stage}")
-        self.setToolTip(worker.status.text())
-        self._waiting = bool(run.next_claim)
+        tooltip = worker.status.text()
+        if run.checking_for_work:
+            tooltip += "\n" + worker.detail.text() + "\n" + worker.check_summary()
+        self.setToolTip(tooltip)
+        self._waiting = run.waiting
         self._fit(self.width())
         self.bar.setValue(run.percent)
         self.percent.setText(f"{run.percent}%")

@@ -7,7 +7,7 @@ subtypes inspired by Sky Explorer, leaving no catalog object unclassified:
 - Nebulae (Emission, Reflection, Dark, Planetary, Supernova Remnant, Diffuse / Other)
 - Star Clusters (Open Cluster, Globular Cluster, Cluster + Nebula, Asterism & Star Cloud)
 - Stars (Named & Catalog Stars, Double & Multiple Stars)
-- Solar System (Sun, Moon, Planets & Small Bodies)
+- Solar System (Sun, Earth's Moon, Planets, Planetary moons, Small bodies)
 - Other / Unclassified
 """
 from __future__ import annotations
@@ -265,7 +265,7 @@ def _build_taxonomy() -> tuple[SkyAtlasObjectGroup, ...]:
         SkyAtlasObjectGroup(
             key="solar_system",
             label="Solar System",
-            description="Labels and markers for the Sun, Moon, planets, and minor bodies.",
+            description="The Sun, Earth's Moon, planets, their moons, and smaller bodies.",
             icon_key="solar_system",
             color="#f5c8a8",
             subtypes=(
@@ -280,18 +280,42 @@ def _build_taxonomy() -> tuple[SkyAtlasObjectGroup, ...]:
                 subtype(
                     "solar_moon",
                     "solar_system",
-                    "Moon",
-                    "Lunar label and marker.",
+                    "Earth's Moon",
+                    "Label and marker for Earth's Moon.",
                     "solar_moon",
                     "#e6e1c8",
                 ),
                 subtype(
+                    "solar_planet",
+                    "solar_system",
+                    "Planets",
+                    "Mercury, Venus, Mars, Jupiter, Saturn, Uranus, and Neptune.",
+                    "solar_planet",
+                    "#f5c8a8",
+                ),
+                subtype(
+                    "solar_satellite",
+                    "solar_system",
+                    "Planetary moons",
+                    "Moons of Mars, Jupiter, Saturn, Uranus, Neptune, and Pluto.",
+                    "solar_satellite",
+                    "#adcdf3",
+                ),
+                subtype(
+                    "solar_comet",
+                    "solar_system",
+                    "Comets",
+                    "Included and saved comets with estimated tail directions.",
+                    "solar_comet",
+                    "#a0ebd8",
+                ),
+                subtype(
                     "solar_other",
                     "solar_system",
-                    "Planets & Small Bodies",
-                    "Planets, dwarf planets, asteroids, and comets.",
+                    "Dwarf planets & small bodies",
+                    "Pluto, Ceres, Eris, Haumea, Makemake, Vesta, Pallas, Juno, and Hygiea.",
                     "solar_other",
-                    "#f5c8a8",
+                    "#b5d9c1",
                 ),
             ),
         ),
@@ -421,7 +445,10 @@ _RESOLVED_SUBTYPE_TYPE_LABELS: dict[str, str] = {
     "star_multiple": "Double Star",
     "solar_sun": "Sun",
     "solar_moon": "Moon",
+    "solar_planet": "Planet",
+    "solar_satellite": "Planetary Moon",
     "solar_other": "Solar System",
+    "solar_comet": "Comet",
     "other_unclassified": "Deep Sky Object",
 }
 
@@ -549,6 +576,7 @@ def _classify_fields(
     # 1. Solar System first (note: Sun carries object_type="Star" + catalog="Solar System")
     if catalog_cf == "solar system" or kind_cf in {
         "natural satellite",
+        "planetary moon",
         "moon",
         "sun",
         "planet",
@@ -560,8 +588,14 @@ def _classify_fields(
         aliases_cf = {alias.strip().casefold() for alias in aliases}
         if name_cf == "sun" or kind_cf == "sun" or "sol" in aliases_cf:
             return "solar_sun"
-        if name_cf == "moon" or kind_cf in {"natural satellite", "moon"} or "luna" in aliases_cf:
+        if name_cf in {"moon", "luna", "earth's moon", "earth’s moon"} or "luna" in aliases_cf:
             return "solar_moon"
+        if kind_cf == "planet":
+            return "solar_planet"
+        if kind_cf == "comet":
+            return "solar_comet"
+        if kind_cf in {"natural satellite", "planetary moon", "moon"} or kind_cf.startswith("moon of "):
+            return "solar_satellite"
         return "solar_other"
 
     # 2. Fast path for ordinary field stars (Hipparcos, Tycho-2, Gaia DR3, Bright Star)
@@ -793,6 +827,8 @@ def sky_atlas_object_filter_summary(
             base = group.label if imaged_only else f"{group.label} only"
         elif len(selected) == 1:
             base = f"{group.label}: {selected[0].label}"
+        elif enabled_subtypes == {"solar_planet", "solar_satellite"}:
+            base = "Planets and planetary moons"
         else:
             base = f"{group.label} ({len(selected)}/{len(group.subtypes)})"
     elif all(len(selected) == len(group.subtypes) for group, selected in active_groups) and len(active_groups) <= 2:
@@ -819,6 +855,15 @@ def count_objects_by_subtype(
                 continue
         counts[classify_sky_atlas_object(obj)] += 1
     if include_solar_system_defaults:
+        # Live bodies normally bypass the static catalog. A selection or
+        # search pin already in the iterable must not increase its count.
+        from photometry_app.core.sky_atlas_bodies import MINOR_PLANETS, MOONS, PLANETS
+        from photometry_app.core.sky_atlas_comets import INCLUDED
+
         counts["solar_sun"] = max(counts["solar_sun"], 1)
         counts["solar_moon"] = max(counts["solar_moon"], 1)
+        counts["solar_planet"] = max(counts["solar_planet"], len(PLANETS))
+        counts["solar_satellite"] = max(counts["solar_satellite"], len(MOONS))
+        counts["solar_other"] = max(counts["solar_other"], len(MINOR_PLANETS))
+        counts["solar_comet"] = max(counts["solar_comet"], len(INCLUDED))
     return counts

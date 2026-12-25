@@ -9,9 +9,10 @@ import shutil
 import sys
 import tempfile
 
-from PySide6.QtCore import QDir, QObject, QProcess, QSaveFile, QIODevice, Signal
+from PySide6.QtCore import QDir, QFileDevice, QObject, QProcess, QSaveFile, QIODevice, Signal
 
-from photometry_app.core.research_storage import GB, StorageLimits
+from photometry_app.core.research_storage import GB, StorageLimits, is_disk_full
+from photometry_app.ui.research_language import stage_text
 from photometry_app.ui.research_storage import Scratch
 
 SCRIPT = Path(__file__).resolve().parents[2] / "research_server" / "panel_job.py"
@@ -49,6 +50,21 @@ def _load_tess_protocol():
     return module
 
 
+def _load_oc_protocol():
+    path = SCRIPT.with_name("oc_work.py")
+    if getattr(sys, "frozen", False):
+        from research_server import oc_work
+        return oc_work
+    if not SCRIPT.is_file() or not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("_cast_oc_work", path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _load_nea_protocol(ztf_mod, tess_mod=None):
     path = SCRIPT.with_name("nea_work.py")
     if getattr(sys, "frozen", False):
@@ -58,9 +74,14 @@ def _load_nea_protocol(ztf_mod, tess_mod=None):
         return None
     if tess_mod is None:
         tess_mod = _load_tess_protocol()
+    # The shared codec imports its siblings by bare name outside a package.
+    oc_mod = _load_oc_protocol()
     prev_ztf = sys.modules.get("ztf_work")
     prev_tess = sys.modules.get("tess_work")
+    prev_oc = sys.modules.get("oc_work")
     sys.modules["ztf_work"] = ztf_mod
+    if oc_mod is not None:
+        sys.modules["oc_work"] = oc_mod
     if tess_mod is not None:
         sys.modules["tess_work"] = tess_mod
     try:
@@ -79,6 +100,10 @@ def _load_nea_protocol(ztf_mod, tess_mod=None):
             sys.modules.pop("tess_work", None)
         else:
             sys.modules["tess_work"] = prev_tess
+        if prev_oc is None:
+            sys.modules.pop("oc_work", None)
+        else:
+            sys.modules["oc_work"] = prev_oc
 
 
 protocol = _load_protocol()
@@ -87,8 +112,51 @@ nea_protocol = _load_nea_protocol(protocol, tess_protocol)
 ENGINE = protocol.ENGINE if protocol else None
 NEA_ENGINE = nea_protocol.NEA_ENGINE if nea_protocol else None
 TESS_ENGINE = tess_protocol.TESS_ENGINE if tess_protocol else None
-SUPPORTED_ENGINES = tuple(e for e in (ENGINE, NEA_ENGINE, TESS_ENGINE) if e)
+EB_ENGINE = tess_protocol.EB_ENGINE if tess_protocol else None
+SUPPORTED_ENGINES = tuple(e for e in (ENGINE, NEA_ENGINE, TESS_ENGINE, EB_ENGINE) if e)
 WORKER_UNAVAILABLE = "Research worker unavailable. Repair or reinstall CAst to restore it."
+LOW_SPACE = "Free space is low. Check the download and results drives in Worker → Advanced before restarting."
+
+
+def worker_error(event, stage, batch):
+    """Keep the failed checkpoint visible after the unfinished lease is returned."""
+    code = event["error"]
+    label, percent = stage
+    message = {
+        "MemoryError": "Insufficient memory for this batch.",
+        "GpuUnavailable": "NVIDIA CUDA GPU unavailable or out of VRAM for this NEA batch.",
+        "TemporaryLimitReached": "Temporary space limit reached. Check storage limits in Advanced.",
+        "FreeSpaceLow": LOW_SPACE,
+        "ResultsLimitReached": "Saved results limit reached. Review your results or raise the limit in Advanced.",
+        "PendingCleanup": "A previous batch still needs cleanup. Use Clear temporary files in Advanced.",
+        "PermissionError": "Access denied. Check permissions for the download and results folders.",
+        "ArchiveRangeError": "The archive returned an incomplete or incorrect TESS image range.",
+        "InsufficientTessData": "Too few usable TESS measurements for this search.",
+        "SSLError": "The secure connection to the archive failed. Check the network and system clock.",
+        "WorkerExit": "The local worker exited unexpectedly.",
+    }.get(code)
+    if code == "ArchiveResponseError":
+        status = event["http_status"]
+        message = ("The archive ignored the TESS byte range. CAst stopped to avoid downloading the full cube."
+                   if status == 200 else f"The TESS archive returned HTTP {status}.")
+    elif code in ("ImportError", "ModuleNotFoundError"):
+        module = f" ({event['module']})" if event.get("module") else ""
+        message = f"CAst could not load a worker component{module}. Check the installation."
+    elif code in ("Timeout", "ReadTimeout", "ConnectTimeout", "ReadTimeoutError", "ConnectTimeoutError"):
+        message = "The archive request timed out. Check the connection and try again."
+    elif code in ("ConnectionError", "ProxyError", "ProtocolError", "ChunkedEncodingError"):
+        message = "The connection to the archive failed. Check network access and try again."
+    elif code == "ValueError" and batch.startswith(("tess_", "tessfup_")):
+        if percent == 6:
+            message = "CAst could not read the TESS image metadata."
+        elif label == "Preparing TESS report":
+            message = "CAst saved the measurements, but could not prepare a valid TESS report."
+        elif percent >= 96:
+            message = "The TESS measurements could not be saved or validated for submission."
+    details = [batch, f"{percent}% {stage_text(label)}", code]
+    if event.get("location"):
+        details.append(event["location"])
+    return (message or "Local analysis stopped.") + "\n" + " · ".join(details)
 
 
 def expand_manifest(manifest, engine=None):
@@ -97,7 +165,10 @@ def expand_manifest(manifest, engine=None):
     return protocol.expand(manifest)
 
 
-def validate_manifest_report(report, frames, *, engine=None, science=False, recovery=False):
+def validate_manifest_report(report, frames, *, engine=None, science=False, recovery=False,
+                             unit=None, assignment=None):
+    if EB_ENGINE and engine == EB_ENGINE:
+        return tess_protocol.validate_eb_report(report, unit, assignment)
     if tess_protocol is not None and engine in (tess_protocol.TESS_ENGINE, tess_protocol.TESS_FOLLOWUP):
         return tess_protocol.validate_tess_report(report, frames, followup=(engine == tess_protocol.TESS_FOLLOWUP))
     if nea_protocol is not None and engine in (nea_protocol.NEA_ENGINE, nea_protocol.NEA_FOLLOWUP):
@@ -110,14 +181,16 @@ def download_folder_error(folder: str, reserve: int = 2) -> str:
     path = Path(folder or QDir.tempPath())
     try:
         if not path.is_absolute() or not path.is_dir():
-            return "Download folder unavailable. Reconnect the drive or choose another folder in Advanced."
+            return "Download folder unavailable. Reconnect the drive or choose another folder in Worker."
         if shutil.disk_usage(path).free <= reserve * GB:
-            return f"Keep more than {reserve} GB free on the download drive or choose another folder in Advanced."
+            return f"Keep more than {reserve} GB free on the download drive or choose another folder in Worker."
         # A mounted drive can be read-only even when the directory exists.
         with tempfile.TemporaryFile(dir=path, prefix="cast-check-"):
             pass
-    except (OSError, ValueError):
-        return "CAst cannot write to the download folder. Choose another folder in Advanced."
+    except (OSError, ValueError) as exc:
+        if is_disk_full(exc):
+            return LOW_SPACE
+        return "CAst cannot write to the download folder. Choose another folder in Worker."
     return ""
 
 
@@ -143,10 +216,11 @@ class LocalJob(QObject):
         self._held = False
         self._pause = False
         self._closed = False
+        self.cleanup_pending = False
         self._report = None
         self._policy = None
         self._stage = ("Starting worker", 0)
-        self._error_text = "Analysis stopped. Check disk space, archive access and the CAst environment."
+        self._error_text = ""
 
     def set_policy(self, policy):
         if self._closed or policy == self._policy:
@@ -156,21 +230,30 @@ class LocalJob(QObject):
             payload = json.dumps(policy).encode("ascii")
             if (not target.open(QIODevice.OpenModeFlag.WriteOnly) or
                     target.write(payload) != len(payload) or not target.commit()):
-                self._finish("Could not update worker settings.")
+                full = target.error() == QFileDevice.FileError.ResourceError
+                # Discard an incomplete QSaveFile before scanning the folder.
+                # Its random temporary filename would otherwise block cleanup.
+                if target.isOpen():
+                    target.cancelWriting()
+                    target.commit()
+                self._finish(LOW_SPACE if full else "Could not update worker settings.")
                 return
         self._policy = policy
 
     def start(self, lease, cores, download_folder="", limits=StorageLimits()):
+        self._unit, self._assignment = lease["manifest"], lease["id"]
         self._engine = lease.get("engine_version")
         expanded = expand_manifest(lease["manifest"], self._engine)
+        self._batch = expanded["id"]
         self._frames = len(expanded.get("frames", expanded.get("stars", [])))
         self._science = lease.get("science_version", 0)
         self._recovery = "station" in lease["manifest"]
         # Only this unique subdirectory belongs to CAst. Never clean the selected folder itself.
         try:
-            self._scratch = Scratch(download_folder or QDir.tempPath())
-        except (OSError, ValueError, RuntimeError):
-            self._finish("Cannot create a folder for this batch. Check the download folder in Advanced.")
+            self._scratch = Scratch(download_folder or QDir.tempPath(), lease["id"])
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._finish(LOW_SPACE if is_disk_full(exc) else
+                         "Cannot create a folder for this batch. Check the download folder in Worker.")
             return
         # Never pass session data or use program names supplied by the network.
         lease_payload = {"id": lease["id"], "manifest": lease["manifest"], "science_version": self._science}
@@ -208,16 +291,11 @@ class LocalJob(QObject):
                 if "report" in event:
                     self._report = validate_manifest_report(
                         event["report"], self._frames, engine=self._engine,
-                        science=self._science in (1, 2, 3), recovery=self._recovery,
+                        science=self._science in (1, 2, 3, 4), recovery=self._recovery,
+                        unit=self._unit, assignment=self._assignment,
                     )
                 elif "error" in event:
-                    self._error_text = {
-                        "MemoryError": "Insufficient memory for this batch.",
-                        "GpuUnavailable": "NVIDIA CUDA GPU unavailable or out of VRAM for this NEA batch.",
-                        "TemporaryLimitReached": "Batch download limit reached. Increase temporary space in Advanced.",
-                        "FreeSpaceLow": "Free space is low. Check the download and results drives in Advanced.",
-                        "ResultsLimitReached": "Saved results limit reached. Review your results or raise the limit in Advanced.",
-                    }.get(event["error"], self._error_text)
+                    self._error_text = worker_error(event, self._stage, self._batch)
                 else:
                     stage, percent = event["stage"], event["percent"]
                     if not isinstance(stage, str) or type(percent) is not int or not 0 <= percent < 100:
@@ -235,6 +313,9 @@ class LocalJob(QObject):
         if not self._closed:
             self._read()
             success = code == 0 and status == QProcess.ExitStatus.NormalExit and self._report is not None
+            if not success and not self._error_text:
+                self._error_text = worker_error({"error": "WorkerExit", "location": f"exit {code}"},
+                                                self._stage, self._batch)
             self._finish("" if success else self._error_text)
 
     def _finish(self, error):
@@ -254,5 +335,10 @@ class LocalJob(QObject):
             self.proc.kill()
             self.proc.waitForFinished(2000)
         if self._scratch is not None:
-            self._scratch.remove()
+            if self.proc.state() == QProcess.ProcessState.NotRunning:
+                self.cleanup_pending = not self._scratch.remove()
+            else:
+                # Leave the receipt for startup if the child is still exiting.
+                self.cleanup_pending = True
+                self._scratch.owner.unlock()
         self.deleteLater()

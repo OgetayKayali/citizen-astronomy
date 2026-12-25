@@ -18,7 +18,7 @@ See which Messier objects have photographic detail in the [Messier imagery check
 - **Simulate time and location.** Set the UTC time, step by hours or days, pause or play the clock, and pick your observing site on a world map.
 - **Control star and deep-sky density.** Choose a limiting magnitude up to 18.0 (Hipparcos, Tycho-2, or Gaia DR3) and which deep-sky catalogs are plotted.
 - **Render the Milky Way and constellations.** Adjust Milky Way detail and tone, and style constellation lines and labels.
-- **Find the Moon.** Search for the Moon and see its topocentric position for your site and time.
+- **Follow planets and moons.** Find Earth's Moon, [explore Pluto and Charon](#pluto-and-other-minor-planets), or [watch Io cross Jupiter](tutorials/sky-atlas.html#planets).
 - **Overlay your own images.** Import sky-registered PNG, XISF, TIFF, or FITS images into named custom surveys and display them on the atlas.
 
 ### Why this matters
@@ -60,6 +60,7 @@ Move the pointer to the right edge of the atlas to reveal the collapsible **righ
 | Toolbar button | What it does |
 |----------------|--------------|
 | **Track** / **Tracking** | Shows live tracking status and highlights in amber while tracking the selected target. Click or press **Space** to enable or disable tracking. |
+| **Objects** | Open **Solar System** to toggle **Comets**, **Planets**, **Dwarf planets & small bodies**, **Planetary moons**, and **Earth's Moon** independently. |
 | **FOV** | Opens the **FOV calculator** to preview a rotatable camera/telescope sensor framing box on the sky from focal length and sensor size. |
 | **Screenshot** | Saves a local PNG or JPEG of either the full screen (with menus and HUD readout) or only the clean sky field (keeping user-toggled layers such as constellations, grids, and horizon). |
 
@@ -84,7 +85,7 @@ Click **Search** to open **Search the sky**. The search includes hidden catalog 
 3. Each result shows the target name on the left and its object type on the right. The second line lists the catalog, magnitude, and constellation when known.
 4. Click a result, or press **Enter** to go to the highlighted one. Use the **Up**/**Down** arrow keys to move from the box into the list. Press **Esc** to close.
 
-Choosing a result centers the atlas on the object, selects it, and pins its details in the object panel. If the object belongs to a catalog you have hidden, Sky Atlas still pins it so you can inspect it.
+Choosing a result centers the atlas on the object, starts tracking it and pins its details in the object panel. If the position is still loading, tracking begins when it becomes available. Pan the sky, click **Tracking** or press **Space** with the sky focused to stop tracking. If the object belongs to a catalog you have hidden, Sky Atlas still pins it so you can inspect it.
 
 ### Step 4: Set the time
 
@@ -109,7 +110,7 @@ The location is saved as CAst's observing site, so the same site is used the nex
 
 - altitude and azimuth of every object
 - the horizon and ground
-- the live Moon position
+- where planets and moons appear in the sky
 
 ### Step 6: Turn layers on and off
 
@@ -130,7 +131,7 @@ Then open **Catalogs** for stars and deep-sky catalogs, and **Appearance** for t
 ### Mouse controls
 
 - **Drag** with the left mouse button to pan.
-- **Scroll** to zoom. The field of view glides continuously between 1° and 360°. When the Moon or Sun is selected or centered, you can zoom in to about 0.12°.
+- **Scroll** to zoom. The usual field of view ranges from 1° to 360°. Select or center the Sun or Earth's Moon to reach about 0.12°. Planets and their moons allow 0.05°. Select a minor planet or a moon of Pluto to reach 0.0005° (1.8 arcseconds).
 - **Hover** over an object to highlight it and show its label.
 - With an object selected, press **Space** on the sky or click **Track** on the right-side toolbar to toggle tracking. While active, the target stays centered as time changes and while zooming. Pan the sky to release tracking while keeping the object selected.
 - **Click** a star or object to select it and pin its details.
@@ -153,7 +154,8 @@ Search covers:
 - packaged named stars and atlas targets, including Messier and NGC
 - every deep-sky catalog already downloaded to disk (IC, VdB, LDN, LBN, Barnard, Sharpless, RCW, HASH PN), even when it is switched off in **Sky Atlas Settings**
 - objects currently drawn on the atlas
-- the live **Moon**
+- the **Sun**, **Earth's Moon**, seven planets, [nine minor planets](#pluto-and-other-minor-planets) and 25 [planetary moons](#planets-and-their-moons)
+- [comets](#finding-and-adding-comets) by name or designation, with a JPL lookup for additional objects
 
 Typing searches locally. To query the public HASH PN catalog directly, enter an object name, HASH ID, or PNG designation and click **Search HASH PN online**. Select a result to center it on the atlas. Other optional catalogs become searchable after their first download in **Sky Atlas Settings**. Named stars stay searchable, named objects rank ahead of unnamed ones, and the list holds up to 60 results.
 
@@ -196,6 +198,106 @@ The deep-sky catalogs are:
 Messier and NGC are on by default. Each catalog can be switched on or off in **Sky Atlas Settings**. Barnard, Sharpless, RCW, and HASH PN are useful for checking whether a nebula is already catalogued. HASH PN labels use the usual name when HASH provides one, including amateur discoverer names such as **StDr-1**, Pa, Kn, and Ou, and keep the HASH number as an alias. Search accepts common spellings (`StDr-1`, `StDr 1`, `StDr1`).
 
 Object names, constellation names, and deep-sky marker circles are drawn on the GPU. Dense catalogs (HASH PN, LDN, LBN, Barnard, Sharpless, RCW) wait for a closer zoom before showing labels: named objects below about 28° field width, unnamed ones below about 10°. Only the most relevant names are drawn so the view stays responsive. CAst downloads these catalogs from CDS/VizieR when you enable them; it does not redistribute the HASH database.
+
+### Finding and adding comets
+
+Search for **Halley**, **67P**, **12P**, **C/2023 A3** or **C/2025 R3** to try the five included orbits. Choosing a result starts tracking. **Frame comet** centers a 5° field. Under **Objects → Solar System**, turn on **Comets** to show the markers and labels.
+
+1. In **Search**, choose **Comets…** and enter a name or designation such as **C/2020 F3**.
+2. Choose **Search JPL**. For names that several comets share, check the full designation in the results.
+3. Select the comet and choose **Add & track**. The app saves the orbit for 2020–2040 on this device. After that, normal search, tracking and playback work offline. JPL receives a request for the comet's orbit. Your site coordinates stay on the device.
+4. Open **My comets** to track a saved comet, **Refresh orbit** as new observations become available, or **Remove** an added orbit. **Use original** restores the included version after a refresh. If JPL cannot supply a full trajectory, a failed refresh leaves the saved version in place.
+
+**Read the comet card.** Set your site and clock first. The card shows the distance from your site and the Sun in astronomical units (AU). Estimated total magnitude uses the comet's JPL brightness parameters and both distances before atmospheric extinction. Smaller magnitudes indicate brighter objects. A dash means no total magnitude model was available. A diffuse comet is generally harder to see than a star of the same magnitude. Outbursts, fading or fragmentation can cause large differences from the prediction.
+
+**Check the tail directions.** The blue guide points away from the Sun. The gold guide points opposite the comet's orbital velocity. Both use the sky plane at your location, with angles measured from celestial north toward east. The directions rotate on the screen as your view changes. These [JPL Horizons indicators](https://ssd.jpl.nasa.gov/horizons/manual.html) estimate the gas and dust directions. Tail lengths and widths are illustrative. Dashed guides on faint or distant selections show bearings even when there may be no visible tail.
+
+![Sky Atlas comet lookup for C/2020 F3 in the JPL catalog](images/sky_atlas_comet_search.png)
+
+**Try a change of perspective.** Set your site to 40.7° N, 74° W, elevation 10 m. At **13 October 2024, 23:40 UTC**, track **C/2023 A3 (Tsuchinshan-ATLAS)**. The gas and dust guides point almost opposite ways, at about 68° and 249°. Change the date to see how the projected directions vary. At this time the comet is low in the west.
+
+### Planets and their moons
+
+Click a visible planet or moon, or search for its name. Try **Io** or **Jupiter I**. The card shows the distance from your site, angular diameter and percentage illuminated. Choose **Frame system** to fit a planet and its moons in the view. **Frame disk** zooms in on a planet without available moons, such as Venus.
+
+| Planet | Moons in Sky Atlas |
+| --- | --- |
+| Mercury and Venus | None |
+| Mars | Phobos, Deimos |
+| Jupiter | Io, Europa, Ganymede, Callisto |
+| Saturn | Mimas, Enceladus, Tethys, Dione, Rhea, Titan, Hyperion, Iapetus |
+| Uranus | Ariel, Umbriel, Titania, Oberon, Miranda |
+| Neptune | Triton |
+| Pluto | Charon, Nix, Hydra, Kerberos, Styx |
+
+**Watch Io cross Jupiter.** Pause the clock, set **Location** to 40.7° N, 74° W at 10 m elevation, and choose **11 January 2026, 10:30 UTC**. Search for **Jupiter** to start tracking it. Click **Frame system** and zoom in. Io appears against Jupiter's disk. Step back to **08:30 UTC** to see Io clear of the planet.
+
+The planet card lists each moon's separation in arcseconds (″) or its status. Click a name to inspect a moon even when it overlaps its planet. The moon card shows east and north offsets and a button to return to the planet.
+
+#### Pluto and other minor planets
+
+In **Objects → Solar System**, enable **Dwarf planets & small bodies** and **Planetary moons**. Choose a search result to start tracking. You can enter a name, a number such as **134340**, or a designation such as **(4) Vesta**.
+
+| Group | Searchable objects |
+| --- | --- |
+| Dwarf planets | (1) Ceres, (134340) Pluto, (136108) Haumea, (136199) Eris, (136472) Makemake |
+| Other main-belt asteroids | (2) Pallas, (3) Juno, (4) Vesta, (10) Hygiea |
+
+**Find Pluto's five moons.** For the example below, set the site to 40.7° N, 74° W, elevation 10 m, and the clock to **23 July 2026, 05:00 UTC**. Search for **Pluto**, then choose **Frame system**. Click **Charon** on the chart or in the list. The moon card gives its offset from Pluto. Very small angular diameters use milliarcseconds (mas), with 1,000 mas per arcsecond.
+
+![Pluto and its five labeled moons in Sky Atlas at a field width of 0.003 degrees](images/sky_atlas_pluto_system.png)
+
+Choose **Inspect disk** on Pluto, Charon, Ceres or Vesta to see the hemisphere facing your site. **Archive** opens the fixed views below. These are spacecraft observations at enlarged scales. The sky chart uses point markers for unresolved objects. A marker does not imply the object is visible in your telescope.
+
+![Archive views of Pluto and Charon from New Horizons and Ceres and Vesta from Dawn](images/sky_atlas_minor_bodies.png)
+
+- **Pluto and Charon** use partial [New Horizons MVIC mosaics](https://pds.nasa.gov/ds-view/pds/viewProfile.jsp?dsid=NH-P%2FPSA-LEISA%2FMVIC-5-COMP-V1.0) from NASA/JHUAPL/SwRI. The display estimates green from the measured red and blue channels. Unobserved terrain has no added features.
+- **Styx, Nix, Kerberos and Hydra** each have a **Flyby photo** from [New Horizons LORRI](https://science.nasa.gov/photojournal/family-portrait-of-plutos-moons/), NASA/JHUAPL/SwRI. The fixed images share a common scale. Their locations on the chart follow the clock.
+- **Ceres** and **Vesta** use partial monochrome Dawn framing camera mosaics from USGS for [Ceres](https://astrogeology.usgs.gov/search/map/ceres_dawn_fc_global_mosaic_400m) and [Vesta](https://astrogeology.usgs.gov/search/map/vesta_dawn_fc_hamo_global_mosaic_60m), credited to NASA/JPL-Caltech/UCLA/MPS/DLR/IDA. The renderer approximates Vesta's three unequal axes with a flattened globe.
+- **Pallas, Juno, Hygiea, Haumea, Eris and Makemake** have positions, estimated brightness and approximate sizes. The atlas has no surface maps for them.
+
+#### Match the view at the telescope
+
+Set **Location** and the clock, select a planet or moon and click **Inspect disk**. The card enlarges the disk without changing its angular size on the sky. **Center** gives the longitude and planetocentric latitude facing your site. The atlas uses the body's orbit, pole and rotation at the time the light left it. Try advancing the clock two hours and watch a landmark move.
+
+| View | What you see |
+| --- | --- |
+| **Horizon up** | The local vertical points up. The disk follows your observing site and clock. |
+| **North up** | Celestial north points up and east is on the left. |
+| **Facing map** | The same Earth-facing hemisphere in full light, with the body's north pole up. This reveals terrain even on the night side or during an occultation. |
+| **Archive** | A fixed reference view chosen for map coverage, independent of the clock. Hyperion shows a Cassini flyby photograph. |
+
+For either sky orientation, use **180°** for an inverted view and **Mirror** to reverse left and right. The controls apply to the enlarged disk. Venus's clouds and Titan's haze hide most detail in visible light. Choose either map view to see the ultraviolet or near-infrared observations. The enlarged views can show much finer detail than a telescope resolves. They do not simulate aperture, atmospheric seeing or the precise colors at the eyepiece. Small irregular moons use spherical disks.
+
+![Jupiter and Io from New York at three UTC times on January 3, 2026](images/sky_atlas_rotation.png)
+
+**Explore Saturn's rings.** At the same site, set the clock to **1 August 2020, 05:00 UTC**. Search for **Saturn** and zoom in until the horizontal field reads 0.05°. Look for the gap between the two brightest rings.
+
+![Saturn's tilted rings and several of its moons in Sky Atlas](images/sky_atlas_saturn.png)
+
+The atlas uses offline [NASA/JPL planetary](https://ssd.jpl.nasa.gov/planets/eph_export.html), [satellite](https://ssd.jpl.nasa.gov/sats/ephem/) and [Horizons small-body data](https://ssd.jpl.nasa.gov/horizons/) for **2020–2040**. Outside that range, the seven major planets have approximate positions. Minor planets and planetary moons have no positions. Transit, eclipse and occultation indicators are for exploration. Verify precise event times separately.
+
+#### Where the maps come from
+
+The **Map** link on a planet or moon card opens the observation record. The globe rotates and its illumination changes with the atlas clock. Moons can cast shadows on a planet before or after they cross its disk. Shadow edges and contact times are approximate.
+
+Clouds come from archived observations. For Jupiter, the atlas aligns the Cassini image with an estimated Great Red Spot longitude from seven [Hubble OPAL](https://doi.org/10.17909/T9G593) maps spanning June 2019 to December 2025. It interpolates between measurements and extends the last measured drift rate for up to 548 days. Outside that interval the clouds stay fixed in Jupiter's System III coordinates. The model moves the whole cloud map together. Individual storms can move independently and the Red Spot can arrive earlier or later than shown.
+
+![All seven planets rendered at equal diameters, with their map sources](images/sky_atlas_planet_maps.png)
+
+| Body | Observations and display |
+| --- | --- |
+| Mercury | [MESSENGER MDIS](https://astrogeology.usgs.gov/search/map/mercury_messenger_mdis_basemap_loi_global_mosaic_166m) monochrome mosaic from NASA Trek and USGS |
+| Venus | [Akatsuki UVI](https://doi.org/10.17597/isas.darts/vco-00016) cloud brightness at 365 nm, shown in grayscale. Five observations from 2016–2019 were combined and resampled. ISAS/JAXA, Murakami et al. (2025), DARTS, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). |
+| Mars | [Viking](https://astrogeology.usgs.gov/search/map/mars_viking_colorized_global_mosaic_232m) colorized mosaic from NASA Ames and USGS |
+| Jupiter | [Cassini ISS](https://science.nasa.gov/photojournal/cassinis-best-maps-of-jupiter-cylindrical-map/) blue and near-infrared images from December 2000 in approximate natural color. NASA/JPL/Space Science Institute. |
+| Saturn, Uranus and Neptune | [Hubble OPAL](https://doi.org/10.17909/T9G593) three-filter maps from 2025, 2014 and 2017 respectively. Saturn's ring density comes from a [Voyager 2 stellar occultation](https://pds-rings.seti.org/voyager/pps/profiles.html). The renderer models lighting and ring colors. |
+
+The Hubble maps use [NASA/ESA OPAL data](https://archive.stsci.edu/hlsp/opal) led by Amy Simon, archived at STScI and distributed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The atlas combines or resamples the filters and masks unreliable margins. Where observations are missing, the renderer uses an average color for terrain or interpolates the mean brightness of adjacent cloud bands.
+
+Nineteen moons use Viking, Voyager, Galileo or Cassini mosaics. Some have only partial coverage, particularly the northern hemispheres of Uranus's moons. Hyperion tumbles chaotically. Only **Archive** shows [Cassini's false-color photograph](https://science.nasa.gov/photojournal/odd-world/) from 26 September 2005 (NASA/JPL/Space Science Institute, PIA07740). At wide fields, planets and moons appear as points until their disks are large enough to show detail.
+
+![Nineteen spacecraft mosaics and the Cassini photograph of Hyperion, enlarged for comparison](images/sky_atlas_moon_maps.png)
 
 ### The Moon
 
@@ -393,7 +495,7 @@ This is useful for:
 
 ### What Sky Atlas does not do
 
-- It is not a full planetarium; it shows the catalogs listed above, the Moon, and your own overlays.
+- Planetary moon coverage is limited to the 25 moons listed above.
 - It is not an image-anchored annotation mode like Sky Explorer.
 
 ### Practical caveats

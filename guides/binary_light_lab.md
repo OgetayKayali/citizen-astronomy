@@ -2,7 +2,7 @@
 
 Use the [illustrated Binary Light Lab tutorial](tutorials/binary-lab.html) to watch an eclipse and measure how the combined starlight changes. You can open any task directly.
 
-Open **Simulations → Binary Light Lab** on CAst's launcher, or **Mode → Binary Light Lab**. No image files or network connection are needed. This mode embeds the PhysicsEngine Binary Light Lab's original C++ solver and stellar surface shading, with Qt controls styled for CAst and a smooth HDR stellar glow.
+Open **Simulations → Binary Light Lab** on CAst's launcher, or **Mode → Binary Light Lab**. No image files or network connection are needed. This mode embeds the PhysicsEngine Binary Light Lab's original C++ solver, with Qt controls styled for CAst and CAst's own realistic star renderer.
 
 ## First experiment
 
@@ -43,9 +43,22 @@ Kepler's equation determines mass-weighted barycentric positions. Occulted conce
 
 ## Look and Library
 
-**Look** controls zoom, display exposure, stellar glow, granulation, star-field brightness, the orbit inset, and optional custom stellar colors. Default colors follow temperature. These controls never modify the measured curve or clear observations. The GPU retains the original procedural stellar surfaces, front-surface occlusion, and background. Rendered pixels are not integrated to calculate flux.
+**Look** controls the picture only. Its settings never modify the measured curve or clear observations, and rendered pixels are not integrated to calculate flux.
 
-**Stellar glow** controls soft camera bloom. The visible stellar disks feed four Gaussian blur scales in floating-point linear light, combined before exposure and tone mapping. This replaces the original rippling corona, keeps background stars sharp, and fades smoothly as a stellar disk is eclipsed. Zero disables bloom. Its width follows display scaling, and the stellar colors carry into the halo. It is a display effect, not a simulation of coronal plasma or calibrated telescope optics. The approach is inspired by SpaceEngine's documented [HDR and smooth bloom treatment](https://spaceengine.org/news/blog190611/), implemented independently for CAst.
+| Control | Effect |
+| --- | --- |
+| Zoom | Up to 8×. Granules and sunspot detail appear as they become large enough to resolve. |
+| Display exposure | Overall camera exposure. |
+| Glare | Light scattered by the camera. It is seeded only by visible photosphere, so it fades as a star is eclipsed. Zero disables it. |
+| Corona | Streamers around each star. This is artistic: a real corona is about a million times fainter than its star. |
+| Granulation | Contrast of the convection pattern. |
+| Sunspots | Magnetic activity shown on cool eclipsing stars. Library stars show only the spots, pulsations and flares that their model computes. |
+| Star field, Milky Way | Background brightness. |
+| Adaptive exposure | Distant stars dazzle, and zooming in darkens them to show the surface. It ignores pulsation, so a variable star still brightens and fades. |
+
+**How the stars are drawn.** Every surface feature is a local temperature, and its color and brightness both follow the Planck law. Granulation comes from tileable frames of a small 3-D convection simulation. Cell size scales with pressure scale height, so giants show a few huge cells and dwarfs many small ones; real granules are far smaller than drawn. Stars hotter than about 7,500 K have radiative envelopes and stay smooth. The limb dims more in blue than in red. Brightness differences between stars are compressed to fit a screen, and color and contrast within a star are deepened. Detached binaries are drawn as rotating synchronously. Displayed sunspots do not enter the light curve.
+
+The sky is a crop of [NASA SVS Deep Star Maps 2020](https://svs.gsfc.nasa.gov/4851/) used as a backdrop; it does not represent the system's position. The separation of adaptive exposure, bloom and corona is inspired by SpaceEngine's documented [HDR treatment](https://spaceengine.org/news/blog190611/) and implemented independently for CAst.
 
 **Library** makes every previously planned family runnable. Select **Load** beside an entry, or use the preset menu. The **Model** tab changes its controls and explains that model's assumptions. The original six detached examples still use the unchanged PhysicsEngine solver.
 
@@ -67,7 +80,7 @@ Kepler's equation determines mass-weighted barycentric positions. Occulted conce
 
 These are representative educational models, not fitted examples or complete implementations of every subtype. The classification choices follow the [AAVSO variability classifications](https://vsx.aavso.org/index.php?view=about.vartypes) and [observing manual](https://www.aavso.org/sites/default/files/EnglishManual-2013.pdf). Roche surface integration follows the general approach described in [PHOEBE's surface-model paper](https://arxiv.org/abs/1609.08135); CAst implements a much simpler independent model. Its prescribed disk response does not solve the [disk-instability equations](https://arxiv.org/abs/1910.01852).
 
-**Surface integration.** Roche potentials use separation as the length unit and the mass ratio as the secondary potential weight. Polar filling factors define separate EB surfaces; EW fill-out interpolates between the inner and first outer critical potentials. Temperature scales with effective gravity raised to the selected exponent. EB irradiation adds absorbed companion flux once, without iterating reflection. A CPU depth buffer integrates the visible mesh, including occultation, at 192 × 192 pixels; the display uses depth-tested geometry from the same mesh and retains HDR bloom. Single-star surface patterns integrate projected triangles. Radial pulsators use band surface flux times instantaneous radius squared, with bolometric flux proportional to R²T⁴.
+**Surface integration.** Roche potentials use separation as the length unit and the mass ratio as the secondary potential weight. Polar filling factors define separate EB surfaces; EW fill-out interpolates between the inner and first outer critical potentials. Temperature scales with effective gravity raised to the selected exponent. EB irradiation adds absorbed companion flux once, without iterating reflection. A CPU depth buffer integrates the visible mesh, including occultation, at 192 × 192 pixels; the display uses depth-tested geometry from the same mesh with 4× antialiasing. Single-star surface patterns integrate projected triangles. Radial pulsators use band surface flux times instantaneous radius squared, with bolometric flux proportional to R²T⁴.
 
 The band calculation interpolates a cached 96-bin Planck integral. The Mira opacity proxy modifies visual-band brightness only. Disk annuli use T⁴ = 3GMṀ/(8πσr³) × (1 − √(Rin/r)), with a 1,000 K floor. Eruptions use a peak-normalized fast-rise/exponential-decay driver. Only dwarf-nova events recur; nova and flare times never wrap at a cycle boundary.
 

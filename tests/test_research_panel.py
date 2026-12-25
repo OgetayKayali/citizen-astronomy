@@ -8,8 +8,8 @@ from uuid import uuid4
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent, QObject, Signal, QTimer
-from PySide6.QtTest import QSignalSpy
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt, Signal, QTimer
+from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QFrame, QLabel, QLineEdit, QMessageBox, QPushButton
 
 from photometry_app.ui.launcher_navigation import launcher_content_width
@@ -207,11 +207,15 @@ class TestResearchPanel(unittest.TestCase):
         p.email.setText("test@example.org")
         p.password.setText("forgotten")
         p.forgot.click()
+        self.assertIn("email address", p.hint.text())
         self.assertFalse(p.password.isVisible() or p.password.text())
         p.submit.click()
         self.assertEqual(self.connection.calls, [("request_reset", {"body":{"email":"test@example.org"}})])
         self.connection.response.emit("request_reset", {"received": True})
-        self.assertIn("administrator", p.notice.text())
+        self.assertIn("If the account is eligible", p.notice.text())
+        self.assertIn("inbox", p.notice.text())
+        self.assertIn("15 minutes", p.hint.text())
+        self.assertIn("email", p.code.placeholderText())
         self.assertEqual(p.code.echoMode(), QLineEdit.EchoMode.Password)
         for ok in (False, True):
             p.code.setText("x"*43)
@@ -268,7 +272,7 @@ class TestResearchPanel(unittest.TestCase):
         self.assertNotIn("Private Observer", p.display_name.text())
         p.shutdown()
         self.assertFalse(p._private_name)
-        self.assertFalse(p.community.nickname)
+        self.assertFalse(p.community.data)
 
     def test_register_then_sign_in(self):
         p = self.panel
@@ -303,7 +307,32 @@ class TestResearchPanel(unittest.TestCase):
         self.assertTrue(p.refresh.isVisible())
         self.assertIn("No campaigns",p.results.findChild(QLabel).text())
 
-    def test_overview_matches_home_and_preserves_orbit_without_widening_controls(self):
+    def test_binary_survey_offers_cpu_worker(self):
+        self.login(dict(campaign("Binary Star Survey"), engine_version="cast-tess-eb-v1"))
+        card, = self.visible_cards()
+        description = " ".join(label.text() for label in card.findChildren(QLabel))
+        self.assertIn("binary stars", description)
+        self.assertIn("1.71 GB", description)
+        self.assertNotIn("asteroids", description)
+        self.assertNotIn("exoplanets", description)
+        self.assertTrue(any("start" in b.text().lower() and b.isEnabled() for b in card.findChildren(QPushButton)))
+
+    def test_campaigns_show_image_sizes_and_point_to_worker_before_joining(self):
+        self.login(dict(campaign("ZTF"), archive_mode="both"),
+                   dict(campaign("TESS"), engine_version="cast-tess-diff-v1"),
+                   dict(campaign("NEA"), engine_version="cast-nea-track-v1", archive_mode="both"))
+        ztf, tess, nea = [" ".join(label.text() for label in card.findChildren(QLabel))
+                          for card in self.visible_cards()]
+        self.assertIn("1.92 GB per batch", ztf)
+        self.assertIn("6.2 GB", ztf)
+        self.assertIn("1.71 GB per batch", tess)
+        self.assertIn("1.92 GB per batch", nea)
+        self.assertNotIn("6.2 GB", nea)
+        self.assertIn("download folder", self.panel.campaign_hint.text())
+        self.panel.policy_hint.click()
+        self.assertTrue(self.panel.worker.load.browse_folder.isVisible())
+
+    def test_overview_matches_home_and_preserves_banner_aspect_without_widening_controls(self):
         p = self.panel
         p.enable_navigation()
         p.resize(2556, 1316)
@@ -312,44 +341,310 @@ class TestResearchPanel(unittest.TestCase):
             p.resize(2556, height)
             self.app.processEvents()
             self.assertAlmostEqual(p.overview.width(), launcher_content_width(p.width()), delta=20)
-            orbit = p.overview.orbit
-            target = orbit.drawing_rect()
-            self.assertAlmostEqual(target.width() / target.height(), 240 / 170)
-            self.assertAlmostEqual(target.center().x(), orbit.width() / 2)
-            self.assertAlmostEqual(target.center().y(), orbit.height() / 2)
+            hero = p.overview.hero
+            source = hero.source_rect(hero.rect())
+            self.assertAlmostEqual(source.width() / source.height(), hero.width() / hero.height())
+            self.assertAlmostEqual(hero.width(), p.overview.width(), delta=10)
+            self.assertLessEqual(p.overview.copy.width(), 740)
+            self.assertGreater(hero.width(), p.overview.copy.width())
+            self.assertTrue(hero.rect().contains(p.overview.copy.geometry()))
         p.tabs.setCurrentWidget(p.browse_page)
         first, second = self.visible_cards()
-        self.assertLess(first.width(), 700)
+        self.assertAlmostEqual(first.width() + second.width(), p.browse_page.width(), delta=40)
         self.assertEqual(first.y(), second.y())
         p.show_worker()
         self.app.processEvents()
         self.assertLess(p.worker.start.width(), 250)
         p.resize(890, 750)
         self.app.processEvents()
-        self.assertGreater(p.worker.load.y(), p.worker.config.geometry().bottom())
+        self.assertGreater(p.worker.sidebar.y(), p.worker.main.geometry().bottom())
+
+    def test_spotlight_uses_campaign_art_and_opens_the_matching_campaign(self):
+        from photometry_app.ui.research_art import CampaignArt, campaign_kind, _picture
+        p = self.panel
+        p.enable_navigation()
+        rows = [dict(campaign(name, joined=name == "binary"), engine_version=engine)
+                for name, engine in (("asteroid", "cast-ztf-deep-v1"), ("exoplanet", "cast-tess-diff-v1"),
+                                     ("near_earth", "cast-nea-track-v1"), ("binary", "cast-tess-eb-v1"))]
+        self.login(*rows)
+        overview = p.overview
+        self.assertEqual(overview.hero.kind, "binary")
+        self.assertEqual(p.worker.sky.kind, "binary")
+        self.assertIn("eclipse", overview.name.text())
+        self.assertTrue(overview.live.isHidden())
+        self.assertEqual(campaign_kind(dict(title="TESS Binary Star Survey")), "binary")
+        self.assertEqual(campaign_kind(dict(title="A future project")), "observatory")
+        kinds = {r["title"] for r in rows}
+        self.assertEqual({a.kind for a in overview.shelf.findChildren(CampaignArt) if a.isVisible()}, kinds)
+        for kind in kinds | {"observatory"}:
+            self.assertFalse(_picture(kind).isNull(), kind)
+        overview.primary.click()
+        self.assertIs(p.tabs.currentWidget(), p.browse_page)
+        self.assertEqual(p.search.text(), "binary")
+        self.assertEqual(self.visible_cards()[0].findChild(CampaignArt).kind, "binary")
+        self.assertEqual(len(self.connection.calls), 2)
+
+    def test_whole_overview_cards_handle_pointer_and_keyboard(self):
+        from photometry_app.ui.research_art import CampaignArt
+        p = self.panel
+        p.enable_navigation()
+        p.resize(1210, 900)
+        self.login(campaign("ZTF"), campaign("TESS"))
+        o = p.overview
+        self.assertEqual([b.text() for b in o.shelf.findChildren(QPushButton, "link")], ["Browse campaigns  →"])
+        card = o.cards.itemAtPosition(0, 1).widget()
+        art = card.findChild(CampaignArt)
+        self.assertEqual(card.cursor().shape(), Qt.CursorShape.PointingHandCursor)
+        self.assertEqual(card.accessibleName(), "View campaign TESS")
+        self.assertIs(o.childAt(art.mapTo(o, art.rect().center())), card)
+        spy = QSignalSpy(o.browse)
+        QTest.mousePress(card, Qt.MouseButton.LeftButton)
+        QTest.mouseRelease(card, Qt.MouseButton.LeftButton, pos=QPoint(-8, 20))
+        self.assertEqual(spy.count(), 0)
+        QTest.mouseClick(card, Qt.MouseButton.LeftButton, pos=art.mapTo(card, art.rect().center()))
+        self.assertEqual(spy.count(), 1)
+        self.assertEqual(p.search.text(), "TESS")
+        p.tabs.setCurrentIndex(0)
+        QTest.keyClick(o.network_card, Qt.Key.Key_Return)
+        self.assertEqual(spy.count(), 2)
+        self.assertEqual(p.search.text(), "")
+        p.tabs.setCurrentIndex(0)
+        QTest.keyClick(o.highlight_card, Qt.Key.Key_Space)
+        self.assertIs(p.tabs.currentWidget(), p.history_page)
+        self.assertTrue(p.journal.empty.isVisible())
+        self.assertTrue(p.journal_button.isChecked())
+
+    def test_journal_follows_review_groups_days_and_clears_on_logout(self):
+        self.login()
+        p = self.panel
+        p.tabs.setCurrentWidget(p.history_page)
+        journal = p.journal
+        self.assertTrue(journal.isVisible())
+        self.assertFalse(p.history.isVisible())
+        row = dict(id=str(uuid4()), title="Night survey", batch_key="ztf_20190209_000519_zr_c10_q2",
+                   received_at="2026-12-20T12:00:00Z", label="Desktop", verdict="pending",
+                   analysis="single", earned=100, run_rc=100, tracks=1, unmatched=1)
+        other = dict(row, id=str(uuid4()), label="Laptop", received_at="2026-12-20T01:00:00Z")
+        lead = dict(row, id=str(uuid4()), title="TESS survey", finding="transit",
+                    engine_version="cast-tess-diff-v1", batch_key="tess_s0055_c4_d1_x0500_y0636",
+                    received_at="2026-12-20T00:30:00+02:00")
+        p._history([row, other, lead])
+        self.assertEqual(len(journal.entries), 2)
+        self.assertEqual(journal.entries[0].title, "2 reports submitted")
+        self.assertIn("2 under review", journal.note.text())
+        self.assertEqual(journal.status.text(), "+200 RC")
+        self.assertIn("2 campaigns", journal.totals.text())
+        journal.cards[1][0].click()
+        self.assertIn("possible transit", journal.heading.text())
+        self.assertTrue(journal.example.isVisible())
+        selected = journal.selection
+        updated = dict(lead, finding="transit_repeat", verdict="accepted", analysis="reproduced")
+        p._history([row, other, updated])
+        self.assertEqual(journal.selection, selected)
+        self.assertEqual(journal.status.text(), "Report accepted")
+        self.assertIn("Two volunteers", journal.note.text())
+        self.assertIn("more than one", journal.description.text())
+        journal.view.click()
+        self.app.processEvents()
+        self.assertTrue(p.history.isVisible())
+        self.assertTrue(p._report_cards[lead["id"]].hasFocus())
+        p.journal_button.click()
+        p._history([row, dict(updated, verdict="rejected")])
+        self.assertFalse(any(e.key[0] == "lead" for e in journal.entries))
+        self.assertFalse(journal.example.isVisible())
+        p.shutdown()
+        self.assertFalse(journal.entries)
+        self.assertFalse(p._report_cards)
+        self.assertIsNone(journal.selection)
+        self.assertFalse(any("TESS" in label.text() for label in journal.findChildren(QLabel)))
+
+    def test_archive_shows_full_days_closed_campaign_and_exact_older_report(self):
+        self.login()
+        p = self.panel
+        p.tabs.setCurrentWidget(p.history_page)
+        journal = p.journal
+        cursor = str(uuid4())
+        row = dict(id=str(uuid4()), title="Night survey", batch_key="ztf_20190209_000519_zr_c10_q2",
+                   received_at="2026-12-20T12:00:00Z", label="Desktop", verdict="pending",
+                   analysis="single", earned=100, run_rc=100, tracks=1, unmatched=1,
+                   campaign_id=str(uuid4()), campaign_state="open", campaign_reports=500, campaign_rank=1,
+                   day_rank=1, day_reports=330, day_accepted=320, day_pending=10, day_earned=33000,
+                   day_reproduced=20)
+        p.refresh.click()
+        data = dict(campaigns=[], history=[row, dict(row, id=str(uuid4()), day_rank=2)],
+                    journal=dict(older=[], before=cursor))
+        self.connection.response.emit("catalog", data)
+        self.assertEqual(len(journal.entries), 1)
+        self.assertIn("500 reports", journal.heading.text())
+        self.assertIn("330 reports", journal.source.text())
+        self.assertEqual(journal.status.text(), "+33,000 RC")
+        old = dict(row, id=str(uuid4()), campaign_id=str(uuid4()), campaign_state="closed",
+                   title="Past survey", received_at="2025-12-20T12:00:00Z")
+        journal.older.click()
+        self.assertEqual(self.connection.calls[-1], ("catalog", {"id": cursor}))
+        self.connection.response.emit("catalog", {"error": "limited"})
+        self.assertFalse(p._journal_pages)
+        self.assertFalse(p._requested_pages)
+        self.assertEqual(journal.campaign.text(), "Night survey")
+        journal.older.click()
+        self.connection.response.emit("catalog", dict(data, journal=dict(older=[old], before=None)))
+        self.assertEqual(journal.entries[0].title, "Campaign closed")
+        self.assertFalse(journal.older.isVisible())
+        journal.view.click()
+        self.app.processEvents()
+        self.assertEqual(p._pinned_key, old["id"])
+        self.assertTrue(p.pinned.itemAt(1).widget().isVisible())
+        self.assertEqual(p.pinned.itemAt(1).widget().findChild(QLabel, "campaignTitle").text(), "Past survey")
+        p.journal_button.click()
+        journal.previous.click()
+        self.assertEqual(self.connection.calls[-1], ("catalog", {}))
+        self.connection.response.emit("catalog", data)
+        self.assertEqual(journal.campaign.text(), "Night survey")
+        self.assertIsNone(p._pinned_key)
+        p.shutdown()
+        self.assertFalse(p._journal_pages)
+
+    def test_spotlight_only_shows_checked_leads_and_links_to_the_report(self):
+        self.panel.enable_navigation()
+        self.login()
+        p = self.panel
+        overview = p.overview
+        self.assertEqual(overview.hero.kind, "observatory")
+        self.assertTrue(overview.network_bar.isHidden())
+        item = dict(title="TESS survey", engine_version="cast-tess-diff-v1",
+                    batch_key="tess_s0055_c4_d1_x0500_y0636", received_at="2026-12-20T00:00:00Z",
+                    label="Desktop", verdict="pending", analysis="single", earned=50, run_rc=50,
+                    tracks=1, unmatched=1, coverage=69, finding="transit")
+        held = dict(item, analysis="held")
+        p._history([held])
+        self.assertIn("50 RC", overview.highlight_title.text())
+        self.assertTrue(overview.example.isHidden())
+        p._history([held] * 12 + [item])
+        self.app.processEvents()
+        self.assertIn("dip", overview.highlight_title.text())
+        self.assertTrue(overview.example.isVisible())
+        self.assertEqual(overview.verdict.text(), "Under review")
+        overview.highlight_card.click()
+        self.app.processEvents()
+        self.assertIs(p.tabs.currentWidget(), p.history_page)
+        self.assertGreater(p.reports_area.verticalScrollBar().value(), 0)
+        p._history([dict(item, verdict="rejected")])
+        self.assertTrue(overview.example.isHidden())
+        self.assertTrue(overview.totals.isVisibleTo(overview))
+        p.shutdown()
+        self.assertIsNone(p._highlight_card)
+        self.assertFalse(overview.featured)
 
     def test_wide_layout_bounds_reading_width_and_reflows_without_replacing_cards(self):
         p = self.panel
         p.resize(2556, 1316)
         self.login(campaign("Survey A"), campaign("Survey B"))
         first, second = self.visible_cards()
-        self.assertLessEqual(p._pages.width(), 1320)
+        self.assertAlmostEqual(p.browse_page.contentsRect().width(), launcher_content_width(p.width()), delta=20)
         self.assertAlmostEqual(p._pages.mapTo(p, p._pages.rect().center()).x(), p.width() / 2, delta=2)
         self.assertEqual(first.y(), second.y())
         self.assertLess(first.geometry().right(), second.x())
-        self.assertLess(first.width(), 700)
+        self.assertAlmostEqual(first.width(), second.width(), delta=2)
         p.show_worker()
         self.app.processEvents()
-        self.assertGreater(p.worker.load.x(), p.worker.config.geometry().right())
+        self.assertGreater(p.worker.sidebar.x(), p.worker.main.geometry().right())
         self.assertLess(p.worker.start.width(), 250)
         p.resize(890, 750)
         self.app.processEvents()
-        self.assertGreater(p.worker.load.y(), p.worker.config.geometry().bottom())
+        self.assertGreater(p.worker.sidebar.y(), p.worker.main.geometry().bottom())
         p.tabs.setCurrentWidget(p.browse_page)
         self.app.processEvents()
         self.assertEqual(self.visible_cards(), [first, second])
         self.assertLess(first.geometry().bottom(), second.y())
         self.assertEqual(first.x(), second.x())
+
+    def test_wide_tabs_share_worker_width_and_keep_selections_on_resize(self):
+        from photometry_app.ui.research_community import ResearchColumns
+
+        p = self.panel
+        p.enable_navigation()
+        p.resize(2556, 1280)
+        c = dict(campaign("TESS CVZ Exoplanet Differential Photometry (Wave 1)", joined=True),
+                 engine_version="cast-tess-diff-v1", members=2, holders=1, finished=1, copies=2,
+                 devices=1, available=3, pending=2, accepted=8, runs=24, verified=4, followups=3,
+                 completed=6, completed_followups=2, my_remaining=6,
+                 verified_followups=1, my_reports=2, my_rc=100, my_pending=75, survey_rc=100, archive_mode="off")
+        self.login(c)
+        people = [dict(name=f"Star {i}", mine=i == 0, weekly=i, earned=100 + i) for i in range(40)]
+        team = dict(id=str(uuid4()), name="Observing club", members=3, mine=False,
+                    founded=False, weekly=10, earned=200)
+        community = dict(totals=dict(reports=20, credited=20, earned=100, pending=0, followups=0),
+                         people=people, teams=[team])
+        reports = [dict(id=str(uuid4()), title=c["title"], batch_key="tess_s0055_c4_d1_x0500_y0636",
+                        received_at=f"2026-12-{i:02d}T12:00:00Z", label="Desktop", verdict="accepted",
+                        analysis="single", earned=100, run_rc=100, tracks=1, unmatched=1) for i in range(20, 0, -1)]
+        p.refresh.click()
+        self.connection.response.emit("catalog", dict(campaigns=[c], history=reports, community=community))
+
+        def settle():
+            for _ in range(10):
+                self.app.processEvents()
+
+        p.show_worker()
+        settle()
+        width = p.worker_page.width()
+        self.assertGreater(width, 2000)
+        p.tabs.setCurrentWidget(p.browse_page)
+        settle()
+        self.assertAlmostEqual(self.visible_cards()[0].width(), width, delta=20)
+        p._show_details(c["id"])
+        settle()
+        self.assertIs(p.tabs.currentWidget(), p.worker_page)
+        detail = p.detail_body.findChild(ResearchColumns)
+        self.assertIsNotNone(detail)
+        self.assertFalse(any(b.text().startswith("Science,") for b in detail.findChildren(QPushButton)))
+        self.assertTrue(any("Initial search" in label.text() and label.isVisible()
+                            for label in detail.findChildren(QLabel)))
+        p.community.period.setCurrentIndex(1)
+        for page, content in ((p.worker_page, detail), (p.history_page, p.history),
+                              (p.community.team_page, p.community.team_view)):
+            p.tabs.setCurrentWidget(page)
+            if page is p.history_page:
+                p.journal.cards[1][0].click()
+                selection = p.journal.selection
+                settle()
+                self.assertAlmostEqual(p.journal.cover.width(), width, delta=20)
+                self.assertGreater(p.journal.reader.x(), 0)
+                p.reports_button.click()
+            settle()
+            self.assertAlmostEqual(page.contentsRect().width(), width, delta=5)
+            left, right = content.summary.parentWidget(), content.rows.parentWidget()
+            self.assertLess(left.geometry().right(), right.x())
+            self.assertGreater(left.width(), 600)
+            if content is p.history:
+                bar = p.reports_area.verticalScrollBar()
+                bar.setValue(bar.maximum())
+                settle()
+                self.assertGreater(bar.value(), 0)
+                self.assertEqual(left.mapTo(p.reports_area.viewport(), QPoint()).y(), 0)
+                pos = bar.value()
+                p._history(reports)
+                settle()
+                self.assertEqual(bar.value(), pos)
+                self.assertEqual(p.journal.selection, selection)
+            p.resize(640, 740)
+            settle()
+            self.assertLess(left.geometry().bottom(), right.y())
+            self.assertLessEqual(right.geometry().right(), content.width())
+            p.resize(2556, 1280)
+            settle()
+            self.assertLess(left.geometry().right(), right.x())
+        p.tabs.setCurrentWidget(p.community.board)
+        for size in ((2556, 1280), (510, 740)):
+            p.resize(*size)
+            settle()
+            banner = p.community.ranks.itemAt(0).widget()
+            first = p.community.ranks.itemAt(2).widget()
+            self.assertLess(banner.geometry().bottom(), first.y())
+            self.assertEqual(banner.width(), first.width())
+            self.assertAlmostEqual(banner.width(), p.community.board.width(), delta=30)
+        self.assertEqual(p.community.period.currentIndex(), 1)
+        self.assertIsNone(p._detail_id)
 
     def test_registration_errors_and_pending_sign_in_are_recoverable(self):
         p = self.panel
@@ -409,6 +704,48 @@ class TestResearchPanel(unittest.TestCase):
         self.connection.response.emit("leave",dict(id=paused["id"],joined=False))
         self.assertEqual(len(self.visible_cards()),1)
         self.assertFalse(any(op in ("devices","claim","submit") for op,_ in self.connection.calls))
+
+    def test_research_highlight_and_credit_are_independent(self):
+        self.login()
+        p = self.panel
+        p.tabs.setCurrentWidget(p.history_page)
+        p.reports_button.click()
+        run = dict(title="Night survey", batch_key="ztf_20190209_000519_zr_c10_q2",
+                   received_at="2026-12-20T00:00:00Z", label="Desktop", verdict="pending",
+                   analysis="single", earned=100, run_rc=100, tracks=1, unmatched=1)
+
+        def render(rows):
+            p._history(rows)
+            self.app.processEvents()
+            self.app.processEvents()  # Let the scroll area resize to the new cards.
+            return "\n".join(w.text() for w in p.history.findChildren(QLabel) if w.isVisible())
+
+        text = render([run] * 10 + [dict(run, finding="asteroid")])
+        self.assertIn("asteroid candidate", text)
+        self.assertIn("+100 RC earned", text)
+        self.assertIn("Under review", text)
+        view = next(b for b in p.history.findChildren(QPushButton) if b.text() == "View report")
+        view.click()
+        self.assertGreater(p.reports_area.verticalScrollBar().value(), 0)
+        for change in ({}, {"analysis": "held", "finding": "asteroid"},
+                       {"analysis": "provisional", "finding": "asteroid"},
+                       {"verdict": "rejected", "finding": "asteroid"}):
+            text = render([dict(run, **change)])
+            self.assertNotIn("asteroid candidate", text)
+            self.assertIn("+100 RC earned", text)
+        text = render([dict(run, tracks=0, unmatched=0)])
+        self.assertIn("No moving paths", text)
+        self.assertIn("same credit", text)
+        text = render([dict(run, finding="motion")])
+        self.assertIn("possible moving object", text)
+        self.assertNotIn("asteroid candidate", text)
+        text = render([dict(run, engine_version="cast-tess-v1", coverage=65,
+                            finding="transit_repeat", analysis="reproduced")])
+        self.assertIn("65 stars", text)
+        self.assertIn("dips in starlight", text)
+        self.assertNotIn("moving", text)
+        self.assertNotIn("planet", text)
+        self.assertNotIn("HIGHLIGHT", render([]))
 
     def test_credit_refresh_on_tab_activation_and_timer(self):
         self.login()
@@ -474,8 +811,19 @@ class TestResearchPanel(unittest.TestCase):
         p.compatible_only.click()
         self.assertEqual(len(self.visible_cards()),1)
         click(p.results,"Details")
-        self.assertIn("4 / 12",labels(p.results))
+        self.assertIs(p.tabs.currentWidget(), p.worker_page)
+        self.assertIn("Find moving objects.", labels(p.detail_body))
+        self.assertIn("4", labels(p.detail_body))
+        self.assertEqual(p.detail_campaign.count(), 2)
+        p.detail_campaign.setCurrentIndex(p.detail_campaign.findData(gpu["id"]))
+        self.assertEqual(p.worker.campaign.currentData(), first["id"])
+        self.assertEqual(p._detail_id, gpu["id"])
+        p.tabs.setCurrentWidget(p.browse_page)
+        self.assertEqual(len(self.visible_cards()), 2)
+        self.assertFalse(p.compatible_only.isChecked())
+        self.assertTrue(p.filters.isVisible())
         p.tabs.setCurrentIndex(2)
+        p.reports_button.click()
         self.assertIn("15,250 RC",labels(p.history))
         self.assertIn("Night Owl   ·   100 credited runs",labels(p.history))
         p.tabs.setCurrentIndex(3)
@@ -484,22 +832,11 @@ class TestResearchPanel(unittest.TestCase):
         self.app.processEvents()
         self.assertIn("#1   ·   You",labels(p.community.board))
         p._set_attribution("Private Person")
-        with patch("photometry_app.ui.research_community.QInputDialog.getText",
-                   return_value=("Starwatcher", True)) as prompt:
-            click(p.community.board, "Change nickname")
-            self.assertEqual(prompt.call_args.kwargs["text"], "Orion")
-        self.assertEqual(self.connection.calls[-1],
-                         ("community", {"body":{"operation":"publish","name":"Starwatcher"}}))
-        self.connection.response.emit("community",dict(saved=True))
-        data["people"][0]["name"] = "Starwatcher"
-        receive()
-        self.assertEqual(p.display_name.text(), "Starwatcher")
+        self.assertFalse({"Change nickname", "Use anonymous handle"} &
+                         {b.text() for b in p.community.board.findChildren(QPushButton)})
+        self.assertNotIn("Your ranking name", labels(p.community.board))
+        self.assertEqual(p.display_name.text(), "Orion")
         self.assertEqual(p._private_name, "Private Person")
-        click(p.community.board,"Use anonymous handle")
-        self.assertEqual(self.connection.calls[-1],("community",dict(body=dict(operation="hide"))))
-        self.connection.response.emit("community",dict(saved=True))
-        self.assertEqual(self.connection.calls[-1],("catalog",{}))
-        receive()
         p.tabs.setCurrentIndex(4)
         click(p.community.team_page,"Join")
         self.assertEqual(self.connection.calls[-1],("community",dict(body=dict(operation="join",team=data["teams"][0]["id"]))))
@@ -592,6 +929,9 @@ class TestResearchPanel(unittest.TestCase):
         sent("work/catalog", b"GET", True)
         respond(429, {})
         self.assertEqual(received.at(4), ["catalog", {"error": "limited"}])
+        conn.request("catalog", id=target)
+        sent(f"work/catalog/before/{target}", b"GET", True)
+        respond(200, {"journal": {"older": []}})
         conn.request("logout")
         sent("accounts/logout", signed=True)
         respond(200, {"revoked":True})

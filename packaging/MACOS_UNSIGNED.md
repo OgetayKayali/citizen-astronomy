@@ -97,7 +97,13 @@ Optional format smoke after build:
 "_tmp_macos_unsigned_dist/Citizen Astronomy.app/Contents/MacOS/CitizenAstronomy" \
   --packaged-format-smoke \
   --packaged-format-smoke-fixtures packaging/fixtures
+.venv/bin/python scripts/check_packaged_research.py \
+  --exe "_tmp_macos_unsigned_dist/Citizen Astronomy.app/Contents/MacOS/CitizenAstronomy"
 ```
+
+The offline worker check opens cached reports and starts an uncached TESS search. It cancels at the metadata checkpoint before contacting the archive.
+
+For a live archive check, run `bash scripts/diagnose_tess_macos.sh "/Applications/Citizen Astronomy.app"` on a Mac. This reads a public Sector 55 tile (about 54 MB before retries) in a disposable folder. It uses the installed worker without signing in, claiming a batch or submitting a report. A pass checks this tile and the archive connection at the time of the test. It does not check write access to custom download folders.
 
 ## Publish the app (manual)
 

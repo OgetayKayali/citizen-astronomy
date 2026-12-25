@@ -65,6 +65,22 @@ def _check_xisf_import() -> dict[str, object]:
         return {"success": False, "error": str(exc)}
 
 
+def _check_aperture_photometry() -> dict[str, object]:
+    """Exercise the compiled aperture code used by the main window."""
+    try:
+        from photutils.aperture import CircularAperture, aperture_photometry
+
+        apertures = CircularAperture([(4, 4), (10, 10)], r=2)
+        table = aperture_photometry(np.ones((15, 15)), apertures)
+        sums = np.asarray(table["aperture_sum"])
+        # Each aperture on a uniform unit image should sum to its area.
+        if sums.shape != (2,) or not np.allclose(sums, 4 * np.pi):
+            raise ValueError(f"Unexpected aperture sums: {sums}")
+        return {"success": True, "aperture_sums": sums.tolist()}
+    except Exception as exc:
+        return {"success": False, "error": str(exc)}
+
+
 def _check_transit_report_support() -> dict[str, object]:
     """Exercise the compiled kernels, distribution metadata and both shipped tables."""
     from importlib.metadata import version
@@ -133,6 +149,7 @@ def build_packaged_format_smoke_result(*, fixtures_dir: str | Path) -> dict[str,
     fits_result = _check_fits_file(_fixture_path(resolved_fixtures_dir, "smoke_tiny.fits"))
     xisf_import = _check_xisf_import()
     xisf_result = _check_xisf_file(_fixture_path(resolved_fixtures_dir, "smoke_tiny.xisf"))
+    aperture_result = _check_aperture_photometry()
     transit_result = _check_transit_report_support()
 
     success = bool(
@@ -142,6 +159,7 @@ def build_packaged_format_smoke_result(*, fixtures_dir: str | Path) -> dict[str,
         and fits_result.get("success")
         and xisf_import.get("success")
         and xisf_result.get("success")
+        and aperture_result.get("success")
         and transit_result.get("success")
     )
 
@@ -154,6 +172,7 @@ def build_packaged_format_smoke_result(*, fixtures_dir: str | Path) -> dict[str,
         "fits": fits_result,
         "xisf_import": xisf_import,
         "xisf": xisf_result,
+        "aperture_photometry": aperture_result,
         "transit_report": transit_result,
         "qt_image_support": qt_support,
     }

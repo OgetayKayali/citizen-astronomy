@@ -245,7 +245,17 @@ def fetch_ccd_wcs(sector: int, camera: int, ccd: int, part: str = "") -> tuple[W
     pstub += b" " * (_round_fits(len(pstub)) - len(pstub))
     with fits.open(io.BytesIO(pstub + raw2 + raw2_data), memmap=False) as hdul:
         tbl = hdul[1].data
-        wcs = _wcs_from_row_or_header(tbl[len(tbl) // 2], set(tbl.columns.names), hdr1)
+        names = set(tbl.columns.names)
+        middle = len(tbl) // 2
+        # The midpoint can fall in the downlink gap. Keep the original
+        # projection whenever it exists, otherwise use the nearest valid row.
+        if {"CRVAL1", "CRVAL2", "CRPIX1", "CRPIX2"} <= names:
+            usable = np.logical_and.reduce([np.isfinite(tbl[k]) for k in
+                                            ("CRVAL1", "CRVAL2", "CRPIX1", "CRPIX2")])
+            if not usable[middle] and usable.any():
+                choices = np.flatnonzero(usable)
+                middle = int(choices[np.argmin(abs(choices - middle))])
+        wcs = _wcs_from_row_or_header(tbl[middle], names, hdr1)
     meta = dict(url=url, sector=sector, camera=camera, ccd=ccd, n_cadences=n_cad, nx=nx, ny=ny)
     return wcs, meta
 

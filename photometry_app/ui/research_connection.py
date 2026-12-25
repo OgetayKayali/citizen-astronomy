@@ -54,6 +54,8 @@ _PUBLIC = {"login", "register", "request_reset", "reset"}
 
 def _request(action, target, token):
     method, path = _ROUTES[action]
+    if action == "catalog" and target:
+        path += "/before/{id}"
     if "{id}" in path:
         path = path.format(id=UUID(target))
     req = QNetworkRequest(QUrl(BASE + path))

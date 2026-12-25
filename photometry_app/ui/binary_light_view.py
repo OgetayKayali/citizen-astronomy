@@ -14,15 +14,15 @@ from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDoubleSpinBo
     QSplitter, QTabWidget, QVBoxLayout, QWidget)
 
 from photometry_app.core.variable_stars import StellarLabModel, FAMILIES, CONTROLS, EXTRAS
-from photometry_app.ui.stellar_surface_gl import StellarSurface
-from photometry_app.ui.binary_light_gl import StellarBloom, hdr_scene_shader
+from photometry_app.ui.stellar_surface_gl import StellarSurface, mesh_spin
+from photometry_app.ui.binary_light_gl import SCENE_FRAGMENT, VERTEX, StellarCamera, StellarTextures, adaptive_exposure
 
 CYAN = QColor("#69cbd1")
 GOLD = QColor("#d5a677")
 MUTED = QColor("#aab5c4")
 SCOPE = ("Spherical opaque stars; two-body Kepler motion; blackbody spectra; linear limb darkening; "
          "centered exposure integration. No Roche distortion, irradiation, starspots, mass transfer, dust, "
-         "Doppler beaming or light-travel delay. Artistic granulation and stellar glow do not enter the measured flux.")
+         "Doppler beaming or light-travel delay. Displayed granulation, sunspots, corona and glare do not enter the measured flux.")
 STYLE = """
 QWidget#binaryLightPanel { background: #0c1016; color: #e3e7ed; }
 QWidget#binaryLightControls { background: #151920; color: #e3e7ed; }
@@ -90,6 +90,11 @@ class ParameterControl(QWidget):
         self.edited.emit(value)
 
 
+def visual_brightness(temperature):
+    """Planck surface brightness at 550 nm relative to the Sun, as in the surface shader."""
+    return math.expm1(26160/5772)/math.expm1(26160/temperature)
+
+
 class BinaryScene(QOpenGLWidget):
     failed = Signal(str)
 
@@ -97,8 +102,7 @@ class BinaryScene(QOpenGLWidget):
         super().__init__()
         self.panel = panel
         self.program = self.vao = None
-        self.bloom = None
-        self.surface = None
+        self.camera = self.surface = self.textures = None
         self.error = ""
         fmt = QSurfaceFormat()
         fmt.setVersion(3, 3)
@@ -118,12 +122,15 @@ class BinaryScene(QOpenGLWidget):
         from OpenGL.GL.shaders import compileProgram, compileShader
         self.context().aboutToBeDestroyed.connect(self.cleanup)
         try:
-            lib = self.panel.model.lib
-            self.program = compileProgram(compileShader(lib.bl_shader(0).decode(), GL.GL_VERTEX_SHADER),
-                                          compileShader(hdr_scene_shader(lib.bl_shader(1).decode()), GL.GL_FRAGMENT_SHADER))
             self.vao = GL.glGenVertexArrays(1)
-            self.bloom = StellarBloom(lib.bl_shader(0).decode())
-            self.surface = StellarSurface(lib.bl_shader(1).decode())
+            GL.glBindVertexArray(self.vao)
+            # Two sampler types may not share a texture unit, so validate only once units are set.
+            program = compileProgram(compileShader(VERTEX, GL.GL_VERTEX_SHADER),
+                                     compileShader(SCENE_FRAGMENT, GL.GL_FRAGMENT_SHADER), validate=False)
+            self.textures = StellarTextures()
+            self.camera = StellarCamera()
+            self.surface = StellarSurface()
+            self.program = program
         except Exception as exc:
             self.error = f"OpenGL 3.3 stellar renderer unavailable: {exc}"
             self.failed.emit(self.error)
@@ -131,12 +138,11 @@ class BinaryScene(QOpenGLWidget):
     def cleanup(self):
         from OpenGL import GL
         self.makeCurrent()
-        if self.surface:
-            self.surface.close()
-            self.surface = None
-        if self.bloom:
-            self.bloom.close()
-            self.bloom = None
+        for name in ("surface", "camera", "textures"):
+            resource = getattr(self, name)
+            if resource:
+                resource.close()
+                setattr(self, name, None)
         if self.program:
             GL.glDeleteProgram(self.program)
             self.program = None
@@ -145,53 +151,71 @@ class BinaryScene(QOpenGLWidget):
             self.vao = None
         self.doneCurrent()
 
+    def _detached_stars(self, m):
+        g = m.geometry(m.cycles)
+        return [dict(center=g[j*3:j*3+3], radius=m.get("radius_"+s), temp=m.get("temperature_"+s), limb=m.get("limb_"+s),
+                     mass=m.get("mass_"+s), gain=min(3., visual_brightness(m.get("temperature_"+s))**.2)) for j, s in enumerate("ab")]
+
     def paintGL(self):
         from OpenGL import GL
         p = self.panel
         m = p.model
-        GL.glClearColor(.002, .003, .009, 1)
+        GL.glClearColor(0, 0, 0, 1)
         GL.glClear(GL.GL_COLOR_BUFFER_BIT)
-        if self.program and self.bloom:
+        if self.program:
             ratio = self.devicePixelRatioF()
-            w, h = round(self.width()*ratio), round(self.height()*ratio)
+            w, h = max(1, round(self.width()*ratio)), max(1, round(self.height()*ratio))
             GL.glDisable(GL.GL_BLEND)
             GL.glDisable(GL.GL_DEPTH_TEST)
             GL.glDisable(GL.GL_SCISSOR_TEST)
+            mesh = bool(m.family and not m.invalid)
             try:
-                self.bloom.begin(w, h)
+                self.camera.begin(w, h, mesh)
             except Exception as exc:
                 GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self.defaultFramebufferObject())
                 self.error = str(exc)
                 self.failed.emit(self.error)
                 self.overlay.update()
                 return
+            look = p.look
+            if mesh:
+                stars = self.surface.stars(m, visual_brightness)
+                extent = m.info()[0]/look["zoom"]
+                sizes = m.info()[3:] if m.family in (1, 2) else [m.get("radius_a")]+([m.get("radius_b")] if m.binary else [])
+            else:
+                stars = [] if m.family else self._detached_stars(m)
+                sizes = [m.get("radius_a"), m.get("radius_b")]
+                extent = max(m.get("separation")*(1+m.get("eccentricity"))*.68, max(sizes)*1.4)/look["zoom"]
+            adapt = adaptive_exposure(max(sizes)/extent) if look["adaptive"] else 1.
+            tints = p.tints if p.custom_tint.isChecked() else None
+            # The model's own spots and pulsations stand alone; display spots join only eclipsing binaries.
+            shared = dict(extent=extent, clock=p.surface_clock, detail=look["detail"], activity=look["activity"] if m.family in (0, 1, 2) else 0.,
+                          spin=mesh_spin(m) if m.family else 2*math.pi*(m.cycles % 1)+math.radians(m.get("omega")),
+                          incl=math.radians(0 if m.family == 16 else m.get("inclination")), node=math.radians(m.get("node")))
             GL.glUseProgram(self.program)
             GL.glBindVertexArray(self.vao)
-            def scalar(name, value):
-                GL.glUniform1f(GL.glGetUniformLocation(self.program, name), float(value))
-            def vector(name, values):
-                GL.glUniform3f(GL.glGetUniformLocation(self.program, name), *map(float, values))
-            g = m.geometry(m.cycles)
-            for j, suffix in enumerate(("a", "b")):
-                vector(f"center{j}", g[j*3:j*3+3] if not m.family else [1e8, 1e8, 0])
-                for uniform, field in (("radius", "radius"), ("temp", "temperature"), ("limb", "limb")):
-                    scalar(f"{uniform}{j}", m.get(f"{field}_{suffix}"))
-                vector(f"tint{j}", p.tints[j])
-            extent = max(m.get("separation")*(1+m.get("eccentricity"))*.68,
-                         max(m.get("radius_a"), m.get("radius_b"))*1.4)/p.look["zoom"]
-            if m.family and not m.invalid:
-                extent = m.info()[0]/p.look["zoom"]
-            scalar("extent", extent)
-            scalar("time", m.cycles*8)
-            for name in ("exposure", "glow", "detail", "sky"):
-                scalar(name, p.look[name])
-            GL.glUniform2f(GL.glGetUniformLocation(self.program, "viewport"), w, h)
-            GL.glUniform1i(GL.glGetUniformLocation(self.program, "customTint"), int(p.custom_tint.isChecked()))
+            self.textures.bind(self.program)
+
+            def location(name):
+                return GL.glGetUniformLocation(self.program, name)
+            # Sky and corona keep their brightness as the exposure adapts to the stars.
+            for name, value in {**shared, **{key: look[key]/adapt for key in ("sky", "corona", "milky")}}.items():
+                GL.glUniform1f(location(name), value)
+            for j in range(2):
+                star = stars[j] if j < len(stars) else dict(center=(0, 0, 0), radius=0, temp=5772, limb=0, mass=1, gain=0)
+                GL.glUniform3f(location(f"center{j}"), *map(float, star["center"]))
+                for name in ("radius", "temp", "limb", "mass", "gain"):
+                    GL.glUniform1f(location(f"{name}{j}"), float(star[name]))
+                GL.glUniform3f(location(f"tint{j}"), *p.tints[j])
+            GL.glUniform2f(location("viewport"), w, h)
+            GL.glUniform1i(location("customTint"), int(bool(tints)))
+            GL.glUniform1i(location("disks"), int(not m.family))
             GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
-            if m.family and not m.invalid:
-                self.surface.draw(m, extent, w/h, p.look, p.tints, p.custom_tint.isChecked())
+            if mesh:
+                self.surface.draw(m, stars, {**shared, "aspect": w/h, "pixel": 2*extent/h}, tints, self.textures)
                 GL.glBindVertexArray(self.vao)
-            self.bloom.finish(self.defaultFramebufferObject(), p.look["glow"], p.look["exposure"], ratio)
+            self.camera.finish(self.defaultFramebufferObject(), look["glow"], look["exposure"]*adapt)
+            self.textures.release()
             GL.glBindVertexArray(0)
             GL.glUseProgram(0)
         self.overlay.update()
@@ -354,7 +378,9 @@ class BinaryLightPanel(QWidget):
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stellar-curve")
         self.destroyed.connect(lambda: self._executor.shutdown(wait=False, cancel_futures=True))
         self.controls = {}
-        self.look = dict(zoom=1., exposure=1.5, glow=1., detail=1., sky=.65)
+        self.look = dict(zoom=1., exposure=1.5, glow=1., detail=1., sky=.65, corona=1., activity=.55, milky=1., adaptive=True)
+        # Seconds of played time that drive convection and the corona; pausing freezes them.
+        self.surface_clock = 0.
         self.tints = [[.82, .92, 1.], [1., .6, .25]]
         self._last_tick = time.monotonic()
         self._layout = QHBoxLayout(self)
@@ -489,8 +515,14 @@ class BinaryLightPanel(QWidget):
             self.library_buttons[family] = button
             self._label(entry[1], pages["Library"])
         self._label("Models use blackbody bands and approximate surface physics. Each model's scope and limitations appear in the Model tab and exported metadata.", pages["Library"])
-        for key, title, low, high in (("zoom", "Zoom", .5, 3), ("exposure", "Display exposure", .3, 3), ("glow", "Stellar glow", 0, 3), ("detail", "Granulation", 0, 1), ("sky", "Star field", 0, 2)):
+        for key, title, low, high in (("zoom", "Zoom", .5, 8), ("exposure", "Display exposure", .3, 3), ("glow", "Glare", 0, 3), ("corona", "Corona", 0, 2), ("detail", "Granulation", 0, 2),
+                                      ("activity", "Sunspots", 0, 1), ("sky", "Star field", 0, 2), ("milky", "Milky Way", 0, 2)):
             self._control(pages["Look"], "look_"+key, title, low, high, self.look[key], decimals=2)
+        self.adaptive = QCheckBox("Adaptive exposure")
+        self.adaptive.setToolTip("Distant stars dazzle; zooming in darkens them to show the surface.")
+        self.adaptive.setChecked(True)
+        self.adaptive.toggled.connect(lambda checked: self._edit("look_adaptive", checked))
+        pages["Look"].addWidget(self.adaptive)
         self.orbit = QCheckBox("Orbital diagram")
         self.orbit.setChecked(True)
         self.custom_tint = QCheckBox("Custom stellar colors")
@@ -502,7 +534,7 @@ class BinaryLightPanel(QWidget):
             self.custom_tint.toggled.connect(button.setEnabled)
             button.clicked.connect(lambda checked=False, index=j: self._color(index))
             pages["Look"].addWidget(button)
-        self._label("Stellar glow adds soft camera bloom from visible starlight and fades during eclipses. These display controls do not change the light curve. Default colors follow temperature; the observer view retains the physical radius ratio.", pages["Look"])
+        self._label("Display only: none of these controls changes the light curve. The corona is artistic; a real one is far too faint to see beside its star. Granules are enlarged. Displayed sunspots appear on cool eclipsing stars and are not part of the measured flux. Default colors follow temperature. Sky: NASA SVS Deep Star Maps 2020.", pages["Look"])
         for layout in pages.values():
             layout.addStretch()
         self.status = self._label("", form)
@@ -701,6 +733,7 @@ class BinaryLightPanel(QWidget):
         dt, self._last_tick = now-self._last_tick, now
         if self.playing:
             self.model.advance(dt, self.controls["speed"].spin.value())
+            self.surface_clock = (self.surface_clock+.5*min(.1, max(0., dt))) % 3600
         phase_control = self.controls["phase"]
         if not self.model.periodic and self.model.cycles*self.model.period > phase_control.high:
             phase_control.set_maximum((math.ceil(self.model.cycles)+1)*self.model.period)

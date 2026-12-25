@@ -17,6 +17,7 @@ from photometry_app.core.sky_atlas import (
     _load_packaged_named_sky_atlas_objects,
     _load_packaged_ngc_objects,
 )
+from photometry_app.core.sky_atlas_bodies import MINOR_PLANETS, MOONS, PLANETS
 from photometry_app.core.sky_atlas_object_filters import (
     ALL_SKY_ATLAS_OBJECT_SUBTYPE_KEYS,
     SKY_ATLAS_OBJECT_GROUPS,
@@ -176,7 +177,12 @@ def test_specific_object_subtype_classification_rules() -> None:
         # Solar System (Sun has object_type="Star" + catalog="Solar System"!)
         (SkyAtlasObject("Sun", "Star", 20.0, 8.0, -26.74, "Solar System", aliases=("Sol",)), "solar_sun"),
         (SkyAtlasObject("Moon", "Natural Satellite", 40.0, 12.0, -12.7, "Solar System", aliases=("Luna",)), "solar_moon"),
-        (SkyAtlasObject("Jupiter", "Planet", 90.0, 22.0, -2.4, "Solar System"), "solar_other"),
+        (SkyAtlasObject("Luna", "Moon", 40.0, 12.0, -12.7, "Solar System"), "solar_moon"),
+        (SkyAtlasObject("Jupiter", "Planet", 90.0, 22.0, -2.4, "Solar System"), "solar_planet"),
+        (SkyAtlasObject("Io", "Natural Satellite", 90.0, 22.0, 5.1, "Solar System"), "solar_satellite"),
+        (SkyAtlasObject("Titan", "Moon", 90.0, 22.0, 8.4, "Solar System"), "solar_satellite"),
+        (SkyAtlasObject("Pluto", "Dwarf Planet", 90.0, 22.0, 14.0, "Solar System"), "solar_other"),
+        (SkyAtlasObject("Vesta", "Asteroid", 90.0, 22.0, 6.8, "Solar System"), "solar_other"),
         # Generic/unverified NGC 2000.0 entries resolved via SIMBAD + NED
         (SkyAtlasObject("NGC 6580", "Deep Sky Object", 273.1, 21.43, None, "NGC"), "galaxy_other"),
         (SkyAtlasObject("NGC 19", "-", 2.68, 32.98, None, "NGC"), "galaxy_spiral"),
@@ -192,6 +198,55 @@ def test_specific_object_subtype_classification_rules() -> None:
 
     assert resolve_sky_atlas_object_type("NGC 6580", "Deep Sky Object", ("NGC 6580",)) == "Galaxy"
     assert resolve_sky_atlas_object_type("NGC 7830", "*", ("NGC 7830",)) == "Single Star"
+
+
+def test_solar_system_filters_keep_planets_and_both_kinds_of_moons_independent() -> None:
+    moon = SkyAtlasObject("Moon", "Natural Satellite", 40.0, 12.0, -12.7, "Solar System")
+    planets = tuple(body.as_object() for body in PLANETS)
+    satellites = tuple(body.as_object() for body in MOONS)
+    minor = tuple(body.as_object() for body in MINOR_PLANETS)
+    objects = (moon, *planets, *satellites, *minor)
+    for key, expected in (("solar_moon", (moon,)), ("solar_planet", planets),
+                          ("solar_satellite", satellites), ("solar_other", minor)):
+        assert filter_sky_atlas_search_results(objects, enabled_subtypes={key}) == expected
+    assert filter_sky_atlas_search_results(
+        objects, enabled_subtypes={"solar_planet", "solar_satellite"},
+        imaged_only=True, imaged_predicate=lambda obj: False,
+    ) == ()
+
+    # Counts include all live targets, even if only one is selected or pinned.
+    for entries in ((), (moon, planets[0], satellites[0]), objects):
+        counts = count_objects_by_subtype(entries)
+        assert counts["solar_sun"] == counts["solar_moon"] == 1
+        assert counts["solar_planet"] == len(PLANETS) == 7
+        assert counts["solar_satellite"] == len(MOONS) == 25
+        assert counts["solar_other"] == len(MINOR_PLANETS) == 9
+        assert counts["solar_comet"] == 5
+    counts = count_objects_by_subtype((moon, satellites[0]), include_solar_system_defaults=False)
+    assert counts["solar_sun"] == counts["solar_planet"] == 0
+    assert counts["solar_moon"] == counts["solar_satellite"] == 1
+
+
+def test_solar_system_panel_counts_and_search_chips() -> None:
+    _ensure_qapp()
+    panel = SkyAtlasObjectFilterPanel()
+    try:
+        panel.set_object_counts(count_objects_by_subtype(()))
+        panel.set_group_expanded("solar_system", True)
+        assert panel._group_count_labels["solar_system"].text() == "48"
+        panel._subtype_only_buttons["solar_planet"].click()
+        assert panel.enabled_subtypes() == {"solar_planet"}
+        assert panel._summary_pill.text() == "Solar System: Planets"
+        assert panel._subtype_count_labels["solar_planet"].text() == "7"
+        panel._subtype_checkboxes["solar_satellite"].click()
+        assert panel.enabled_subtypes() == {"solar_planet", "solar_satellite"}
+        assert panel._summary_pill.text() == "Planets and planetary moons"
+        assert panel._subtype_count_labels["solar_satellite"].text() == "25"
+        assert panel._group_checkboxes["solar_system"].checkState() == Qt.CheckState.PartiallyChecked
+        panel._group_only_buttons["solar_system"].click()
+        assert panel.enabled_subtypes() == set(SKY_ATLAS_OBJECT_GROUP_BY_KEY["solar_system"].subtype_keys)
+    finally:
+        panel.close()
 
 
 def test_all_object_icons_and_toolbar_glyph_render_valid_pixmaps() -> None:
