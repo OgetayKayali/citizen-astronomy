@@ -75,6 +75,8 @@ public:
             // advanceTo already synchronizes; this moves that wait before timing.
             if(!synchronous && newest_<target) glFinish();
             auto started=std::chrono::steady_clock::now();
+            // CAst: more while there is no gas to show yet.
+            auto budget=std::chrono::milliseconds(newest_<time?14:4);
             while(newest_<target) {
                 if(gpu_->ticks()%16==0 && publishedTick_!=gpu_->ticks() && gpu_->time()==gpu_->ticks()*.25) {
                     int index=gpu_->ticks()/16-128,layer=(index%historyLayers+historyLayers)%historyLayers;
@@ -86,9 +88,9 @@ public:
                 // During startup amortize the synchronous clock read over eight
                 // substeps. Once current history exists, retain small batches.
                 gpu_->advanceTo(nextSnapshot,synchronous || newest_<time?8:2);
-                // Best-effort four-ms budget, checked between indivisible GPU
+                // Best-effort budget, checked between indivisible GPU
                 // substeps. No unbounded startup bake on the interactive path.
-                if(!synchronous && std::chrono::steady_clock::now()-started>=std::chrono::milliseconds(4))break;
+                if(!synchronous && std::chrono::steady_clock::now()-started>=budget)break;
             }
             return;
         }

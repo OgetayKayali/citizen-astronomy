@@ -122,6 +122,17 @@ def check(exe):
         ),
     )
     _run_case(app, exe, solar_lease, solar_report)
+    # Exercise blind shift-and-stack auto backend selection (must fall back cleanly to CPU on macOS/non-CUDA).
+    import numpy as np
+    from photometry_app.core import nea_tracking_v3 as tracker
+    rng = np.random.default_rng(17)
+    cube = rng.normal(0.0, 1.0, size=(4, 24, 24)).astype(np.float32)
+    times = np.array([0.0, 60.0, 120.0, 180.0])
+    vel = np.array([[0.01, 0.0], [0.0, 0.01]], dtype=float)
+    res = tracker.search(cube, times, vel, fwhm=1.5, threshold=5.0, backend="auto", max_candidates=5)
+    if res["backend"] not in ("cpu", "cuda"):
+        raise RuntimeError(f"Unexpected tracker backend: {res['backend']}")
+    print(f"tracker auto ({res['backend']})", flush=True)
 
 
 if __name__ == "__main__":

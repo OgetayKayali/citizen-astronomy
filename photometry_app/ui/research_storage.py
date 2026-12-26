@@ -136,6 +136,21 @@ def _clean_results(assignment, token):
                 if not re.fullmatch(r"tic_\d+\.npz", path.name):
                     raise OSError("Unknown candidate file")
                 files.append(path)
+        elif entry.name == "preview":
+            _ordinary(entry, directory=True)
+            for path in entry.iterdir():
+                if path.name == "blink":
+                    _ordinary(path, directory=True)
+                    for frame in path.iterdir():
+                        if not re.fullmatch(r"frame_\d+\.png", frame.name):
+                            raise OSError("Unknown preview frame")
+                        files.append(frame)
+                    dirs.append(path)
+                elif re.fullmatch(r"(?:field|candidate)\.png", path.name):
+                    files.append(path)
+                else:
+                    raise OSError("Unknown preview file")
+            dirs.append(entry)
         else:
             raise OSError("Unknown result file")
     cleared = sum(_ordinary(path) for path in files)

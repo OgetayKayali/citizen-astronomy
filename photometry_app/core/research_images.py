@@ -55,7 +55,8 @@ def download(url, path, session, *, before_write=None):
     )
     if url_parts.scheme != "https" or not (irsa or atlas or decam or solar):
         raise ValueError(url)
-    for retry in range(3):
+    backoffs = (4, 8, 15, 25)
+    for retry in range(len(backoffs) + 1):
         if path.exists():
             raise FileExistsError(path)
         created = False
@@ -80,7 +81,22 @@ def download(url, path, session, *, before_write=None):
         except Exception as exc:
             if created:
                 path.unlink()
-            if retry == 2 or isinstance(exc, InterruptedError) or is_disk_full(exc):
+            msg = str(exc)
+            transient = (
+                type(exc).__name__ in (
+                    "ConnectionError", "Timeout", "ReadTimeout", "ConnectTimeout",
+                    "ChunkedEncodingError", "ProtocolError", "ProxyError",
+                )
+                or (isinstance(exc, OSError) and not is_disk_full(exc))
+                or (isinstance(exc, ValueError) and (
+                    msg.startswith("Archive returned HTTP 5") or msg.startswith("Archive returned HTTP 429")
+                ))
+            )
+            max_retries = len(backoffs) if transient else 2
+            if retry >= max_retries or isinstance(exc, InterruptedError) or is_disk_full(exc):
                 raise
+            if hasattr(session, "close"):
+                with suppress(Exception):
+                    session.close()
             print("Retrying", str(exc), flush=True)
-            time.sleep(5 * (retry+1))
+            time.sleep(backoffs[min(retry, len(backoffs) - 1)])

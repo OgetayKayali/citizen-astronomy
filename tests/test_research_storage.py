@@ -263,3 +263,29 @@ os._exit(0)  # No destructors, cleanup handlers or explicit unlock.
         self.assertIn("7 GB free", controls.storage_summary.text())
         restored = LoadControls(WorkerRun(None), True)
         self.assertEqual(restored.run.storage, StorageLimits(3, 4, 8))
+
+    def test_solar_preview_cleanup_removes_interrupted_previews_and_protects_unknown_files(self):
+        dest = self.results / str(uuid4())
+        batch = storage.Scratch(self.root, dest.name)
+        self.addCleanup(batch.owner.unlock)
+        prepare_results(dest, batch.path())
+        preview = dest / "preview"
+        blink = preview / "blink"
+        blink.mkdir(parents=True)
+        (preview / "field.png").write_bytes(b"png")
+        (preview / "candidate.png").write_bytes(b"png")
+        (blink / "frame_00.png").write_bytes(b"png")
+        (blink / "frame_01.png").write_bytes(b"png")
+        # Unknown files inside preview must still block cleanup rather than deleting user files.
+        extra = preview / "notes.txt"
+        extra.write_bytes(b"keep")
+        self.assertFalse(batch.remove())
+        self.assertEqual(extra.read_bytes(), b"keep")
+        self.assertFalse(batch.folder.exists())
+        self.assertTrue(batch.record.exists())
+        extra.unlink()
+        batch.owner.unlock()
+        # Next startup (or Clear temporary files) finishes cleaning the leftover preview tree and receipt.
+        storage.cleanup_on_startup()
+        self.assertFalse(dest.exists())
+        self.assertFalse(batch.record.exists())

@@ -22,8 +22,39 @@ vec3 compositeDiskSky(vec3 light,float transmission,vec3 direction) {
         transmission=mix(transmission,softTransmission,spaceBlend);
     }
     vec3 background=sky(direction);
-    skyWeight*=transmission;
+    skyWeight*=transmission;skyReached=transmission;
     return light+transmission*background;
+}
+// CAst: streaks finer than the fluid grid, multiplied into its density and emission.
+// A tiling noise is laid out in (log radius, azimuth) and orbits at each radius's own
+// speed, so the disk's shear draws it into trailing filaments. Before it winds up too
+// tightly, a fresh pattern fades in over the old one. Decorative, not simulated.
+// step: change of (log radius, azimuth in radians) between samples of the caller;
+// height: in units of the layer's, tilts the pattern so it is not a stack of walls.
+uniform sampler2D gasNoise;
+uniform float gasDetail;
+const float gasRepeat=3.0,gasScale=2.0,gasLife=44.0; // Tiles per turn and per e-fold of radius; time in rg/c.
+float fineGas(float r,float turns,float height,float emissionTime,vec2 step) {
+    if(gasDetail<=0.0) return 1.0;
+    float logRadius=log(r),omega=1.0/(pow(r,1.5)+spin),footprint=glintPixel()/r,sum=0.0,power=0.0,lost=0.0;
+    if(length(step)<footprint) step=vec2(footprint,0);
+    vec2 other=footprint*normalize(vec2(-step.y,step.x));
+    for(int k=0;k<2;++k) {
+        float phase=emissionTime/gasLife+.5*float(k),life=floor(phase),age=(phase-life)*gasLife;
+        float weight=1.0-abs(2.0*(phase-life)-1.0),wound=1.5*omega*age,key=life+.5*float(k);
+        if(weight<.03) continue;
+        vec2 p=vec2(gasRepeat*(turns-omega*age/(2.0*PI))+.031*height,gasScale*logRadius+.023*height)
+            +vec2(fract(key*.7548777),fract(key*.5698403));
+        vec2 gx=vec2(gasRepeat/(2.0*PI)*(step.y+wound*step.x),gasScale*step.x);
+        vec2 gy=vec2(gasRepeat/(2.0*PI)*(other.y+wound*other.x),gasScale*other.x);
+        // Noise and its square: together they give what the filter averaged away.
+        vec2 noise=textureGrad(gasNoise,p,gx,gy).rg;
+        sum+=weight*(noise.r-.5);power+=weight*weight;
+        lost+=weight*weight*max(noise.g-noise.r*noise.r,0.0);
+    }
+    // Emission follows about the 1.7th power of this; its average stays the same.
+    float strength=3.2*gasDetail;
+    return exp(strength*sum/sqrt(power)+.85*strength*strength*(lost/power-.0196));
 }
 void transferSlab(vec3 source,float tau,inout vec3 light,inout float transmission) {
     float absorbed=tau<.001?tau*(1.0-.5*tau):1.0-exp(-tau);
@@ -79,6 +110,7 @@ void volumeSample(vec3 n,float r,float l,float pr,float delay,float dlambda,
     float height=baseHeight*diskHeightTaper(r);
     float z=r*n.y/height;
     if(abs(z)>=4.0) return;
+    if(abs(z)<3.2) gas.xy*=fineGas(r,p.x,n.y/diskThickness,emissionTime,vec2(0));
     float envelope=outerEnvelope(r,flowInner,flowOuter);
     float taper=smoothstep(flowInner,flowInner+max(.25,.3*height),r)*envelope;
     // Tapering removes the rendered atmosphere rather than compressing the

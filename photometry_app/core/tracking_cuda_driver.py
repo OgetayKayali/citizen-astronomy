@@ -74,6 +74,8 @@ def load_ptx(source, *, precompiled=None):
 class Driver:
     """Minimal private CUDA driver bindings; retain and restore the thread context."""
     def __init__(self, source, *, ptx=None):
+        if os.name != 'nt':
+            raise RuntimeError("CUDA backend requires Windows")
         self.ptx = load_ptx(source, precompiled=ptx) if (source or ptx is not None) else None
         self.meter = _meter.get()
         self.api = ct.WinDLL('nvcuda.dll')

@@ -2,11 +2,28 @@
 
 Version history for Citizen Astronomy (CAst), newest first. Installer releases and delta updates are published on the [Releases](https://github.com/OgetayKayali/citizen-astronomy/releases) page.
 
-Current app version: **0.1.2-beta.5**
+Current app version: **0.1.2-beta.6**
 
 This log also tracks finished fixes and features staged for the next published update. Group notes by mode (or App/Display). Prefer one short bullet per change—not intermediate debugging steps.
 
-## Pending for next release (after 0.1.2-beta.5)
+## Pending for next release (after 0.1.2-beta.6)
+
+## 0.1.2-beta.6
+
+### Black Hole
+
+- Add true full screen: press F11, double-click the view, or click **Full screen** to fill the monitor with the black hole. F1 brings the controls in, the idle pointer hides, and Esc returns to the window.
+- Show much finer gas: twice the simulation grid, plus **Fine gas detail**, streaks that ride and shear with the orbiting gas.
+- Sharpen the lensed Milky Way with fine dust lanes from CAst's high-resolution sky (**Sky detail**), and keep it crisp close to the hole.
+- Draw the black hole many times faster: on an RTX 4070 Ti SUPER, a 4K view takes about 7 ms per frame with a still camera and 15 ms while it moves, instead of 80 ms. **Fast renderer** turns it off; the original renderer also takes over by itself where needed.
+- Fix the glow being cut off outside the disk on the black, grid and plain star backgrounds.
+
+### Research Network
+
+- Fix a macOS crash in the Solar Comet & Asteroid Survey caused by attempting to load a Windows CUDA driver before falling back to CPU.
+- Fix interrupted Solar Survey batches leaving behind preview images that triggered **Cleanup pending** and blocked automatic temporary-file cleanup.
+- Fix a Solar Survey normalization and spacecraft-roll bug that caused **TrackingNoiseError** crashes on Solar Orbiter SoloHI roll maneuvers and muted detections on faint mean-solar-brightness (`B_sun`) cameras (NASA PUNCH, Solar Orbiter SoloHI, Parker Solar Probe WISPR, and outer GOES-19).
+- Improve download resilience and stall recovery: retry failed downloads up to 5 times with fresh connections, automatically skip stalled batches (after 5 min in download or 10 min without progress) or transient network errors to a fresh batch (up to 3 consecutive skips before stopping), and deprioritize recently skipped batches and busy solar observatories on the server.
 
 ## 0.1.2-beta.5
 

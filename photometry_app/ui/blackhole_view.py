@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import os
 import sys
 import threading
 import time
@@ -17,7 +18,7 @@ from collections import deque
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QElapsedTimer, QPointF, QRectF, QStandardPaths, Qt, Signal
+from PySide6.QtCore import QElapsedTimer, QPointF, QPropertyAnimation, QRectF, QStandardPaths, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -31,6 +32,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtOpenGL import QOpenGLWindow
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QFileDialog,
@@ -54,6 +56,8 @@ from photometry_app.app_metadata import application_root_path
 from photometry_app.core.blackhole_stars import StarCatalogTextures, download_star_catalog, load_star_catalog_textures
 from photometry_app.core.milky_way_assets import MilkyWayAssetResolver
 
+# Fine Milky Way structure, see scripts/generate_black_hole_sky_detail.py.
+SKY_DETAIL_PATH = Path(__file__).resolve().parents[1] / "data" / "black_hole_sky_detail.jpg"
 SKY_CREDIT = "Milky Way: ESA Gaia Sky 2020"
 LIBRARY_NAME = "cast_blackhole.dll"
 SHOT_NAMES = (
@@ -205,6 +209,7 @@ def load_library() -> ctypes.CDLL | None:
         "bh_create": ([], handle),
         "bh_destroy": ([handle], None),
         "bh_set_sky": ([handle, ctypes.c_char_p, ctypes.c_int, ctypes.c_int], ctypes.c_int),
+        "bh_set_sky_detail": ([handle, ctypes.c_char_p, ctypes.c_int, ctypes.c_int], ctypes.c_int),
         "bh_set_star_catalog": (
             [
                 handle,
@@ -306,6 +311,16 @@ class BlackHoleEngine:
             raw = b"".join(raw[y * stride : y * stride + row] for y in range(height))
         if not self._lib.bh_set_sky(self._handle, raw, width, height):
             raise RuntimeError(self.last_error())
+
+    def set_sky_detail(self, image: QImage) -> bool:
+        """False where the graphics card has no room for it; the sky then looks softer."""
+
+        grey = image.convertToFormat(QImage.Format.Format_Grayscale8)
+        width, height, stride = grey.width(), grey.height(), grey.bytesPerLine()
+        raw = bytes(grey.constBits())
+        if stride != width:
+            raw = b"".join(raw[y * stride : y * stride + width] for y in range(height))
+        return bool(self._lib.bh_set_sky_detail(self._handle, raw, width, height))
 
     def set_star_catalog(self, catalog: StarCatalogTextures | None) -> None:
         if catalog is None:
@@ -481,8 +496,11 @@ class BlackHoleViewport(QOpenGLWindow):
     frameRendered = Signal()
     star_catalog_failed = Signal(str)
     toggleControls = Signal()
+    toggleFullScreen = Signal()
+    leaveFullScreen = Signal()
 
     DRAG_THRESHOLD = 6.0
+    CURSOR_IDLE_MS = 2500
 
     def __init__(self) -> None:
         super().__init__(QOpenGLWindow.UpdateBehavior.NoPartialUpdate)
@@ -516,6 +534,11 @@ class BlackHoleViewport(QOpenGLWindow):
         self._frame_times: deque[float] = deque(maxlen=60)
         self._star_catalog: StarCatalogTextures | None = None
         self._star_catalog_uploaded = True
+        self._hide_idle_cursor = False
+        self._cursor_timer = QTimer(self)
+        self._cursor_timer.setSingleShot(True)
+        self._cursor_timer.setInterval(self.CURSOR_IDLE_MS)
+        self._cursor_timer.timeout.connect(lambda: self.setCursor(Qt.CursorShape.BlankCursor))
         self.frameSwapped.connect(self._next_frame)
 
     # Lifecycle -----------------------------------------------------------
@@ -538,6 +561,9 @@ class BlackHoleViewport(QOpenGLWindow):
         else:
             try:
                 engine.set_sky(image)
+                detail = QImage(str(SKY_DETAIL_PATH))
+                if not detail.isNull():
+                    engine.set_sky_detail(detail)
             except Exception as exc:
                 self.sky_note = f"Milky Way unavailable: {exc}"
         engine.set_export_directory(default_export_directory())
@@ -662,6 +688,19 @@ class BlackHoleViewport(QOpenGLWindow):
 
     # Input ---------------------------------------------------------------
 
+    def set_hide_idle_cursor(self, enabled: bool) -> None:
+        """In full screen the pointer disappears until the mouse moves again."""
+
+        self._hide_idle_cursor = enabled
+        self._wake_cursor()
+
+    def _wake_cursor(self) -> None:
+        self.unsetCursor()
+        if self._hide_idle_cursor:
+            self._cursor_timer.start()
+        else:
+            self._cursor_timer.stop()
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
         drag = self._drags.get(event.button())
         if drag is not None:
@@ -679,8 +718,16 @@ class BlackHoleViewport(QOpenGLWindow):
             drag.dragging = False
         event.accept()
 
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.toggleFullScreen.emit()
+        event.accept()
+
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         position = event.position()
+        # Windows also reports moves when the window under a still pointer changes.
+        if self._hide_idle_cursor and position != self._last_mouse:
+            self._wake_cursor()
         if self._last_mouse is not None:
             delta = position - self._last_mouse
             self._dx += delta.x()
@@ -706,6 +753,10 @@ class BlackHoleViewport(QOpenGLWindow):
             return
         if key == Qt.Key.Key_F1:
             self.toggleControls.emit()
+        elif key == Qt.Key.Key_F11:
+            self.toggleFullScreen.emit()
+        elif key == Qt.Key.Key_Escape:
+            self.leaveFullScreen.emit()
         elif key == Qt.Key.Key_Space:
             self._press_space = True
         elif key == Qt.Key.Key_R:
@@ -923,6 +974,67 @@ _STYLE = """
 """
 
 
+class _FullScreenWindow(QWidget):
+    """Borderless window covering one monitor. Closing it (Alt+F4) only leaves full screen."""
+
+    closeRequested = Signal()
+
+    def __init__(self, owner: QWidget) -> None:
+        super().__init__(owner, Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
+        self.setObjectName("blackHoleFullScreen")
+        self.setWindowTitle("Black Hole")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet("#blackHoleFullScreen { background: #000; }")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        if os.name == "nt" and QGuiApplication.platformName() == "windows":
+            # Without a border style Windows hands an OpenGL window that fills the monitor
+            # the whole screen, and drop-down lists, tooltips and dialogs stay hidden behind it.
+            self.winId()
+            handle = self.windowHandle()
+            handle.destroy()
+            handle.setProperty("_q_has_border_in_fullscreen", True)
+            handle.create()
+
+    def cover(self, screen) -> None:
+        self.setWindowState(Qt.WindowState.WindowNoState)
+        self.setGeometry(screen.geometry())
+        self.winId()
+        # The widget alone reopens on the monitor it covered last time.
+        self.windowHandle().setGeometry(screen.geometry())
+        self.showFullScreen()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        # Accepted, because refusing would also cancel quitting CAst.
+        self.closeRequested.emit()
+        super().closeEvent(event)
+
+
+class _FullScreenHint(QLabel):
+    """Shortcut reminder near the bottom of the screen that fades out by itself."""
+
+    HOLD_MS, FADE_MS = 2600, 700
+
+    def __init__(self, owner: QWidget) -> None:
+        super().__init__("Esc to exit full screen   |   F1 for controls", owner)
+        self.setWindowFlags(
+            Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowTransparentForInput
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setStyleSheet("background: #14161b; color: #d9dde4; padding: 9px 18px; font-size: 13px;")
+        self.adjustSize()
+        area = owner.geometry()
+        self.move(area.center().x() - self.width() // 2, area.bottom() - self.height() - 48)
+        self._fade = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade.setDuration(self.FADE_MS)
+        self._fade.setStartValue(0.9)
+        self._fade.setEndValue(0.0)
+        self._fade.finished.connect(self.hide)
+        self.setWindowOpacity(0.9)
+        self.show()
+        QTimer.singleShot(self.HOLD_MS, self._fade, self._fade.start)
+
+
 class BlackHolePanel(QWidget):
     """Black Hole mode: the lab's control panel beside its view."""
 
@@ -942,14 +1054,23 @@ class BlackHolePanel(QWidget):
         self._catalog_error = ""
         self._star_catalog_loaded.connect(self._finish_star_catalog)
 
-        layout = QHBoxLayout(self)
+        self._full_screen: _FullScreenWindow | None = None
+        self._is_full_screen = False
+        self._controls_in_window = True
+
+        # Controls and view move together between this panel and the full-screen window.
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self._stage = QWidget(self)
+        outer.addWidget(self._stage)
+        layout = QHBoxLayout(self._stage)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        self._controls = QWidget(self)
+        self._controls = QWidget(self._stage)
         self._controls.setObjectName("blackHoleControls")
         self._controls.setStyleSheet(_STYLE)
         self._build_controls()
-        self._scroll = QScrollArea(self)
+        self._scroll = QScrollArea(self._stage)
         self._scroll.setWidgetResizable(True)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -957,7 +1078,7 @@ class BlackHolePanel(QWidget):
         self._scroll.setFixedWidth(self.PANEL_WIDTH)
         layout.addWidget(self._scroll)
 
-        self._view_host = QWidget(self)
+        self._view_host = QWidget(self._stage)
         self._view_host.setStyleSheet("background: #090b0f;")
         host_layout = QVBoxLayout(self._view_host)
         host_layout.setContentsMargins(0, 0, 0, 0)
@@ -969,9 +1090,18 @@ class BlackHolePanel(QWidget):
         host_layout.addWidget(self._fallback)
         layout.addWidget(self._view_host, 1)
 
-        shortcut = QShortcut(QKeySequence(Qt.Key.Key_F1), self)
-        shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        shortcut.activated.connect(self._toggle_controls)
+        # For when a control has the keyboard; the view handles the same keys itself.
+        for key, action in (
+            (Qt.Key.Key_F1, self._toggle_controls),
+            (Qt.Key.Key_F11, self.toggle_full_screen),
+            (Qt.Key.Key_Escape, self.leave_full_screen),
+        ):
+            shortcut = QShortcut(QKeySequence(key), self._stage)
+            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(action)
+            if key == Qt.Key.Key_Escape:
+                shortcut.setEnabled(False)
+                self._escape_shortcut = shortcut
 
     # Embedding -------------------------------------------------------------
 
@@ -986,6 +1116,13 @@ class BlackHolePanel(QWidget):
             self._viewport.restart_clock()
             self._viewport.requestUpdate()
 
+    def hideEvent(self, event) -> None:  # noqa: N802
+        # Switching modes hides the panel; minimizing CAst is spontaneous and keeps full screen.
+        # Queued: Qt is still walking the widgets being hidden, so moving the view now crashes.
+        if self.is_full_screen and not event.spontaneous():
+            QTimer.singleShot(0, self.leave_full_screen)
+        super().hideEvent(event)
+
     def _ensure_viewport(self) -> None:
         if self._viewport is not None or self._failed:
             return
@@ -996,6 +1133,9 @@ class BlackHolePanel(QWidget):
         viewport.failed.connect(self._show_failure)
         viewport.frameRendered.connect(self._refresh)
         viewport.toggleControls.connect(self._toggle_controls)
+        # Queued: the view changes windows, which must not happen inside its own event handler.
+        viewport.toggleFullScreen.connect(self.toggle_full_screen, Qt.ConnectionType.QueuedConnection)
+        viewport.leaveFullScreen.connect(self.leave_full_screen, Qt.ConnectionType.QueuedConnection)
         viewport.star_catalog_failed.connect(self._star_catalog_upload_failed)
         if self._catalog_textures is not None:
             viewport.set_star_catalog(self._catalog_textures)
@@ -1005,9 +1145,11 @@ class BlackHolePanel(QWidget):
         self._view_host.layout().addWidget(container)
         self._viewport = viewport
         self._container = container
+        QGuiApplication.instance().focusWindowChanged.connect(self._pass_focus_to_view)
 
     def _show_failure(self, message: str) -> None:
         self._failed = True
+        QTimer.singleShot(0, self.leave_full_screen)
         self._fallback.setText(message or "OpenGL 3.3 is required for the black hole view.")
         self._fallback.show()
         if self._container is not None:
@@ -1016,6 +1158,63 @@ class BlackHolePanel(QWidget):
 
     def _toggle_controls(self) -> None:
         self._scroll.setVisible(not self._scroll.isVisible())
+
+    # Full screen -------------------------------------------------------------
+
+    @property
+    def is_full_screen(self) -> bool:
+        return self._is_full_screen
+
+    def toggle_full_screen(self) -> None:
+        if self.is_full_screen:
+            self.leave_full_screen()
+        else:
+            self.enter_full_screen()
+
+    def enter_full_screen(self) -> None:
+        """Move the view to a window that covers the monitor CAst is on."""
+
+        if self.is_full_screen or self._failed or self._viewport is None or not self.isVisible():
+            return
+        window = self._full_screen
+        if window is None:
+            window = self._full_screen = _FullScreenWindow(self)
+            window.closeRequested.connect(self.leave_full_screen, Qt.ConnectionType.QueuedConnection)
+        self._is_full_screen = True
+        self._controls_in_window = not self._scroll.isHidden()
+        self._scroll.hide()
+        window.layout().addWidget(self._stage)
+        window.cover(self.screen())
+        self._sync_full_screen(True)
+        _FullScreenHint(window)
+
+    def leave_full_screen(self) -> None:
+        if not self._is_full_screen:
+            return
+        self._is_full_screen = False
+        self._scroll.setVisible(self._controls_in_window)
+        self.layout().addWidget(self._stage)
+        self._full_screen.hide()
+        self.window().activateWindow()
+        self._sync_full_screen(False)
+
+    def _pass_focus_to_view(self, window) -> None:
+        """Windows can hand the keyboard back to the outer window just after the view got it."""
+
+        if window is None or self._container is None or QApplication.focusWidget() is not self._container:
+            return
+        if window == self._stage.window().windowHandle():
+            QTimer.singleShot(0, self._viewport.requestActivate)
+
+    def _sync_full_screen(self, active: bool) -> None:
+        self._escape_shortcut.setEnabled(active)
+        self._full_screen_button.setText("Exit full screen" if active else "Full screen")
+        if self._viewport is not None:
+            self._viewport.set_hide_idle_cursor(active)
+            self._viewport.restart_clock()
+            # The container passes focus on to the view once its new window is active.
+            self._container.setFocus(Qt.FocusReason.OtherFocusReason)
+            self._viewport.requestUpdate()
 
     # Catalog stars -----------------------------------------------------------
 
@@ -1140,7 +1339,11 @@ class BlackHolePanel(QWidget):
         scene.addWidget(self._radii)
         self._play = self._button("Pause", lambda: self._toggle("play"))
         self._play.setFixedWidth(85)
-        scene.addWidget(_row(self._play, self._button("Reset scene", self._reset_scene)))
+        self._full_screen_button = self._button(
+            "Full screen", self.toggle_full_screen,
+            "Fill the monitor with the view (F11, or double-click the view). Esc returns to the window; F1 shows the controls.",
+        )
+        scene.addWidget(_row(self._play, self._button("Reset scene", self._reset_scene), self._full_screen_button))
         self._check(
             scene, "physical", "Physical appearance",
             "Includes gravitational redshift, gas-velocity Doppler shifts and g^4 bolometric brightness. Emission and RGB colors remain illustrative.",
@@ -1205,6 +1408,10 @@ class BlackHolePanel(QWidget):
         self._slider(
             sc, "skySaturation", "Sky saturation", 0.0, 3.0, "%.2f",
             tooltip="0 is greyscale; 1 is the original panorama colors; higher values intensify them.",
+        )
+        self._slider(
+            sc, "skyDetail", "Sky detail", 0.0, 2.0, "%.2f",
+            tooltip="Fine dust lanes and star clouds from CAst's high-resolution Milky Way, added to the panorama. 0 leaves it soft, 1 is natural.",
         )
         self._slider(
             sc, "skyBlackPoint", "Sky black level", 0.0, 0.5, "%.2f",
@@ -1334,14 +1541,20 @@ class BlackHolePanel(QWidget):
         fg.setContentsMargins(0, 0, 0, 0)
         fg.setSpacing(8)
         d.addWidget(self._fluid_group)
-        self._combo(
+        solver = self._combo(
             fg, "flowBackend", "Fluid solver", ("Auto (prefer GPU)", "GPU", "CPU reference"),
             "GPU evolves the same gas model in 32-bit floating point. CPU retains the double-precision reference. Changing solver rebuilds history.",
         )
+        # The finest grid takes about five minutes to prepare on the CPU. It can still be chosen.
+        solver.edited.connect(lambda index: index == 2 and self._set("flowGrid", 128))
         self._combo(fg, "flowView", "Disk view", ("Emission", "Surface density", "Temperature", "Flow tracers"))
         self._detail_contrast = self._slider(
             fg, "detailContrast", "Detail contrast", 1.0, 2.5, "%.2f",
             tooltip="Emphasizes existing gas brightness variations around each ring's mean. 1 keeps their original contrast. Cinematic appearance only.",
+        )
+        self._gas_detail = self._slider(
+            fg, "gasDetail", "Fine gas detail", 0.0, 2.0, "%.2f",
+            tooltip="Adds streaks finer than the fluid grid, carried around and sheared by the gas's own rotation. Decorative, not simulated. Cinematic volumetric emission only; 0 turns them off.",
         )
         self._check(
             fg, "volume", "Volumetric disk",
@@ -1400,6 +1613,12 @@ class BlackHolePanel(QWidget):
         self._samples = QCheckBox("4 samples per pixel", parent)
         self._samples.toggled.connect(lambda checked: self._set("samples", 4 if checked else 1))
         q.addWidget(self._samples)
+        self._check(
+            q, "fastPaths", "Fast renderer",
+            "Keeps the light's paths and redraws only the gas, many times faster at large sizes. Off uses the original renderer, "
+            "which also takes over by itself for 4 samples per pixel, thickness above 0.03, disk views other than Emission, "
+            "and when the graphics card cannot run the fast one.",
+        )
 
         save = self._button(
             "Save PNG...", self._save_png,
@@ -1543,7 +1762,7 @@ class BlackHolePanel(QWidget):
         if viewport is None or viewport.engine is None:
             return
         directory = default_export_directory()
-        path, _ = QFileDialog.getSaveFileName(self, "Save PNG", str(directory / "blackhole.png"), "PNG image (*.png);;All files (*.*)")
+        path, _ = QFileDialog.getSaveFileName(self._controls, "Save PNG", str(directory / "blackhole.png"), "PNG image (*.png);;All files (*.*)")
         if path:
             viewport.save_png(path)
 
@@ -1553,12 +1772,12 @@ class BlackHolePanel(QWidget):
             return
         directory = default_export_directory()
         if int(engine.get("movie.format")) == 1:
-            chosen = QFileDialog.getExistingDirectory(self, "Export frames", str(directory))
+            chosen = QFileDialog.getExistingDirectory(self._controls, "Export frames", str(directory))
             if chosen:
                 # Folder picker chooses a parent; use a fresh child for frames.
                 chosen = str(Path(chosen) / f"blackhole-{time.time_ns()}")
         else:
-            chosen, _ = QFileDialog.getSaveFileName(self, "Export movie", str(directory / "blackhole.mp4"), "MP4 movie (*.mp4);;All files (*.*)")
+            chosen, _ = QFileDialog.getSaveFileName(self._controls, "Export movie", str(directory / "blackhole.mp4"), "MP4 movie (*.mp4);;All files (*.*)")
         if chosen:
             self._destination.setText(chosen)
 
@@ -1660,6 +1879,7 @@ class BlackHolePanel(QWidget):
 
         self._fluid_group.setVisible(fluid)
         self._detail_contrast.setVisible(not physical)
+        self._gas_detail.setVisible(not physical and volume and flow_view == 0)
         self._thickness.setVisible(volume)
         self._opacity.setVisible(volume)
         self._temperature.setVisible(physical)
@@ -1702,7 +1922,8 @@ class BlackHolePanel(QWidget):
         self._movie_status.setVisible(bool(movie_status))
         fps = viewport.fps
         if fps > 0:
-            self._set_text(self._fps, f"{fps:.1f} FPS | {1000.0 / fps:.1f} ms/frame")
+            renderer = "fast renderer" if get("fastActive") else "original renderer"
+            self._set_text(self._fps, f"{fps:.1f} FPS | {1000.0 / fps:.1f} ms/frame | {renderer}")
 
     @staticmethod
     def _set_text(widget, text: str) -> None:

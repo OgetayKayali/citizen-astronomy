@@ -11,6 +11,7 @@ The rendering, the gas simulation, camera paths, and exports are the lab's own c
 ### What you can do with this mode
 
 - **Move the camera.** Drag to orbit, right-drag to look around, middle-drag to slide sideways, and scroll to change distance. W A S D fly, Q and E move down and up, and Shift moves faster.
+- **Fill the screen.** Press F11 or double-click the view to give the whole monitor to the black hole.
 - **Choose the spacetime.** Schwarzschild, or Kerr with spin from 0 to 0.9.
 - **Watch the gas evolve.** The disk is an effective-potential fluid with pressure, viscous transport, and cooling, solved on the GPU, or on the CPU as a double-precision reference.
 - **Change how the disk looks.** View emission, surface density, temperature, or flow tracers. Turn the volumetric layer on or off and set its thickness and opacity.
@@ -41,7 +42,7 @@ No image folder is required.
 
 ### Step 2: Wait for the gas
 
-When the mode opens, a box in the middle of the view reads **Preparing fluid history...** with a percentage. The lab builds 512 gravitational time units of gas history before playback, so that light which left the disk earlier can show the disk as it was then. On a recent GPU this takes a few seconds. The status line then reads **Fluid ready** and names the solver.
+When the mode opens, a box in the middle of the view reads **Preparing fluid history...** with a percentage. The lab builds 512 gravitational time units of gas history before playback, so that light which left the disk earlier can show the disk as it was then. The sky is shown without gas until it is ready. On a recent GPU this takes a few seconds. The status line then reads **Fluid ready** and names the solver.
 
 Changing the spin, outer radius, viscosity, stirring, fluid grid, or solver rebuilds the history in the background. If playback is faster than the gas can be prepared, the status reads **Buffering fluid / playback limited**.
 
@@ -59,8 +60,14 @@ Click the view, then use the mouse and keys:
 | Space | Pause or play |
 | R | Reset the scene to the opening shot |
 | F1 | Hide or show the controls |
+| F11 or double-click | Enter or leave full screen |
+| Esc | Leave full screen |
 
 Movement slows near the horizon. **Smoothing** under **Camera** sets how quickly the view follows; zero is immediate.
+
+**Full screen** covers the monitor CAst is on, with nothing but the view. The controls start hidden; press F1 to bring them in beside it. The pointer disappears after a few seconds and returns when you move the mouse. Switching to another mode also leaves full screen.
+
+Full screen draws more pixels than the window. If motion is not smooth, check that **Fast renderer** is on, or lower **Render scale**, both under **Appearance & quality**.
 
 ### Step 4: Save a picture or a movie
 
@@ -77,7 +84,7 @@ Under **Video export**, choose a **Camera preset**, then **Resolution**, **Frame
 - **Spacetime**: Schwarzschild or Kerr (rotating).
 - **Spin**: dimensionless spin a*, 0 to 0.9, for a prograde disk. **Cinematic 0.6** restores the default spin and cinematic colors.
 - **Horizon / ISCO**: the horizon radius and the innermost stable circular orbit, in rg (GM/c²).
-- **Pause / Play** and **Reset scene**.
+- **Pause / Play**, **Reset scene**, and **Full screen**.
 - **Physical appearance**: adds gravitational redshift, gas Doppler shifts, and g⁴ brightness. Off is **cinematic color**, where **Doppler contrast** sets how lopsided the disk's brightness is.
 
 ### Camera
@@ -93,6 +100,7 @@ Under **Video export**, choose a **Camera preset**, then **Resolution**, **Frame
 
 - **Milky Way background**: CAst's all-sky Milky Way, lensed by the black hole. Off shows procedural stars. When it is on, these controls appear:
   - **Sky brightness** and **Sky rotation**.
+  - **Sky detail**: fine dust lanes and star clouds from the high-resolution Milky Way Sky Atlas uses, added to the softer panorama. 0 turns it off.
   - **Sky contrast**: above 1, dust lanes darken and the bright band stands out; below 1 flattens it.
   - **Sky saturation**: 0 is greyscale, 1 is the original colors, higher intensifies them.
   - **Sky black level**: clips the darkest part of the panorama to black, removing faint haze from empty sky.
@@ -118,9 +126,10 @@ These effects apply only to cinematic emission view.
 - **Fluid solver**: Auto (prefer GPU), GPU, or CPU reference.
 - **Disk view**: Emission, Surface density, Temperature, or Flow tracers.
 - **Detail contrast**: emphasizes brightness variations around each ring's mean. Cinematic only.
+- **Fine gas detail**: adds streaks finer than the fluid grid. The gas's own rotation carries and shears them, and new ones fade in as old ones wind up. They are decorative, not simulated, and appear only in cinematic volumetric emission. 0 turns them off.
 - **Volumetric disk** with **Thickness** (H/r) and **Opacity** (grey absorption).
 - **Viscosity** (alpha) and **Stirring** (prescribed disturbances, not self-generated turbulence).
-- **Fluid grid**: 32 x 64 to 256 x 512 cells. Larger grids show finer structure and take longer to prepare.
+- **Fluid grid**: 32 x 64 to 256 x 512 cells, the default. Larger grids show finer structure and take longer to prepare. On the CPU, CAst uses 128 x 256, because the largest grid would take minutes; you can still choose it for **CPU reference**.
 - **Outer radius**, **Outer fade**, and, in physical appearance, **Temperature**.
 - **Mass** in millions of suns and **Playback rate** in physical seconds per second. At 100 million suns one gravitational time unit is about 493 seconds.
 - **Light-travel delays**: each ray samples the gas at the time its light left the disk.
@@ -134,7 +143,8 @@ These effects apply only to cinematic emission view.
 - **Lens streak**: a soft horizontal streak from the hottest gas, like a cinema lens. 0 turns it off.
 - **Ray accuracy**: Preview, Standard, or Fine integration steps.
 - **Render scale**: draws the view at a fraction of the window size. **Save PNG...** uses it too; movie exports always render at full resolution.
-- **4 samples per pixel**: antialiasing.
+- **4 samples per pixel**: antialiasing. Drawn by the original renderer, so it is much slower at large sizes.
+- **Fast renderer**: on by default. Light paths depend only on the camera and the hole, so CAst traces them once, keeps them, and redraws just the gas each frame. While the camera moves it traces every fourth pixel in each direction and interpolates smooth areas; once it stops, and in saved pictures and movies, every pixel is traced. It uses at most 768 MB of graphics memory, and no more than about a third of what is free (at least 64 MB). The original renderer takes over for 4 samples per pixel, **Thickness** above 0.03, the procedural or non-volumetric disk, disk views other than Emission, and when the graphics card cannot run the fast one. The line at the bottom of the panel names the one in use.
 
 ### Video export
 

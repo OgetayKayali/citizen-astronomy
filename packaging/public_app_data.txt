@@ -1,3 +1,4 @@
+black_hole_sky_detail.jpg
 constellations.json
 constellations.lines.json
 earth_blue_marble.jpg

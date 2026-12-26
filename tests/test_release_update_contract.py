@@ -52,6 +52,7 @@ class ReleaseUpdateContractTest(unittest.TestCase):
             {name for name in public if name.endswith(".jpg")},
             {
                 *(item["file"] for item in maps.values() if item["file"].endswith(".jpg")),
+                "black_hole_sky_detail.jpg",
                 "earth_blue_marble.jpg",
                 "sky_atlas_hyperion_cassini.jpg",
                 "sky_atlas_pluto_moons.jpg",

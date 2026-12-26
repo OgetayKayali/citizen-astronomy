@@ -623,5 +623,107 @@ def test_solar_activity_log_previews_security_and_blink_dialog(tmp_path, monkeyp
     app.processEvents()
 
 
+def test_research_images_retries_transient_connection_and_resets_session(tmp_path, monkeypatch):
+    import io
+    import requests
+    from astropy.io import fits as pyfits
+
+    buf = io.BytesIO()
+    pyfits.PrimaryHDU(np.zeros((128, 128), dtype=np.float32)).writeto(buf)
+    fits_bytes = buf.getvalue()
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def raise_for_status(self):
+            return None
+        def iter_content(self, chunk_size):
+            yield fits_bytes
+
+    class _FlakySession:
+        def __init__(self):
+            self.calls = 0
+            self.closed = 0
+        def get(self, url, **kwargs):
+            self.calls += 1
+            if self.calls <= 3:
+                raise requests.ConnectionError("transient reset")
+            return _FakeResp()
+        def close(self):
+            self.closed += 1
+
+    monkeypatch.setattr(research_images.time, "sleep", lambda _s: None)
+    sess = _FlakySession()
+    out = tmp_path / "frame_0.fits"
+    url = "https://lasco-www.nrl.navy.mil/lz/level_05/250503/c2/22987862.fts"
+    digest = research_images.download(url, out, sess)
+    assert len(digest) == 64
+    assert sess.calls == 4
+    assert sess.closed == 3
+    assert out.is_file()
+
+
+def test_solar_survey_unit_invariant_bsun_and_roll_maneuver_no_noise_error(tmp_path):
+    """Verify 1e-13 B_sun (SoloHI/PUNCH/WISPR) normalization recovers comets and spacecraft
+    rolls / dead frames never zero out ref_idx or trigger TrackingNoiseError.
+    """
+    from astropy.io import fits as pyfits
+
+    bsun_dir = tmp_path / "bsun"
+    bsun_dir.mkdir(parents=True, exist_ok=True)
+    batch, paths, hashes, truth = _make_synthetic_soho_cube(bsun_dir)
+    # Re-scale every synthetic FITS image down by 1e-15 (to ~1e-13 B_sun, matching SoloHI/PUNCH/WISPR)
+    bsun_paths, bsun_hashes = [], []
+    for i, p in enumerate(paths):
+        out = tmp_path / f"bsun_{i}.fits"
+        with pyfits.open(p) as hdus:
+            hdu = hdus[0]
+            hdu.data = (np.asarray(hdu.data, dtype=np.float64) * 1e-15).astype(np.float32)
+            hdu.writeto(out, overwrite=True)
+        bsun_paths.append(out)
+        bsun_hashes.append(f"{i + 20:064x}")
+
+    frames = [solar_instruments.read_solar_frame(p, "soho_c2") for p in bsun_paths]
+    prep = solar_survey.prepare_solar_cube(frames)
+    c0 = prep["clean_cube"][0]
+    p10, p90 = np.percentile(c0[np.isfinite(c0)], [10, 90])
+    assert 0.5 < (p90 - p10) < 5.0, f"Expected unit-sigma clean_cube at 1e-13 B_sun, got p10={p10}, p90={p90}"
+
+    res = solar_survey.analyse_solar_batch(batch, bsun_paths, bsun_hashes, backend="cpu", run_shuffled=False)
+    qual = [c for c in res["candidates"] if c["quality"]]
+    assert qual, "Synthetic comet at 1e-13 B_sun was missed by normalization"
+
+    # Simulate a severe spacecraft roll maneuver (zero celestial overlap onto ref_idx) + 1 dead frame
+    roll_frames = [dict(f) for f in frames]
+    for i, f in enumerate(roll_frames):
+        w_copy = f["wcs"].deepcopy()
+        w_copy.wcs.crval = [(float(w_copy.wcs.crval[0]) + i * 25.0) % 360.0, float(w_copy.wcs.crval[1])]
+        f["wcs"] = w_copy
+    roll_frames[2] = dict(roll_frames[2], data=np.full_like(roll_frames[2]["data"], 1e-13))
+    prep_roll = solar_survey.prepare_solar_cube(roll_frames)
+    assert prep_roll["star_subtracted"] is False
+    mid_c = prep_roll["clean_cube"][len(roll_frames) // 2]
+    assert np.nanstd(mid_c) > 0.3, "Reference frame was self-subtracted during spacecraft roll"
+    # Search pass must not raise TrackingNoiseError even with a dead flat frame
+    cands, meta = solar_survey._search_pass(prep_roll, prep_roll["times_s"], backend="cpu", coarse_mode=True)
+    assert meta["backend"] == "cpu"
+
+
+def test_tracker_auto_backend_falls_back_to_cpu_on_non_windows(monkeypatch):
+    import photometry_app.core.nea_tracking_v3 as tr
+    import photometry_app.core.tracking_cuda_driver as cuda_driver
+
+    monkeypatch.setattr(cuda_driver.os, "name", "posix")
+    monkeypatch.delattr(cuda_driver.ct, "WinDLL", raising=False)
+    rng = np.random.default_rng(17)
+    cube = rng.normal(0.0, 1.0, size=(4, 32, 32)).astype(np.float32)
+    times = np.array([0.0, 60.0, 120.0, 180.0])
+    res = tr.search(cube, times, [[0.01, 0.0], [0.0, 0.01]], fwhm=1.5, threshold=5.0, backend="auto", max_candidates=5)
+    assert res["backend"] == "cpu"
+    assert "Windows" in res["fallback"]
+
+
 
 

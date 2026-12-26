@@ -230,6 +230,110 @@ class BlackHoleLookTest(unittest.TestCase):
         pixels = np.frombuffer(bytes(image.constBits()), np.uint8).reshape(self.HEIGHT, self.WIDTH, 4)
         return pixels[:, :, :3].astype(float).mean(axis=2)
 
+    def shown(self, frames: int = 1, **settings: float) -> np.ndarray:
+        """What the window would show after some frames, without resetting the scene."""
+
+        from PySide6.QtGui import QImage
+        from PySide6.QtOpenGL import QOpenGLFramebufferObject
+
+        for name, value in settings.items():
+            self.engine.set(name, value)
+        target = QOpenGLFramebufferObject(self.WIDTH, self.HEIGHT)
+        for _ in range(frames):
+            self.assertTrue(
+                self.engine.frame(_Input(), 0.0, self.WIDTH, self.HEIGHT, target.handle()), self.engine.last_error()
+            )
+        image = target.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+        pixels = np.frombuffer(bytes(image.constBits()), np.uint8).reshape(self.HEIGHT, self.WIDTH, 4)
+        return pixels[:, :, :3].astype(float).mean(axis=2)
+
+    def test_fast_renderer_matches_the_original_at_rest_and_in_motion(self) -> None:
+        views = (dict(), dict(inclination=30, particles=1), dict(metric=0), dict(physical=1), dict(yaw=130, distance=20))
+        # The fine gas streaks are sampled differently, so they may differ a little more.
+        for view, limit in [(dict(gasDetail=0, **view), 0.5) for view in views] + [(view, 1.0) for view in views]:
+            with self.subTest(view=view):
+                self.render(**view)
+                original = self.shown(fastPaths=0)
+                self.assertEqual(self.engine.get("fastActive"), 0)
+                moving = self.shown(fastPaths=1)
+                self.assertEqual(self.engine.get("fastActive"), 1)
+                resting = self.shown(2)
+                for frame in (moving, resting):
+                    difference = np.abs(frame - original)
+                    self.assertGreater(original.max(), 100)
+                    self.assertLess(difference.mean(), limit)
+                    self.assertLess((difference > 30).mean(), 0.002)
+
+    @staticmethod
+    def fineness(frame: np.ndarray) -> float:
+        """Average difference between neighboring pixels: how much fine structure there is."""
+
+        return float(np.abs(np.diff(frame, axis=1)).mean())
+
+    def test_fine_gas_detail_adds_structure_at_the_same_brightness(self) -> None:
+        for fast in (1, 0):
+            with self.subTest(fast=fast):
+                self.render(inclination=35, distance=30, bloom=0, streak=0)
+                smooth = self.shown(2, fastPaths=fast, gasDetail=0)
+                detailed = self.shown(2, gasDetail=1)
+                self.assertEqual(self.engine.get("fastActive"), fast)
+                self.assertGreater(self.fineness(detailed), 1.15 * self.fineness(smooth))
+                self.assertLess(abs(detailed.mean() / smooth.mean() - 1), 0.06)
+        for unaffected in (dict(physical=1), dict(physical=0, flowView=2)):
+            plain = self.shown(2, gasDetail=0, **unaffected)
+            np.testing.assert_array_equal(plain, self.shown(2, gasDetail=1))
+
+    def test_sky_detail_sharpens_the_milky_way_without_brightening_it(self) -> None:
+        from PySide6.QtGui import QImage
+
+        from photometry_app.ui.blackhole_view import SKY_DETAIL_PATH
+
+        path = resolve_cast_milky_way_path()
+        self.engine.set_sky(QImage(str(path)))
+        detail = QImage(str(SKY_DETAIL_PATH))
+        self.assertEqual((detail.width(), detail.height()), (8192, 4096))
+        if not self.engine.set_sky_detail(detail):
+            self.skipTest("The graphics card has no room for the sky detail.")
+        for fast in (1, 0):
+            with self.subTest(fast=fast):
+                # The opening view without gas: the bright band crosses the top of it.
+                self.render(background=0, stars=0, distance=30, inclination=84, fov=55, pan=-5, roll=-14,
+                            opacity=1e-6, bloom=0, streak=0)
+                smooth = self.shown(2, fastPaths=fast, skyDetail=0)
+                detailed = self.shown(2, skyDetail=1)
+                self.assertGreater(self.fineness(detailed), 1.1 * self.fineness(smooth))
+                self.assertGreater(smooth.mean(), 5)
+                self.assertLess(abs(detailed.mean() / smooth.mean() - 1), 0.05)
+
+    def test_sky_detail_is_packaged(self) -> None:
+        name = "black_hole_sky_detail.jpg"
+        self.assertIn(name, (ROOT / "packaging" / "public_app_data.txt").read_text().splitlines())
+        self.assertIn(f"data/{name}", (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+
+    def test_fast_renderer_keeps_to_its_memory_limit(self) -> None:
+        self.render(inclination=30, pathRefine=0)
+        self.shown(pathMemory=1000)
+        roomy, used = self.shown(), self.engine.get("fastMemory")
+        batched = self.shown(2, pathMemory=16)  # The second is a resting frame, as roomy is.
+        self.assertLess(self.engine.get("fastMemory"), min(used, 20))
+        np.testing.assert_array_equal(roomy, batched)
+
+    def test_fast_renderer_hands_over_to_the_original(self) -> None:
+        self.render()
+        original = self.shown(fastPaths=0)
+        np.testing.assert_array_equal(self.shown(fastPaths=1, pathFail=1), original)
+        self.shown(pathFail=0)
+        self.assertEqual(self.engine.get("fastActive"), 0)  # Not retried at this size
+        self.shown(fastPaths=0)
+        self.shown(fastPaths=1)
+        self.assertEqual(self.engine.get("fastActive"), 1)  # until switched back on.
+        for unsupported in (dict(samples=4), dict(thickness=0.04), dict(flowView=1)):
+            before = {name: self.engine.get(name) for name in unsupported}
+            self.shown(**unsupported)
+            self.assertEqual(self.engine.get("fastActive"), 0, unsupported)
+            self.shown(**before)
+            self.assertEqual(self.engine.get("fastActive"), 1)
+
     def test_opening_shot_is_close_tilted_and_starry(self) -> None:
         self.engine.reset_scene()
         self.assertLess(self.engine.get("distance"), 40)
@@ -273,6 +377,105 @@ class BlackHoleLookTest(unittest.TestCase):
         self.assertEqual(plain[shadow].max(), 0)
         self.assertGreater(glowing[above].mean(), 3)
         self.assertLess(glowing[shadow].mean(), 25)
+
+
+
+class BlackHoleFullScreenTest(unittest.TestCase):
+    """The view moves between windows; nothing is shown on the real screen."""
+
+    def setUp(self) -> None:
+        from unittest import mock
+
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication, QMainWindow, QStackedWidget, QWidget
+
+        from photometry_app.ui import blackhole_view as bv
+
+        self.app = QApplication.instance() or QApplication([])
+        hidden = Qt.WidgetAttribute.WA_DontShowOnScreen
+
+        def show_unseen(window) -> None:
+            window.setAttribute(hidden, True)
+            window.show()
+
+        for target, name, value in (
+            (bv._FullScreenWindow, "showFullScreen", show_unseen),
+            (bv, "_FullScreenHint", mock.Mock()),
+            (bv.BlackHolePanel, "_ensure_viewport", lambda panel: None),
+        ):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.window = QMainWindow()
+        self.window.setAttribute(hidden, True)
+        self.panel = bv.BlackHolePanel(self.window)
+        self.panel._viewport = mock.Mock(engine=None)
+        self.panel._container = QWidget(self.panel._view_host)
+        self.modes = QStackedWidget()
+        self.modes.addWidget(self.panel)
+        self.modes.addWidget(QWidget())
+        self.window.setCentralWidget(self.modes)
+        self.window.show()
+        self.addCleanup(self.window.deleteLater)
+
+    def assert_back_in_window(self) -> None:
+        self.app.processEvents()
+        self.assertFalse(self.panel.is_full_screen)
+        self.assertIs(self.panel._stage.window(), self.window)
+        self.assertEqual(self.panel._full_screen_button.text(), "Full screen")
+        self.panel._viewport.set_hide_idle_cursor.assert_called_with(False)
+
+    def test_full_screen_shows_only_the_view_and_restores_the_controls(self) -> None:
+        self.panel.toggle_full_screen()
+        window = self.panel._full_screen
+        self.assertIs(self.panel._stage.window(), window)
+        self.assertEqual(window.geometry(), self.window.screen().geometry())
+        self.assertTrue(self.panel._scroll.isHidden())
+        self.panel._viewport.set_hide_idle_cursor.assert_called_with(True)
+        self.panel._toggle_controls()
+        self.assertTrue(self.panel._scroll.isVisible())
+        self.panel.toggle_full_screen()
+        self.assert_back_in_window()
+        self.assertTrue(self.panel._scroll.isVisible())
+
+    def test_controls_hidden_before_full_screen_stay_hidden(self) -> None:
+        self.panel._toggle_controls()
+        self.panel.enter_full_screen()
+        self.panel.leave_full_screen()
+        self.assert_back_in_window()
+        self.assertTrue(self.panel._scroll.isHidden())
+
+    def test_closing_the_window_or_switching_mode_leaves_full_screen(self) -> None:
+        self.panel.enter_full_screen()
+        self.panel._full_screen.close()
+        self.assert_back_in_window()
+        window = self.panel._full_screen
+        self.panel.enter_full_screen()
+        self.assertIs(self.panel._full_screen, window)
+        self.modes.setCurrentIndex(1)
+        self.assertTrue(self.panel.is_full_screen)  # Never moved while Qt is hiding widgets.
+        self.assert_back_in_window()
+
+    def test_view_keys_and_double_click(self) -> None:
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtGui import QKeyEvent, QMouseEvent
+
+        from photometry_app.ui.blackhole_view import BlackHoleViewport
+
+        view = BlackHoleViewport()
+        toggles, leaves = [], []
+        view.toggleFullScreen.connect(lambda: toggles.append(1))
+        view.leaveFullScreen.connect(lambda: leaves.append(1))
+        plain = Qt.KeyboardModifier.NoModifier
+        view.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_F11, plain))
+        view.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_F11, plain, "", True))
+        self.assertEqual((len(toggles), len(leaves)), (1, 0))
+        view.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, plain))
+        for button in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
+            view.mouseDoubleClickEvent(
+                QMouseEvent(QEvent.Type.MouseButtonDblClick, QPointF(5, 5), QPointF(5, 5), button, button, plain)
+            )
+        self.assertEqual((len(toggles), len(leaves)), (2, 1))
 
 
 if __name__ == "__main__":

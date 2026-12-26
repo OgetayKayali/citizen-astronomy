@@ -7,6 +7,7 @@
 #include "gl_loader.hpp"
 #include "frame_export.hpp"
 #include "shaders.hpp"
+#include "path_shaders.hpp"
 #include "flow_renderer.hpp"
 #include "camera_path.hpp"
 #include "movie_export.hpp"
@@ -58,21 +59,25 @@ struct Settings {
     bool fluid=true;
     bool volume=true;
     float thickness=.006f,opacity=8.f;
-    int flowGrid=128,flowView=0;
+    int flowGrid=256,flowView=0;
     int flowBackend=0;
     float viscosity=.08f,stirring=.4f;
-    float detailContrast=2.f,doppler=.5f;
+    float detailContrast=2.f,doppler=.5f,gasDetail=1.f;
     float outerFade=.35f;
     bool milkyWay=true,cinematicGrade=true,particles=true;
     float skyBrightness=.48f,skyRotation=-65.f,particleStrength=1.f;
     float particleBrightness=1.f,particleSize=1.f,particleSizeVariety=1.f,particleLifetime=1.f,particleWhiteness=0.f;
-    float skyContrast=1.6f,skySaturation=1.6f,skyBlackPoint=.04f,skyWarmth=0.f;
+    float skyContrast=1.6f,skySaturation=1.6f,skyBlackPoint=.04f,skyWarmth=0.f,skyDetail=1.f;
     bool stars=true;
     float starBrightness=1.6f,starDensity=1.f,starSize=.85f,starColor=.7f,starFollow=.5f;
     bool starCatalog=true;
     float starMagnitudeLimit=7.f;
     float spaceBlend=1.f;
     bool physical=false, disk=true, delays=true, play=true, orbit=false;
+    // CAst: the fast renderer, see path_shaders.hpp. Memory in MiB.
+    bool fastPaths=true,ringPass=true,pathRefine=true,pathFail=false; // pathFail: tests the fallback
+    int pathSteps=16,pathSpacing=4;
+    float pathMemory=768,pathTolerance=.25f,pathQuickStep=.04f,pathStepSpan=.01f;
 };
 blackhole_view::CameraPose cameraPose(Settings const& s) {return {s.distance,s.inclination,s.yaw,s.fov,s.pan,s.tilt,s.roll};}
 float cameraMinimum(Settings const& s) {return blackhole_view::cameraMinimum(s.metric==1?s.spin:0);}
@@ -118,6 +123,18 @@ struct Target {
     }
     void bind() const { gl_bind_framebuffer(GL_FRAMEBUFFER,fbo); glViewport(0,0,width,height); }
 };
+// Free video memory in bytes, 0 if the driver does not say.
+size_t freeVideoMemory() {
+    GLint free[4]{};while(glGetError()!=GL_NO_ERROR) {}
+    glGetIntegerv(0x9049,free); // NVIDIA, KiB
+    if(glGetError()!=GL_NO_ERROR || free[0]<=0) {free[0]=0;glGetIntegerv(0x87FC,free);if(glGetError()!=GL_NO_ERROR)free[0]=0;} // AMD
+    return size_t(std::max(free[0],0))*1024;
+}
+// Sixteen-fold anisotropic filtering of the bound texture, where available.
+void anisotropic(float limit=16) {
+    GLfloat most=0;glGetFloatv(0x84FF,&most);
+    if(glGetError()==GL_NO_ERROR && most>1) glTexParameterf(GL_TEXTURE_2D,0x84FE,std::min(most,limit));
+}
 void texture(GLuint id,int slot) { gl_active_texture(0x84C0+slot); glBindTexture(GL_TEXTURE_2D,id); }
 // Replaces the lab's embedded-JPEG SkyTexture with CAst's equatorial Milky Way,
 // uploaded with the same sRGB decode, wrapping and mipmapped filtering.
@@ -144,11 +161,42 @@ public:
         glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,0x812F);
         glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR_MIPMAP_LINEAR);
+        anisotropic();
         generate(GL_TEXTURE_2D);
         width_=width;height_=height;
         skyCreditDetail="CAst Milky Way texture | "+std::to_string(width)+"x"+std::to_string(height);
     }
     GLuint get() const {return texture_;}
+};
+// CAst: fine structure of the Milky Way, one channel, built in Python from Sky Atlas's tiles.
+class SkyDetail {
+    GLuint texture_=0; int width_=0;
+public:
+    SkyDetail()=default;
+    SkyDetail(SkyDetail const&)=delete;
+    SkyDetail& operator=(SkyDetail const&)=delete;
+    ~SkyDetail() { if(texture_) glDeleteTextures(1,&texture_); }
+    bool ready() const {return texture_!=0;}
+    float width() const {return static_cast<float>(width_);}
+    GLuint get() const {return texture_;}
+    // False if it does not fit this GPU comfortably; a smaller one may.
+    bool set(unsigned char const* values,int width,int height) {
+        GLint limit=0;glGetIntegerv(GL_MAX_TEXTURE_SIZE,&limit);
+        size_t bytes=size_t(width)*height*4/3,free=freeVideoMemory();
+        if(width>limit || height>limit || (free>0 && bytes>free/4)) return false;
+        while(glGetError()!=GL_NO_ERROR) {}
+        if(!texture_) glGenTextures(1,&texture_);
+        gl_active_texture(0x84C0+10);glBindTexture(GL_TEXTURE_2D,texture_);
+        glPixelStorei(GL_UNPACK_ALIGNMENT,1);
+        glTexImage2D(GL_TEXTURE_2D,0,0x8229,width,height,0,GL_RED,GL_UNSIGNED_BYTE,values); // R8
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_REPEAT);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,0x812F);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR_MIPMAP_LINEAR);
+        anisotropic();
+        reinterpret_cast<void(APIENTRY*)(GLenum)>(glfwGetProcAddress("glGenerateMipmap"))(GL_TEXTURE_2D);
+        gl_active_texture(0x84C0);
+        if(glGetError()!=GL_NO_ERROR) {glDeleteTextures(1,&texture_);texture_=0;return false;}
+        width_=width;return true;
+    }
 };
 // Real catalog stars bucketed on an equal-angle cube map (built in Python).
 // cells: RG32F (offset, count) per cell, 6*grid by grid texels. stars: RGBA32F
@@ -194,23 +242,88 @@ public:
     }
     void bind() const { for(int i=0;i<3;++i) texture(textures_[i],6+i); gl_active_texture(0x84C0); }
 };
+// CAst: a tiling noise for the fine gas streaks: six octaves of gradient noise, bent by
+// their own low octaves so that it has curls and wisps rather than even speckle.
+class GasNoise {
+    static constexpr int size=1024;
+    GLuint texture_=0;
+    static float gradient(float x,float y,int period,unsigned seed) {
+        float fx=std::floor(x),fy=std::floor(y);int ix=int(fx),iy=int(fy);x-=fx;y-=fy;
+        auto corner=[&](int cx,int cy) {
+            unsigned h=unsigned(((ix+cx)%period+period)%period)*374761393u+unsigned(((iy+cy)%period+period)%period)*668265263u+seed*2246822519u;
+            h=(h^(h>>13))*1274126177u;h^=h>>16;
+            float angle=float(h&65535u)*(2*pi/65536);
+            return std::cos(angle)*(x-cx)+std::sin(angle)*(y-cy);
+        };
+        auto ease=[](float t) {return t*t*t*(t*(t*6-15)+10);};
+        float u=ease(x),v=ease(y),a=corner(0,0),b=corner(1,0),c=corner(0,1),d=corner(1,1);
+        return (a+(b-a)*u)*(1-v)+(c+(d-c)*u)*v;
+    }
+public:
+    GasNoise()=default;GasNoise(GasNoise const&)=delete;GasNoise& operator=(GasNoise const&)=delete;
+    ~GasNoise() {if(texture_) glDeleteTextures(1,&texture_);}
+    GLuint get() {
+        if(texture_) return texture_;
+        std::vector<float> values(size*size);
+        auto rows=[&](int from,int to) {
+            for(int j=from;j<to;++j) for(int i=0;i<size;++i) {
+                float x=float(i)/size,y=float(j)/size;
+                float bx=.05f*gradient(x*4,y*4,4,11)+.02f*gradient(x*9,y*9,9,12),by=.05f*gradient(x*4,y*4,4,13)+.02f*gradient(x*9,y*9,9,14);
+                float sum=0,amplitude=1;int period=5;
+                for(int octave=0;octave<6;++octave) {sum+=amplitude*gradient((x+bx)*period,(y+by)*period,period,unsigned(octave));amplitude*=.62f;period*=2;}
+                values[size_t(j)*size+i]=sum;
+            }
+        };
+        std::vector<std::thread> workers;
+        for(int k=0;k<4;++k) workers.emplace_back(rows,k*size/4,(k+1)*size/4);
+        for(auto& worker:workers) worker.join();
+        double mean=0,square=0;for(float v:values) {mean+=v;square+=double(v)*v;}
+        mean/=values.size();double spread=std::sqrt(square/values.size()-mean*mean);
+        std::vector<unsigned short> texels(values.size()*2); // Standard deviation .14 around .5, and its square.
+        for(size_t i=0;i<values.size();++i) {
+            double v=std::clamp(.5+.14*(values[i]-mean)/spread,0.,1.);
+            texels[2*i]=static_cast<unsigned short>(v*65535+.5);texels[2*i+1]=static_cast<unsigned short>(v*v*65535+.5);
+        }
+        glGenTextures(1,&texture_);gl_active_texture(0x84C0);glBindTexture(GL_TEXTURE_2D,texture_);glPixelStorei(GL_UNPACK_ALIGNMENT,1);
+        glTexImage2D(GL_TEXTURE_2D,0,0x822C,size,size,0,0x8227,0x1403,texels.data()); // RG16, unsigned short
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_REPEAT);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR_MIPMAP_LINEAR);
+        anisotropic(8);
+        reinterpret_cast<void(APIENTRY*)(GLenum)>(glfwGetProcAddress("glGenerateMipmap"))(GL_TEXTURE_2D);
+        return texture_;
+    }
+};
+#include "path_renderer.hpp"
 struct Renderer {
     GLuint ray=program(blackhole_view::rayFragment.c_str()),ring=program(blackhole_view::ringFragment.c_str(),blackhole_view::ringVertex.c_str()),glowDown=program(blackhole_view::glowDownFragment),glowUp=program(blackhole_view::glowUpFragment),
         streak=program(blackhole_view::streakFragment),post=program(blackhole_view::postFragment),vao=0;
     static constexpr int glowLevels=9;
     Target scene,glow[glowLevels],streakA,streakB;
     CastSky sky;
+    SkyDetail skyDetail;
+    GasNoise gasNoise;
     StarCatalog stars;
     std::unique_ptr<blackhole_view::FlowTexture> flow;
+    std::unique_ptr<PathRenderer> paths;
+    // Frames of at least this many pixels failed in the fast renderer (0: it cannot
+    // run here) and stay with the ray marcher.
+    double pathsFailedAt=1e18;
+    std::string pathsError;
+    float fastActive=0,fastMemory=0; // Reported: drew the last frame, MiB in use.
     double lastFlowTime=-1;
+    bool solverFellBack=false;int gridUsed=128;
     bool flowReady(double time) const {return flow && flow->ready(time);}
     void prepareFlow(Settings const& s,double time,bool synchronous) {
         if(!s.fluid || !s.disk) return;
         blackhole::FlowConfig config;
-        config.radial=s.flowGrid;config.azimuthal=s.flowGrid*2;config.spin=s.metric==1?s.spin:0;
+        // CAst: where the GPU solver is unavailable, the finest grid would take minutes.
+        if(solverFellBack && s.flowBackend!=0) solverFellBack=false;
+        gridUsed=solverFellBack?std::min(s.flowGrid,128):s.flowGrid;
+        config.radial=gridUsed;config.azimuthal=gridUsed*2;config.spin=s.metric==1?s.spin:0;
         config.inner=blackhole::kerrIsco(config.spin);config.outer=s.outer;config.alpha=std::min<double>(s.viscosity,.3);config.stirring=s.stirring;
         if(!flow) flow=std::make_unique<blackhole_view::FlowTexture>();
         flow->update(config,time,synchronous,time<lastFlowTime,s.flowBackend);lastFlowTime=time;
+        if(s.flowBackend==0 && !flow->usingGpu()) solverFellBack=true;
     }
     Renderer() { gl_gen_vertex_arrays(1,&vao); }
     ~Renderer() { gl_delete_vertex_arrays(1,&vao); gl_delete_program(ray); gl_delete_program(ring); gl_delete_program(glowDown); gl_delete_program(glowUp); gl_delete_program(streak); gl_delete_program(post); }
@@ -239,11 +352,17 @@ struct Renderer {
         uniform(p,"radialProfile",4);uniform(p,"fluidHistory",2);uniform(p,"tracerHistory",3);
         uniform(p,"detailContrast",s.detailContrast);uniform(p,"dopplerStrength",s.doppler);
         uniform(p,"outerFade",s.outerFade);
+        bool fine=s.gasDetail>0 && s.fluid && s.volume && !s.physical && s.flowView==0;
+        uniform(p,"gasNoise",0);uniform(p,"gasDetail",fine?s.gasDetail:0.f);
+        if(fine) texture(gasNoise.get(),0);
         bool useSky=s.milkyWay && s.background==0 && diagnostic==0 && sky.ready();
         uniform(p,"milkyWayTexture",5);uniform(p,"milkyWayEnabled",useSky?1:0);
         if(useSky) { gl_active_texture(0x84C5); texture(sky.get(),5); }
         uniform(p,"skyBrightness",s.skyBrightness);uniform(p,"skyRotation",s.skyRotation*pi/180);
         uniform(p,"skyWidth",sky.width());
+        bool detailed=useSky && skyDetail.ready() && s.skyDetail>0;
+        uniform(p,"skyDetailTexture",10);uniform(p,"skyDetail",detailed?s.skyDetail:0.f);uniform(p,"skyDetailWidth",std::max(1.f,skyDetail.width()));
+        if(detailed) {texture(skyDetail.get(),10);gl_active_texture(0x84C0);}
         uniform(p,"skyContrast",s.skyContrast);uniform(p,"skySaturation",s.skySaturation);
         uniform(p,"skyBlackPoint",s.skyBlackPoint);uniform(p,"skyWarmth",s.skyWarmth);
         uniform(p,"starsEnabled",s.stars?1:0);uniform(p,"starBrightness",s.starBrightness);
@@ -261,7 +380,7 @@ struct Renderer {
         uniform(p,"particleSizeVariety",s.particleSizeVariety);uniform(p,"particleLifetime",s.particleLifetime);
         uniform(p,"particleWhiteness",s.particleWhiteness);
         uniform(p,"volumeModel",s.volume && (!s.fluid || flowReady(time))?1:0);uniform(p,"diskThickness",s.thickness);
-        uniform(p,"diskOpacity",s.opacity);uniform(p,"flowRadialCells",static_cast<float>(s.flowGrid));
+        uniform(p,"diskOpacity",s.opacity);uniform(p,"flowRadialCells",static_cast<float>(gridUsed));
         if(flow && s.fluid) flow->bind(p,s.flowView,time);
     }
     // CAst: halve the bright scene into glow[0..last], then sum it back into glow[0].
@@ -313,14 +432,31 @@ struct Renderer {
         glDisable(GL_BLEND);
         return last;
     }
-    void draw(Settings const& s,double time,int width,int height,int x=0,int diagnostic=0,GLuint output=0) {
+    void draw(Settings const& s,double time,int width,int height,int x=0,int diagnostic=0,GLuint output=0,bool exact=false) {
         int w=std::max(1,static_cast<int>(width*s.scale)),h=std::max(1,static_cast<int>(height*s.scale));
         gl_active_texture(0x84C0); scene.resize(w,h);
         glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST); gl_bind_vertex_array(vao);
-        scene.bind(); gl_use_program(ray);
-        setTraceUniforms(ray,s,time,w,h,diagnostic);
-        glDrawArrays(GL_TRIANGLES,0,3);
-        if(diagnostic==0) {
+        bool reusePaths=PathRenderer::handles(s,diagnostic) && double(w)*h<pathsFailedAt;
+        if(!s.fastPaths) {paths.reset();pathsFailedAt=1e18;} // Switching it back on tries again.
+        if(reusePaths) try {
+            if(!paths) {pathsFailedAt=0;paths=std::make_unique<PathRenderer>();pathsFailedAt=1e18;}
+            paths->draw(s,w,h,exact,scene,{sky.width(),float(stars.count()),skyDetail.width(),s.skyDetail},[&](GLuint p,Settings const& settings) {setTraceUniforms(p,settings,time,w,h,0);});
+            if(s.pathFail || glGetError()!=GL_NO_ERROR) throw std::runtime_error("Fast renderer: OpenGL error.");
+            scene.bind();
+        } catch(std::exception const& e) {
+            // Draw this frame, and any as large, the slower way.
+            pathsError=e.what();paths.reset();reusePaths=false;
+            if(pathsFailedAt>0) pathsFailedAt=double(w)*h;
+            while(glGetError()!=GL_NO_ERROR) {}
+            glColorMask(1,1,1,1);glDisable(GL_BLEND);
+        }
+        if(!reusePaths) {
+            scene.bind(); gl_use_program(ray);
+            setTraceUniforms(ray,s,time,w,h,diagnostic);
+            glDrawArrays(GL_TRIANGLES,0,3);
+        }
+        fastActive=reusePaths?1.f:0.f;fastMemory=paths?paths->bytes()/1048576.f:0.f;
+        if(diagnostic==0 && s.ringPass && !reusePaths) {
             gl_use_program(ring);setTraceUniforms(ring,s,time,w,h,diagnostic);
             // CAst: 3 pixels either side, up to 8 samples, costs about 3 ms at 1600x900.
             constexpr float ringReach=3;constexpr int ringSamples=8;
@@ -364,11 +500,11 @@ void metadata(std::string const& path,Settings const& s,double time,std::string 
         <<"Distance_rg="<<s.distance<<" Inclination_deg="<<s.inclination<<" Yaw_deg="<<s.yaw<<" Vertical_FOV_deg="<<s.fov<<"\n"
         <<"Pan_deg="<<s.pan<<" Tilt_deg="<<s.tilt<<" Roll_deg="<<s.roll<<" CameraSmoothing_seconds="<<s.cameraSmoothing<<"\n"
         <<"Temperature_K="<<s.temperature<<" Exposure="<<s.exposure<<" Bloom="<<s.bloom<<" LensStreak="<<s.streak<<"\n"
-        <<"Quality="<<s.quality<<" Samples="<<s.samples<<" Scale="<<s.scale<<" Background="<<s.background<<" Disk="<<s.disk<<" Delays="<<s.delays<<"\n";
+        <<"Quality="<<s.quality<<" Samples="<<s.samples<<" Scale="<<s.scale<<" Background="<<s.background<<" Disk="<<s.disk<<" Delays="<<s.delays<<" FastRenderer="<<s.fastPaths<<"\n";
     out<<"DiskModel="<<(s.fluid?"effective-potential fluid":"procedural reference")<<" Grid="<<s.flowGrid<<"x"<<s.flowGrid*2
         <<" Backend="<<backend<<" BackendRequested="<<s.flowBackend<<" Alpha="<<s.viscosity<<" Stirring="<<s.stirring<<" FlowView="<<s.flowView<<" History=512tg at 4tg spacing; seed=7\n";
     out<<"MilkyWay="<<(s.milkyWay && s.background==0)<<" SkyBrightness="<<s.skyBrightness<<" SkyRotation_deg="<<s.skyRotation
-        <<" SkyContrast="<<s.skyContrast<<" SkySaturation="<<s.skySaturation<<" SkyBlackLevel="<<s.skyBlackPoint<<" SkyWarmth="<<s.skyWarmth
+        <<" SkyContrast="<<s.skyContrast<<" SkySaturation="<<s.skySaturation<<" SkyBlackLevel="<<s.skyBlackPoint<<" SkyWarmth="<<s.skyWarmth<<" SkyDetail="<<s.skyDetail
         <<" StarOverlay="<<s.stars<<" StarBrightness="<<s.starBrightness<<" StarDensity="<<s.starDensity<<" StarSize="<<s.starSize
         <<" StarColor="<<s.starColor<<" StarFollowMilkyWay="<<s.starFollow
         <<" StarCatalog="<<(s.starCatalog && !starCatalogNote.empty())<<" StarMagnitudeLimit="<<s.starMagnitudeLimit<<"\n"
@@ -383,7 +519,7 @@ void metadata(std::string const& path,Settings const& s,double time,std::string 
         <<"Earth's sky in the galactic orientation of the lab's original panorama, not the sky around this black hole.\n"
         <<"Sky adapted by rotation, brightness, filtering, tone mapping and gravitational lensing.\n";
     out<<"Volume="<<(s.fluid && s.volume)<<" Thickness_H_over_r="<<s.thickness<<" Grey_opacity="<<s.opacity
-        <<" DetailContrast="<<s.detailContrast<<" OuterFade="<<s.outerFade<<" HeightTaper=sqrt-envelope ParticleModel=flaring-glints HistoryInterpolation=velocity-reconstructed\nVertical structure is reconstructed from 2D gas; not evolved in 3D.\n";
+        <<" DetailContrast="<<s.detailContrast<<" FineStreaks="<<(s.physical?0.f:s.gasDetail)<<" OuterFade="<<s.outerFade<<" HeightTaper=sqrt-envelope ParticleModel=flaring-glints HistoryInterpolation=velocity-reconstructed\nVertical structure is reconstructed from 2D gas; not evolved in 3D.\n";
 }
 // Sky credit badge, rendered by CAst's UI at the requested size and alpha
 // blended into exported frames where the lab drew its ImGui credit.
@@ -479,7 +615,7 @@ struct MovieControls {
         if(scene.fluid && scene.disk && !renderer.flowReady(time)) {status="Preparing gas for frame "+std::to_string(submitted+1);return;}
         Settings frame=scene;applyCamera(frame,blackhole_view::cameraAt(cameraPose(scene),shot,total>1?double(submitted)/(total-1):0,cameraMinimum(scene)));
         gl_active_texture(0x84C0);output.resize(width,height);
-        renderer.draw(frame,time,width,height,0,0,output.fbo);
+        renderer.draw(frame,time,width,height,0,0,output.fbo,true);
         auto pixels=readPixels(0,width,height,true);
         if(scene.milkyWay && scene.background==0) credit.composite(pixels,width,height);
         if(writer->submit(pixels)) {++submitted;hasFrame=true;}
@@ -586,19 +722,23 @@ Value field(Session& session,std::string const& name) {
     CAST_FLOAT(scale) CAST_FLOAT(orbitSpeed) CAST_FLOAT(uiScale) CAST_FLOAT(spin) CAST_INT(metric)
     CAST_INT(quality) CAST_INT(samples) CAST_INT(background) CAST_BOOL(fluid) CAST_BOOL(volume)
     CAST_FLOAT(thickness) CAST_FLOAT(opacity) CAST_INT(flowGrid) CAST_INT(flowView) CAST_INT(flowBackend)
-    CAST_FLOAT(viscosity) CAST_FLOAT(stirring) CAST_FLOAT(detailContrast) CAST_FLOAT(doppler) CAST_FLOAT(outerFade)
+    CAST_FLOAT(viscosity) CAST_FLOAT(stirring) CAST_FLOAT(detailContrast) CAST_FLOAT(doppler) CAST_FLOAT(gasDetail) CAST_FLOAT(outerFade)
     CAST_BOOL(milkyWay) CAST_BOOL(cinematicGrade) CAST_BOOL(particles)
     CAST_FLOAT(skyBrightness) CAST_FLOAT(skyRotation) CAST_FLOAT(particleStrength) CAST_FLOAT(spaceBlend)
     CAST_FLOAT(particleBrightness) CAST_FLOAT(particleSize) CAST_FLOAT(particleSizeVariety)
     CAST_FLOAT(particleLifetime) CAST_FLOAT(particleWhiteness)
-    CAST_FLOAT(skyContrast) CAST_FLOAT(skySaturation) CAST_FLOAT(skyBlackPoint) CAST_FLOAT(skyWarmth)
+    CAST_FLOAT(skyContrast) CAST_FLOAT(skySaturation) CAST_FLOAT(skyBlackPoint) CAST_FLOAT(skyWarmth) CAST_FLOAT(skyDetail)
     CAST_BOOL(stars) CAST_FLOAT(starBrightness) CAST_FLOAT(starDensity) CAST_FLOAT(starSize)
     CAST_FLOAT(starColor) CAST_FLOAT(starFollow)
     CAST_BOOL(starCatalog) CAST_FLOAT(starMagnitudeLimit)
     CAST_BOOL(physical) CAST_BOOL(disk) CAST_BOOL(delays) CAST_BOOL(play) CAST_BOOL(orbit)
+    CAST_BOOL(fastPaths) CAST_BOOL(ringPass) CAST_BOOL(pathRefine) CAST_BOOL(pathFail) CAST_INT(pathSteps) CAST_INT(pathSpacing)
+    CAST_FLOAT(pathMemory) CAST_FLOAT(pathTolerance) CAST_FLOAT(pathQuickStep) CAST_FLOAT(pathStepSpan)
 #undef CAST_FLOAT
 #undef CAST_INT
 #undef CAST_BOOL
+    if(name=="fastActive") return {&session.renderer.fastActive,0};
+    if(name=="fastMemory") return {&session.renderer.fastMemory,0};
     auto& m=session.movie;auto& p=m.path;
     if(name=="movie.shot") return {&p.shot,3};
     if(name=="movie.sweep") return {&p.sweep,0};
@@ -668,6 +808,12 @@ CAST_API void bh_destroy(void* handle) {
 
 CAST_API int bh_set_sky(void* handle,unsigned char const* rgb,int width,int height) {
     return guarded([&] {static_cast<Session*>(handle)->renderer.sky.set(rgb,width,height);return 1;});
+}
+
+// Requires the GL context. 0 without an error: too large for this GPU.
+CAST_API int bh_set_sky_detail(void* handle,unsigned char const* values,int width,int height) {
+    lastError.clear();
+    return guarded([&] {return static_cast<Session*>(handle)->renderer.skyDetail.set(values,width,height)?1:0;});
 }
 
 // Requires the GL context. count<=0 removes the catalog.
@@ -876,7 +1022,7 @@ CAST_API int bh_save_png(void* handle,char const* path,int w,int h) {
         auto& renderer=session->renderer;auto const& displayed=session->displayed;
         Target target;
         gl_active_texture(0x84C0);target.resize(w,h);
-        renderer.draw(displayed,session->time,w,h,0,0,target.fbo);
+        renderer.draw(displayed,session->time,w,h,0,0,target.fbo,true);
         auto pixels=readPixels(0,w,h,true);
         if(displayed.milkyWay && displayed.background==0) session->viewCredit.composite(pixels,w,h);
         std::string error;

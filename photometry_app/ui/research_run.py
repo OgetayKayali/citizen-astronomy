@@ -10,7 +10,7 @@ from PySide6.QtCore import QDir, QLockFile, QObject, QTimer, Signal
 
 from photometry_app.core.research_cpu import available_cpus
 from photometry_app.core.research_storage import StorageLimits
-from photometry_app.ui.research_language import local_result, log_step, observations
+from photometry_app.ui.research_language import local_result, log_step, observations, stage_text
 from photometry_app.ui.research_job import (
     EB_ENGINE, ENGINE, LocalJob, NEA_ENGINE, SOLAR_ENGINE, SUPPORTED_ENGINES, TESS_ENGINE,
     expand_manifest, protocol, resources_ready, solar_protocol,
@@ -18,7 +18,26 @@ from photometry_app.ui.research_job import (
 
 CLEANUP_PENDING = "Cleanup pending. Check Worker → Advanced → Clear temporary files before starting again."
 POLL_SECONDS = 30
+RETRY_ARCHIVE_SECONDS = 60
+SKIP_RETRY_SECONDS = 15
+STALL_DOWNLOAD_SECONDS = 300
+STALL_COMPUTE_SECONDS = 600
+MAX_TRANSIENT_ARCHIVE_RETRIES = 3
 CAUGHT_UP = "No new batches for this computer"
+
+
+def _is_transient_archive_error(message: str) -> bool:
+    return message.startswith((
+        "The connection to the archive failed.",
+        "The archive request timed out.",
+    ))
+
+
+def _stall_limit(stage: str) -> int:
+    low = (stage or "").lower()
+    if any(k in low for k in ("download", "starting", "preparing", "reading tess cube metadata")):
+        return STALL_DOWNLOAD_SECONDS
+    return STALL_COMPUTE_SECONDS
 
 
 def seconds_left(iso):
@@ -67,6 +86,11 @@ class WorkerRun(QObject):
         self._pause_start = None
         self._steps = set()
         self._pending_media = None
+        self._transient_failures = 0
+        self._retrying_release = False
+        self._retry_delay = RETRY_ARCHIVE_SECONDS
+        self._retry_stage = ""
+        self._last_progress = 0.0
         self.batch_started = 0
         self.last_batch = ""
         self.deadline = self.started = self.due = self.next_claim = 0
@@ -106,6 +130,7 @@ class WorkerRun(QObject):
     def _preview(self, payload):
         if not self.active or not isinstance(payload, dict):
             return
+        self._last_progress = monotonic()
         kind = payload.get("kind")
         if kind == "field":
             title = payload.get("title") or observations(self.batch)
@@ -202,13 +227,30 @@ class WorkerRun(QObject):
             return
         if action == "release":
             if data.get("released") is not True:
-                self._end(self.reason + " Release unconfirmed. Refresh before retrying.")
+                self._retrying_release = False
+                prefix = self.reason + " " if self.reason else ""
+                self._end(prefix + "Release unconfirmed. Refresh before retrying.")
+            elif self._retrying_release and not self.reason and not self.finish_after_batch:
+                self._retrying_release = False
+                self.lease = ""
+                self.batch = ""
+                self.due = 0
+                self.percent = 0
+                self._last_progress = 0.0
+                if not self._expired():
+                    delay = self._retry_delay or RETRY_ARCHIVE_SECONDS
+                    self.stage = self._retry_stage or f"Archive busy · retrying in {delay}s"
+                    self.next_claim = monotonic() + delay
+                    self.changed.emit()
             else:
-                self._end(self.reason + " Unfinished batch returned.")
+                self._retrying_release = False
+                prefix = (self.reason or "Session finished.") + " "
+                self._end(prefix + "Unfinished batch returned.")
         elif action == "submit":
             if data.get("verdict") not in ("pending", "accepted", "rejected"):
                 self._end("Submission unconfirmed. Check history before retrying.")
                 return
+            self._transient_failures = 0
             self.completed += 1
             verdict = {"pending": "awaiting review", "accepted": "report accepted",
                        "rejected": "report rejected"}[data["verdict"]]
@@ -271,10 +313,11 @@ class WorkerRun(QObject):
                 if hasattr(self.job, "preview"):
                     self.job.preview.connect(self._preview)
                 self.job.done.connect(self._submit)
-                self.job.failed.connect(self.stop)
+                self.job.failed.connect(self._job_failed)
                 if self.policy and hasattr(self.job, "set_policy"):
                     self.job.set_policy(self.policy)
                 self.stage = "Starting local analysis"
+                self._last_progress = monotonic()
                 self._log(f"Batch {self.completed + 1} · {observations(self.batch)}")
                 self.changed.emit()
                 self.job.start(data, self.cores, self._claim_folder, self._claim_storage)
@@ -320,6 +363,12 @@ class WorkerRun(QObject):
         if self.active and self.next_claim and not self.pausing and monotonic() >= self.next_claim:
             self._claim()
             return
+        if (self.active and not self.reason and self.job and not self.held
+                and not self.pausing and not self.pending and self._last_progress):
+            stalled = monotonic() - self._last_progress
+            if stalled >= _stall_limit(self.stage):
+                self._handle_stall(stalled)
+                return
         self.changed.emit()
 
     def _progress(self, stage, percent, held):
@@ -329,7 +378,10 @@ class WorkerRun(QObject):
         elif not held and self._pause_start is not None:
             self.paused_seconds += monotonic() - self._pause_start
             self._pause_start = None
+            self._last_progress = monotonic()
             self._log("Resumed")
+        elif not held:
+            self._last_progress = monotonic()
         message = log_step(stage)
         if not held and message not in self._steps:
             self._steps.add(message)
@@ -361,9 +413,68 @@ class WorkerRun(QObject):
             self.percent = 99
             self._send("submit", "Submitting results", id=self.lease, body={"report": report})
 
+    def _handle_stall(self, stalled_seconds):
+        mins = max(1, int(round(stalled_seconds / 60)))
+        step = stage_text(self.stage)
+        detail = f"Batch stalled for {mins} min at {self.percent}% ({step})."
+        self._last_progress = 0.0
+        cleanup_pending = False
+        if self.job:
+            self.job.stop()
+            cleanup_pending = bool(getattr(self.job, "cleanup_pending", False))
+            self.job = None
+        if cleanup_pending:
+            self.stop(detail + " " + CLEANUP_PENDING)
+            return
+        if (not self.finish_after_batch and self.lease
+                and self._transient_failures < MAX_TRANSIENT_ARCHIVE_RETRIES
+                and not self._expired()):
+            self._transient_failures += 1
+            self.pausing = self.held = self.checking_for_work = False
+            self._log(
+                f"Batch stalled for {mins} min ({step}) · skipping to a new batch "
+                f"({self._transient_failures}/{MAX_TRANSIENT_ARCHIVE_RETRIES})"
+            )
+            self._retrying_release = True
+            self._retry_delay = SKIP_RETRY_SECONDS
+            self._retry_stage = f"Skipped stalled batch · requesting a new batch in {SKIP_RETRY_SECONDS}s"
+            self._send("release", "Skipping stalled batch", id=self.lease)
+            return
+        self.stop(detail)
+
+    def _job_failed(self, message):
+        if not self.active:
+            return
+        self._last_progress = 0.0
+        cleanup_pending = bool(self.job and getattr(self.job, "cleanup_pending", False))
+        if (not self.reason and not self.finish_after_batch and not cleanup_pending
+                and self.lease and _is_transient_archive_error(message)
+                and self._transient_failures < MAX_TRANSIENT_ARCHIVE_RETRIES):
+            self._transient_failures += 1
+            if self.job:
+                self.job.stop()
+                cleanup_pending = getattr(self.job, "cleanup_pending", False)
+                self.job = None
+            if not cleanup_pending and not self._expired():
+                self.pausing = self.held = self.checking_for_work = False
+                self._log(message)
+                self._log(
+                    f"Archive temporarily unreachable · skipping to a new batch in "
+                    f"{RETRY_ARCHIVE_SECONDS}s ({self._transient_failures}/{MAX_TRANSIENT_ARCHIVE_RETRIES})"
+                )
+                self._retrying_release = True
+                self._retry_delay = RETRY_ARCHIVE_SECONDS
+                self._retry_stage = f"Archive busy · trying a new batch in {RETRY_ARCHIVE_SECONDS}s"
+                self._send("release", "Returning unfinished batch", id=self.lease)
+                return
+            if cleanup_pending:
+                message += " " + CLEANUP_PENDING
+        self.stop(message)
+
     def stop(self, reason="Stopped."):
         if not self.active:
             return
+        self._retrying_release = False
         self.reason = reason
         self.pausing = self.held = self.checking_for_work = False
         if self.job:
@@ -385,6 +496,7 @@ class WorkerRun(QObject):
         self._unlock()
         self.active = False
         self.finish_after_batch = False
+        self._retrying_release = False
         self._log(message)
         self.checking_for_work = False
         self.lease = self.pending = ""

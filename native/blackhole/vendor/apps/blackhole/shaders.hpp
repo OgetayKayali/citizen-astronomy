@@ -95,6 +95,33 @@ vec3 gradeSky(vec3 c) {
 vec3 skyDirection;
 vec2 skyPanorama;
 float skyWeight;
+float skyHit; // 1 where the ray reached the panorama, whatever it passed through.
+// CAst: fine structure of the Milky Way, stored as its brightness relative to the
+// smooth panorama (0.5: the same). See blackhole_sky.py.
+uniform sampler2D skyDetailTexture;
+uniform float skyDetail,skyDetailWidth; // Strength, 0 while it is not loaded.
+bool deferPanorama=false; // Set where screen derivatives filter it after the trace.
+vec3 finishPanorama(vec3 c,float detail) {
+    if(skyDetail>0.0) c*=pow(max(detail*2.0,.05),2.2*skyDetail);
+    return gradeSky(c)*skyBrightness;
+}
+vec3 panoramaLod(vec2 p,float lod) {
+    float detail=skyDetail>0.0?textureLod(skyDetailTexture,p,lod+log2(skyDetailWidth/skyWidth)).r:.5;
+    return finishPanorama(textureLod(milkyWayTexture,p,max(lod,0.0)).rgb,detail);
+}
+// Filtered along the pixel's own footprint on the sky, so lensed regions stay sharp
+// across the direction they are stretched in.
+vec3 panoramaGrad(vec2 p,vec2 dx,vec2 dy) {
+    dx.x-=round(dx.x);dy.x-=round(dy.x); // The seam at the panorama's edge.
+    float detail=skyDetail>0.0?textureGrad(skyDetailTexture,p,dx,dy).r:.5;
+    return finishPanorama(textureGrad(milkyWayTexture,p,dx,dy).rgb,detail);
+}
+float skyLod(vec3 d) {
+    // Broaden the footprint where strong bending stretches the sky.
+    float bend=acos(clamp(dot(d,-outward),-1.0,1.0));
+    return log2(skyWidth*fov/(2.0*PI*resolution.y))+2.5*smoothstep(.1,1.0,bend);
+}
+float skyReached; // The same for every background; skyWeight is set by the panorama only.
 vec3 sky(vec3 d) {
     if(backgroundMode==2) return vec3(0);
     if(backgroundMode==1) {
@@ -108,7 +135,7 @@ vec3 sky(vec3 d) {
     if(milkyWayEnabled!=0) {
         // Rotate an actual all-sky panorama in world space, then sample using
         // the escaped ray direction: the same gravitational lens as the disk.
-        float bend=acos(clamp(dot(d,-outward),-1.0,1.0));
+        float lod=skyLod(d);
         float c=cos(skyRotation),s=sin(skyRotation);
         d=vec3(c*d.x+s*d.z,d.y,-s*d.x+c*d.z);
         d=vec3(d.x,.906307*d.y+.422618*d.z,-.422618*d.y+.906307*d.z);
@@ -119,13 +146,9 @@ vec3 sky(vec3 d) {
                     -.8734370902*g.x-.4448296300*g.y-.1980763734*g.z,
                     -.4838350155*g.x+.7469822445*g.y+.4559837762*g.z);
         vec2 p=vec2(fract(.5-atan(e.y,e.x)/(2.0*PI)),.5-asin(clamp(e.z,-1.0,1.0))/PI);
+        skyDirection=starCatalog!=0?e:d;skyPanorama=p;skyWeight=skyHit=1.0;
         // Explicit LOD avoids undefined derivatives inside divergent ray loops.
-        float lod=max(0.0,log2(skyWidth*fov/(2.0*PI*resolution.y)));
-        // Broaden the footprint where strong bending stretches individual stars.
-        // This conservative artistic filter keeps the panorama from aliasing into rings.
-        lod+=2.5*smoothstep(.1,1.0,bend);
-        skyDirection=starCatalog!=0?e:d;skyPanorama=p;skyWeight=1.0;
-        return gradeSky(textureLod(milkyWayTexture,p,lod).rgb)*skyBrightness;
+        return deferPanorama?vec3(0):panoramaLod(p,lod);
     }
     // Procedural finite-sized stars on a cube sky; not a calibrated catalog.
     vec3 ad=abs(d); vec2 p; float face;
@@ -442,14 +465,14 @@ vec3 traceSchwarzschild(vec2 pixel) {
 )GLSL" + kerrCode + R"GLSL(
 vec3 traceRay(vec2 pixel) {
     observerEnergy=cameraLapse;
-    skyWeight=0.0;skyDirection=vec3(0);
+    skyWeight=skyReached=skyHit=0.0;skyDirection=vec3(0);
     return metric==0?traceSchwarzschild(pixel):traceKerrRay(pixel);
 }
 // CAst: alpha marks the shadow (no sky and no gas), where the post pass holds
 // back the glow so the hole stays black inside its bright ring.
 float shadowMask(vec3 light) {
     float gas=max(max(light.r,light.g),light.b);
-    return skyWeight>0.0?0.0:1.0-smoothstep(0.0,.015,gas);
+    return skyReached>0.0?0.0:1.0-smoothstep(0.0,.015,gas);
 }
 )GLSL";
 // CAst: the photon ring is redrawn over the traced scene by its own program, since
@@ -648,10 +671,17 @@ void main() {
         color=vec4(light+transmission*vec3(.2,.6,.4),1);return;
     }
     vec3 result;
+    deferPanorama=milkyWayEnabled!=0 && samples!=4;
     if(samples==4) {
         result=(traceRay(p+vec2(-.25,-.25))+traceRay(p+vec2(.25,-.25))
             +traceRay(p+vec2(-.25,.25))+traceRay(p+vec2(.25,.25)))*.25;
     } else result=traceRay(p);
+    if(deferPanorama) {
+        vec2 dx=dFdx(skyPanorama),dy=dFdy(skyPanorama);
+        bool whole=fwidth(skyHit)==0.0; // All four pixels of the quad saw the sky.
+        if(skyHit>0.0) result+=skyWeight*(whole?panoramaGrad(skyPanorama,dx,dy)
+            :panoramaLod(skyPanorama,log2(skyWidth*fov/(2.0*PI*resolution.y))+1.5));
+    }
     if(starsEnabled!=0) {
         // Derivatives stay in uniform control flow. Skip quads that straddle
         // the shadow, the disk or the sky edge, where they are meaningless.

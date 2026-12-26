@@ -1343,3 +1343,93 @@ sys.exit(panel_job.run(sys.stdin, sys.stdout))
                 self.assertTrue(done.wait(5000))
                 self.assertEqual(done.at(0)[0], REPORT)
                 self.assertFalse(scratch.exists())
+
+    def test_transient_archive_connection_error_retries_then_stops_after_limit(self):
+        conn_err = research_job.worker_error(
+            {"error": "ConnectionError", "location": "batch_compute:221"},
+            ("Downloading image 1 of 11", 4),
+            "sol_soho_c2_20250503_0307_w01",
+        )
+        # Three consecutive transient download failures release and schedule a retry without ending the session.
+        job = self.launch()
+        for attempt in range(1, 4):
+            job.failed.emit(conn_err)
+            self.assertEqual(self.calls[-1][0], "release")
+            self.reply("release", dict(released=True))
+            self.assertTrue(self.run_state.active)
+            self.assertGreater(self.run_state.next_claim, 0)
+            self.assertIn(f"({attempt}/3)", self.worker.activity.log.toPlainText())
+            self.run_state.next_claim = -1
+            self.run_state.tick()
+            self.assertEqual(self.calls[-1][0], "claim")
+            self.reply("claim", self.lease)
+            job = self.run_state.job
+        # A successful submission resets the transient counter.
+        job.done.emit(REPORT)
+        self.reply("submit", dict(verdict="pending"))
+        self.assertEqual(self.run_state._transient_failures, 0)
+        self.reply("claim", self.lease)
+        job = self.run_state.job
+        # After 3 retries without a success, the 4th consecutive failure stops cleanly with the retained message.
+        for _ in range(3):
+            job.failed.emit(conn_err)
+            self.reply("release", dict(released=True))
+            self.run_state.next_claim = -1
+            self.run_state.tick()
+            self.reply("claim", self.lease)
+            job = self.run_state.job
+        job.failed.emit(conn_err)
+        self.reply("release", dict(released=True))
+        self.assertFalse(self.run_state.active)
+        self.assertIn("ConnectionError", self.worker.status.text())
+        self.assertIn("Unfinished batch returned", self.worker.status.text())
+
+    def test_stalled_batch_skips_to_new_batch_and_respects_pause(self):
+        from photometry_app.ui import research_run
+
+        job = self.launch()
+        run = self.run_state
+        # Download stall limit is 5 minutes; before that, ticking must not skip.
+        job.progress.emit("Downloading image 1 of 11", 4, False)
+        run._last_progress -= research_run.STALL_DOWNLOAD_SECONDS - 10
+        run.tick()
+        self.assertIs(run.job, job)
+        # While paused, even a long elapsed duration must never trigger a stall skip.
+        self.worker.pause.click()
+        self.assertTrue(run.held)
+        run._last_progress -= research_run.STALL_COMPUTE_SECONDS + 120
+        run.tick()
+        self.assertIs(run.job, job)
+        # Resuming resets the stall timer cleanly.
+        self.worker.pause.click()
+        self.assertFalse(run.held)
+        run.tick()
+        self.assertIs(run.job, job)
+        # Exceeding the download stall timeout kills the stuck job, releases, and claims a new batch.
+        job.progress.emit("Downloading image 2 of 11", 8, False)
+        run._last_progress -= research_run.STALL_DOWNLOAD_SECONDS + 5
+        run.tick()
+        self.assertTrue(job.stopped)
+        self.assertIsNone(run.job)
+        self.assertEqual(self.calls[-1][0], "release")
+        self.reply("release", dict(released=True))
+        self.assertTrue(run.active)
+        self.assertGreater(run.next_claim, 0)
+        self.assertIn("skipping to a new batch (1/3)", self.worker.activity.log.toPlainText())
+        run.next_claim = -1
+        run.tick()
+        self.assertEqual(self.calls[-1][0], "claim")
+        self.reply("claim", self.lease)
+        # Compute stage uses the longer 10-minute stall threshold.
+        job2 = run.job
+        job2.progress.emit("Running multi-velocity blind shift-and-stack", 68, False)
+        run._last_progress -= research_run.STALL_DOWNLOAD_SECONDS + 30
+        run.tick()
+        self.assertIs(run.job, job2)
+        run._last_progress -= research_run.STALL_COMPUTE_SECONDS
+        run.tick()
+        self.assertTrue(job2.stopped)
+        self.assertEqual(self.calls[-1][0], "release")
+        self.reply("release", dict(released=True))
+        self.assertTrue(run.active)
+        self.assertIn("(2/3)", self.worker.activity.log.toPlainText())

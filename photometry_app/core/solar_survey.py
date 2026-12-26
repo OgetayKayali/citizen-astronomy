@@ -33,15 +33,15 @@ SCIENCE_VERSION = 6
 
 
 def _robust_mad(values: np.ndarray) -> tuple[float, float]:
-    valid = values[np.isfinite(values)]
+    valid = np.asarray(values[np.isfinite(values)], dtype=np.float64)
     if valid.size < 16:
         return 0.0, 1.0
     med = float(np.median(valid))
     sig = float(np.median(np.abs(valid - med))) * 1.4826022
-    if not math.isfinite(sig) or sig <= 1e-9:
+    if not math.isfinite(sig) or sig <= 0.0:
         sig = float(np.std(valid))
-    if not math.isfinite(sig) or sig <= 1e-9:
-        sig = 1.0
+    if not math.isfinite(sig) or sig <= 0.0:
+        return med, 1.0
     return med, sig
 
 
@@ -64,19 +64,22 @@ def _local_noise_map(image: np.ndarray, block: int = 64) -> np.ndarray:
     """Smooth 2D local MAD scale map handling strong radial coronal photon-noise gradients."""
     h, w = image.shape
     global_med, global_sig = _robust_mad(image[::4, ::4])
+    if not math.isfinite(global_sig) or global_sig <= 0.0:
+        return np.ones((h, w), dtype=np.float32)
     bh = max(4, (h + block - 1) // block)
     bw = max(4, (w + block - 1) // block)
-    grid = np.full((bh, bw), np.nan, dtype=np.float32)
+    grid = np.full((bh, bw), np.nan, dtype=np.float64)
+    min_block_sig = max(1e-30, 1e-4 * global_sig)
     for j in range(bh):
         y0, y1 = j * block, min(h, (j + 1) * block)
         for i in range(bw):
             x0, x1 = i * block, min(w, (i + 1) * block)
             patch = image[y0:y1, x0:x1]
-            fin = patch[np.isfinite(patch)]
+            fin = np.asarray(patch[np.isfinite(patch)], dtype=np.float64)
             if fin.size >= 48:
                 med = float(np.median(fin))
                 sig = float(np.median(np.abs(fin - med))) * 1.4826022
-                if math.isfinite(sig) and sig > 1e-8:
+                if math.isfinite(sig) and sig > min_block_sig:
                     grid[j, i] = sig
     # Fill empty blocks with global robust scale and smooth slightly across blocks
     missing = ~np.isfinite(grid)
@@ -85,11 +88,11 @@ def _local_noise_map(image: np.ndarray, block: int = 64) -> np.ndarray:
     grid[missing] = global_sig
     grid = np.clip(grid, 0.2 * global_sig, 25.0 * global_sig)
     grid_s = gaussian_filter(grid, 0.9, mode="nearest")
-    yy = np.linspace(0.0, bh - 1.0, h, dtype=np.float32)
-    xx = np.linspace(0.0, bw - 1.0, w, dtype=np.float32)
+    yy = np.linspace(0.0, bh - 1.0, h, dtype=np.float64)
+    xx = np.linspace(0.0, bw - 1.0, w, dtype=np.float64)
     gy, gx = np.meshgrid(yy, xx, indexing="ij")
-    noise = map_coordinates(grid_s, (gy, gx), order=1, mode="nearest").astype(np.float32)
-    return np.maximum(noise, np.float32(1e-6))
+    noise = map_coordinates(grid_s, (gy, gx), order=1, mode="nearest")
+    return np.maximum(noise, max(1e-30, 0.05 * global_sig)).astype(np.float32)
 
 
 def _warp_between_wcs(src_image: np.ndarray, src_wcs, dst_wcs, shape: tuple[int, int], step: int = 32) -> np.ndarray:
@@ -290,9 +293,15 @@ def prepare_solar_cube(
                     star_vx += star_res_vx
                     star_vy += star_res_vy
 
+            min_sky_frames = max(3, int(math.ceil(0.45 * n)))
+            sky_ok = np.isfinite(sky_cube).sum(axis=0) >= min_sky_frames
+            if float(sky_ok.mean()) < 0.20:
+                # Spacecraft slewed/rolled across the sequence with little celestial overlap;
+                # never let 1-2 frames subtract themselves from the cube.
+                raise RuntimeError("Insufficient celestial overlap for star template")
             with warnings.catch_warnings(), np.errstate(all="ignore"):
                 warnings.filterwarnings("ignore", category=RuntimeWarning)
-                star_template = np.nanmedian(sky_cube, axis=0).astype(np.float32)
+                star_template = np.where(sky_ok, np.nanmedian(sky_cube, axis=0), np.nan).astype(np.float32)
             star_med, star_sig = _robust_mad(star_template[::4, ::4])
             # Mask bright star cores (> 4.5 sigma in celestial median) so double-interpolation
             # peak residuals from bright stars cannot crowd out faint moving comets/asteroids.
@@ -345,10 +354,10 @@ def prepare_solar_cube(
         fin = np.isfinite(frame)
         med_i, _ = _robust_mad(frame[::5, ::5])
         z = np.full((h, w), np.nan, dtype=np.float32)
-        z[fin] = (frame[fin] - np.float32(med_i)) / noise_map[fin]
+        z[fin] = ((frame[fin].astype(np.float64) - med_i) / np.maximum(noise_map[fin].astype(np.float64), 1e-30)).astype(np.float32)
         # Re-scale globally so median MAD is exactly 1.00
         _, z_sig = _robust_mad(z[::5, ::5])
-        if z_sig > 1e-6 and math.isfinite(z_sig):
+        if z_sig > 0.0 and math.isfinite(z_sig):
             z[fin] /= np.float32(z_sig)
         raw_z_cube[i] = np.where(fin, np.clip(z, np.float32(-100.0), np.float32(999.0)), np.nan)
         clean_cube[i] = np.where(fin, np.clip(z, np.float32(-3.5), np.float32(4.5)), np.nan)
@@ -945,15 +954,42 @@ def _search_pass(
         coarse_factor=cf,
     )
 
-    # Replace NaNs only? No: nea_tracking_v3 handles NaN masks natively, AND we also replace
-    # transient single-frame NaNs inside common valid region with 0.0 so 1 cosmic-ray/star-core
-    # masked pixel in 1 frame never invalidates a 12-frame trajectory!
+    # Replace transient single-frame NaNs inside common valid region with 0.0 so 1 cosmic-ray/star-core
+    # masked pixel in 1 frame never invalidates a 12-frame trajectory. Also filter out any dead/flat
+    # telemetry frames that lack measurable pixel dispersion before invoking the tracker.
+    def _usable_frame_indices(arr: np.ndarray) -> list[int]:
+        good_idx = []
+        for fi in range(arr.shape[0]):
+            sub = arr[fi, ::4, ::4]
+            fin = sub[np.isfinite(sub)]
+            if fin.size >= 64:
+                med = float(np.median(fin))
+                mad = float(np.median(np.abs(fin - med)))
+                if math.isfinite(mad) and mad > 0.0:
+                    good_idx.append(fi)
+        return good_idx
+
     common_ok = np.isfinite(search_cube).sum(axis=0) >= max(4, int(math.ceil(0.60 * n)))
-    track_cube = np.where(common_ok[None, :, :], np.nan_to_num(search_cube, nan=0.0), np.nan).astype(np.float32)
+    track_cube_all = np.where(common_ok[None, :, :], np.nan_to_num(search_cube, nan=0.0), np.nan).astype(np.float32)
+    usable_idx = _usable_frame_indices(track_cube_all)
+    if len(usable_idx) < 4:
+        return [], {
+            "backend": "cpu" if backend == "cpu" else backend,
+            "coarse_factor": cf,
+            "n_velocities": int(len(vel)),
+            "grid_hash": grid_hash,
+            "raw_seeds": 0,
+        }
+    if len(usable_idx) < n:
+        track_cube = track_cube_all[usable_idx]
+        search_times_s = times_s[usable_idx]
+    else:
+        track_cube = track_cube_all
+        search_times_s = times_s
 
     res = tracker.search(
         track_cube,
-        times_s,
+        search_times_s,
         vel,
         fwhm=fwhm_search,
         exposure_s=0.0,
@@ -990,20 +1026,26 @@ def _search_pass(
             sub_trials = 7500
             sub_thresh = 4.5
         else:
-            sub_cube_full = track_cube
+            sub_cube_full = track_cube_all
             sub_fwhm = fwhm_search
             sub_step = 1.2
             sub_trials = 6000
             sub_thresh = thresh
         for sl in (slice(0, half_n), slice(n - half_n, n)):
-            sub_t = times_s[sl]
+            sub_slice = sub_cube_full[sl]
+            sub_t_all = times_s[sl]
+            sub_good = _usable_frame_indices(sub_slice)
+            if len(sub_good) < 4:
+                continue
+            sub_slice = sub_slice[sub_good]
+            sub_t = sub_t_all[sub_good]
             sub_vel, _ = build_solar_velocity_grid(
                 sub_t, scale_as, spec,
                 star_vx_px_s=prep["star_vx_px_s"], star_vy_px_s=prep["star_vy_px_s"],
                 step_px=sub_step, max_trials=sub_trials, coarse_factor=sub_cf,
             )
             sub_res = tracker.search(
-                sub_cube_full[sl], sub_t, sub_vel,
+                sub_slice, sub_t, sub_vel,
                 fwhm=sub_fwhm, exposure_s=0.0, threshold=sub_thresh,
                 backend=res["backend"], max_candidates=max_seeds // 2,
                 min_sep_px=max(5.0, 10.0 / sub_cf), cap=3.5, gpu_pace=gpu_pace,
