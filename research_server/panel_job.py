@@ -78,14 +78,29 @@ def failure_event(exc):
     """Pass only a diagnosis and a code location, never URLs, paths or raw tracebacks."""
     code = "GpuUnavailable" if str(exc) == "GpuUnavailable" else type(exc).__name__
     event = {"error": code}
-    if code == "ArchiveResponseError":
+    if code in ("ArchiveResponseError", "ImageArchiveError"):
         event["http_status"] = exc.status
+        if getattr(exc, "retry_after", 0):
+            event["retry_after"] = exc.retry_after
     if isinstance(exc, ImportError) and exc.name and all(s.isidentifier() for s in exc.name.split(".")):
         event["module"] = exc.name[:80]
     if str(exc) in ("Insufficient usable TESS cadences in tile",
                     "Insufficient usable TESS cadences in follow-up cutout",
                     "Follow-up target star could not be measured cleanly"):
         event["error"] = "InsufficientTessData"
+    if isinstance(exc, ValueError) and str(exc) in (
+        "Oversize product", "Oversize DECam product", "Unexpected DECam exposure",
+        "Image time disagrees with metadata", "Unexpected DECam exposure metadata",
+        "DECam exposure midpoint or duration mismatch", "Invalid DECam detector pixels or scale",
+        "DECam WCS round-trip failed", "DECam FWHM unavailable or invalid",
+        "ZTF exposure metadata mismatch", "ZTF shutter duration mismatch",
+        "Solar frame timestamps must be strictly increasing", "Missing DATE-OBS in solar FITS header",
+        "Invalid celestial WCS in TESS FFI cube", "Tile pixel bounds exceed TESS FFI cube dimensions",
+        "TESS cube HDU1 must be a 4D float32 image", "Unsupported TESS cube plane or cadence dimensions",
+        "Expected BINTABLE cadence metadata in TESS cube HDU2", "Unexpected TESS table size",
+        "Missing TSTART/TSTOP/TIME columns in TESS cube table",
+    ):
+        event["error"] = "InvalidArchiveImage"
     trace = exc.__traceback__
     while trace:
         name = Path(trace.tb_frame.f_code.co_filename).stem
@@ -95,6 +110,42 @@ def failure_event(exc):
             event["location"] = f"{name}:{trace.tb_lineno}"
         trace = trace.tb_next
     return event
+
+
+def peak_memory():
+    if os.name != "nt":
+        import resource
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return peak if sys.platform == "darwin" else peak * 1024
+    import ctypes as ct
+
+    class Counters(ct.Structure):
+        _fields_ = [("size", ct.c_uint32), ("faults", ct.c_uint32),
+                    ("peak", ct.c_size_t), ("rest", ct.c_size_t * 7)]
+
+    info = Counters()
+    info.size = ct.sizeof(info)
+    if ct.windll.psapi.GetProcessMemoryInfo(ct.c_void_p(-1), ct.byref(info), info.size):
+        return info.peak
+    return 0
+
+
+def sample_usage(usage):
+    """Only coarse process usage. No system identifiers or machine capacity."""
+    if "scratch" not in usage:
+        return None  # Saved checkpoint, no fresh computation.
+    try:
+        vram = 0
+        if "cupy" in sys.modules:
+            with contextlib.suppress(Exception):
+                vram = sys.modules["cupy"].get_default_memory_pool().total_bytes()
+        values = dict(usage, ram=peak_memory(), vram=vram)
+        rounded = {key: ((size + (16 << 20) - 1) >> 24) * 16 for key, size in values.items()}
+        if rounded["ram"] and all(0 <= value <= 1048576 for value in rounded.values()):
+            return rounded
+    except (ImportError, AttributeError, OSError, ValueError, OverflowError):
+        pass
+    return None
 
 
 def run(stream, output):
@@ -137,6 +188,9 @@ def run(stream, output):
             kwargs = dict(scratch=request["scratch"], checkpoint=checkpoint,
                           storage=StorageLimits(**request.get("storage", {})))
             params = inspect.signature(compute).parameters
+            usage = {}
+            if request.get("resource_version") == 1 and "usage" in params:
+                kwargs["usage"] = usage
             if "gpu_pace" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
                 kwargs["gpu_pace"] = lambda: gpu_pace_for_priority(live_gpu[0])
             if "on_preview" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
@@ -148,7 +202,8 @@ def run(stream, output):
                     raise FreeSpaceLow from exc
                 raise
         checkpoint("Checking report", 98)
-        emit(report=report)
+        sample = sample_usage(usage)
+        emit(report=report, **({"resources": sample} if sample else {}))
     except Exception as exc:
         emit(**failure_event(exc))
         return 1

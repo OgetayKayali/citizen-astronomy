@@ -665,6 +665,132 @@ def test_research_images_retries_transient_connection_and_resets_session(tmp_pat
     assert out.is_file()
 
 
+def test_cor2_mixed_dimensions_stop_download_early_after_recovered_timeout(tmp_path, monkeypatch):
+    import io
+    import requests
+    from research_server import batch_compute, panel_job
+
+    unit = {
+        "id": "sol_stereo_a_cor2_20261220_0953_w05", "instrument": "stereo_a_cor2",
+        "frames": [[f"20261220/20261220_{stamp}_d4c2A.fts", 2461394.91 + i / 96, 6.0]
+                   for i, stamp in enumerate(("095330", "100730", "102330", "103830", "105330", "110730"))],
+    }
+    lease = dict(id=str(uuid4()), engine_version=solar_work.SOLAR_ENGINE, science_version=6, manifest=unit)
+    seen, stages, delays = [], [], []
+
+    def fetch(self, url, **kwargs):
+        seen.append((url, kwargs["timeout"]))
+        if len(seen) == 1:
+            raise requests.ConnectTimeout("private address")
+        width = 2048 if len(seen) == 2 else 256
+        resp = requests.Response()
+        resp.status_code = 200
+        resp.raw = io.BytesIO()
+        fits.writeto(resp.raw, np.zeros((width, width), dtype=np.int16))
+        resp.raw.seek(0)
+        return resp
+
+    monkeypatch.setattr(requests.Session, "get", fetch)
+    monkeypatch.setattr(research_images.time, "sleep", delays.append)
+    with pytest.raises(solar_instruments.MixedSolarDimensions) as err:
+        batch_compute.compute(lease, tmp_path / "results", scratch=tmp_path,
+                              checkpoint=lambda *stage: stages.append(stage))
+    assert len(seen) == 3 and seen[0][0] == seen[1][0] != seen[2][0]
+    assert [timeout[0] for _, timeout in seen] == [15, 35, 15]
+    assert delays == [4]
+    assert ("Downloading image 1 of 6 (attempt 2/5)", 4) in stages
+    assert not list(tmp_path.glob("cast-fields-*"))
+    assert not list(tmp_path.rglob("submission.json"))
+    message = research_job.worker_error(panel_job.failure_event(err.value), stages[-1], unit["id"])
+    assert "different dimensions" in message and "Downloading image 2" in message
+    assert "private address" not in message and "https:" not in message
+
+
+@pytest.mark.parametrize("status, attempts", [(404, 1), (408, 5), (429, 5), (503, 5)])
+def test_solar_http_failure_retries_and_diagnostics(tmp_path, monkeypatch, status, attempts):
+    from research_server import panel_job
+    from photometry_app.ui import research_run
+    from unittest.mock import Mock
+    session = Mock()
+    session.get.side_effect = research_images.ImageArchiveError(status)
+    delays = []
+    monkeypatch.setattr(research_images.time, "sleep", delays.append)
+    url = solar_work.frame_url("stereo_a_cor2", "20261220/20261220_095330_d4c2A.fts")
+    with pytest.raises(research_images.ImageArchiveError) as err:
+        research_images.download(url, tmp_path / "image.fits", session)
+    assert session.get.call_count == attempts
+    expected = [4, 8, 15, 25][:attempts-1]
+    assert len(delays) == len(expected)
+    for delay, base in zip(delays, expected):
+        assert base <= delay <= base * (1.25 if status in (429, 503) else 1)
+    msg = research_job.worker_error(panel_job.failure_event(err.value), ("Downloading image 1 of 6", 4), "sol_test")
+    assert f"HTTP {status}" in msg and "TESS" not in msg
+    assert research_run._is_transient_archive_error(msg) == (attempts > 1)
+
+
+def test_solar_incomplete_fits_retried_without_leaking_partial_files(tmp_path, monkeypatch):
+    import io
+    import requests
+    from unittest.mock import Mock
+
+    url = solar_work.frame_url("stereo_a_cor2", "20261220/20261220_100730_d4c2A.fts")
+    data = io.BytesIO()
+    fits.writeto(data, np.zeros((256, 256), dtype=np.int16))
+
+    def response(content):
+        r = requests.Response()
+        r.status_code = 200
+        r.raw = io.BytesIO(content)
+        return r
+
+    path = tmp_path / "image.fits"
+    delays = []
+    monkeypatch.setattr(research_images.time, "sleep", delays.append)
+    session = Mock()
+    session.get.side_effect = [response(b"<html>Unavailable</html>"), response(data.getvalue()[:5760]),
+                               response(data.getvalue())]
+    shapes = []
+    digest = research_images.download(url, path, session, on_shape=shapes.append)
+    assert digest == hashlib.sha256(data.getvalue()).hexdigest()
+    assert shapes == [(256, 256)] and delays == [4, 8]
+    missing = tmp_path / "missing.fits"
+    session.get.side_effect = [response(b"") for _ in range(3)]
+    with pytest.raises(research_images.InvalidArchiveImage):
+        research_images.download(url, missing, session)
+    assert not missing.exists()
+    assert path.read_bytes() == data.getvalue()
+
+
+def test_solar_connect_timeout_exhaustion_cleans_up(tmp_path, monkeypatch):
+    import requests
+    from unittest.mock import Mock
+    from research_server import panel_job
+    from photometry_app.ui import research_run
+
+    url = solar_work.frame_url("stereo_a_cor2", "20261220/20261220_113830_d4c2A.fts")
+    session = Mock()
+    session.get.side_effect = requests.ConnectTimeout(url)
+    delays = []
+    monkeypatch.setattr(research_images.time, "sleep", delays.append)
+    with pytest.raises(requests.ConnectTimeout) as err:
+        research_images.download(url, tmp_path / "timeout.fits", session)
+    assert session.get.call_count == 5 and delays == [4, 8, 15, 25]
+    assert not list(tmp_path.iterdir())
+    msg = research_job.worker_error(panel_job.failure_event(err.value), ("Downloading image 8 of 12", 29),
+                                    "sol_stereo_a_cor2_20261220_0953_w05")
+    assert "ConnectTimeout" in msg and "29%" in msg and url not in msg
+    assert research_run._is_transient_archive_error(msg)
+
+
+def test_solar_flat_frames_never_submit_a_negative_search():
+    spec = solar_instruments.INSTRUMENTS["stereo_a_cor2"]
+    prep = {"clean_cube": np.zeros((6, 256, 256), dtype=np.float32),
+            "frames": [{"spec": spec, "scale_as": 117.6}] * 6,
+            "star_vx_px_s": 0.0, "star_vy_px_s": 0.0}
+    with pytest.raises(solar_survey.InsufficientSolarData):
+        solar_survey._search_pass(prep, np.arange(6) * 3600.0, backend="auto")
+
+
 def test_solar_survey_unit_invariant_bsun_and_roll_maneuver_no_noise_error(tmp_path):
     """Verify 1e-13 B_sun (SoloHI/PUNCH/WISPR) normalization recovers comets and spacecraft
     rolls / dead frames never zero out ref_idx or trigger TrackingNoiseError.

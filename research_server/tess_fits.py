@@ -55,6 +55,8 @@ class _ByteRangeReader:
         self._before_write = before_write
         self._reserved = 0
         self._budget_lock = Lock()
+        self._etag = None
+        self._throttle = None
 
     def read_range(self, start: int, length: int) -> bytes:
         if length <= 0:
@@ -75,14 +77,29 @@ class _ByteRangeReader:
         import requests
         sess = self._session or requests
         end = start + length - 1
+        # Fetch a fresh header for each cube. Never reuse ranges across versions.
+        options = getattr(sess, "__dict__", {})
+        cache = options.get("archive_cache")
+        headers = {"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}
+        def key(tag):
+            return f"{self.source}\n{tag}\n{start}:{length}"
+        tag = self._etag
+        if tag:
+            headers["If-Match"] = tag
+            if cache:
+                data = cache.read_bytes(key(tag), length)
+                if data is not None:
+                    return data
         last_exc: Exception | None = None
         for attempt in range(4):
             try:
+                if self._throttle:
+                    raise self._throttle
                 # A full FFI cube can exceed 400 GB. Check the response before
                 # reading any bytes, including when a proxy ignores Range.
                 with sess.get(
                     self.source,
-                    headers={"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"},
+                    headers=headers,
                     timeout=(15, 90), allow_redirects=False, stream=True,
                 ) as resp:
                     if resp.status_code == 206:
@@ -94,14 +111,29 @@ class _ByteRangeReader:
                                 time.sleep(0.5 * (2 ** attempt))
                                 continue
                             raise ArchiveRangeError(f"Unexpected range length ({len(data)} != {length})")
+                        etag = resp.headers.get("ETag", "")
+                        with self._budget_lock:
+                            if self._etag and etag != self._etag:
+                                raise ArchiveRangeError("TESS cube version changed")
+                            if isinstance(etag, str) and len(etag) > 2 and etag.startswith('"') and etag.endswith('"'):
+                                self._etag = etag
+                        if cache and self._etag:
+                            cache.put_bytes(key(self._etag), data)
                         return data
-                    if resp.status_code in (429, 500, 502, 503, 504) and attempt < 3:
-                        time.sleep(0.5 * (2 ** attempt))
-                        continue
-                    raise ArchiveResponseError(resp.status_code)
+                    error = ArchiveResponseError(resp.status_code)
+                    parse = options.get("retry_seconds")
+                    error.retry_after = parse(resp.headers.get("Retry-After")) if parse else 0
+                    if resp.status_code in (408, 429, 500, 502, 503, 504):
+                        if error.retry_after or resp.status_code == 429:
+                            # Stop queued parallel rows as soon as the provider throttles us.
+                            self._throttle = error
+                        elif attempt < 3:
+                            time.sleep(0.5 * (2 ** attempt))
+                            continue
+                    raise error
             except Exception as exc:
                 last_exc = exc
-                if attempt < 3 and not isinstance(exc, ValueError):
+                if attempt < 3 and not isinstance(exc, (ValueError, InterruptedError, MemoryError)):
                     time.sleep(0.5 * (2 ** attempt))
                     continue
                 raise

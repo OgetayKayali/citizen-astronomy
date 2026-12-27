@@ -3,16 +3,19 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 from datetime import datetime, timezone
+import random
 from time import monotonic
 from uuid import UUID
 
 from PySide6.QtCore import QDir, QLockFile, QObject, QTimer, Signal
 
-from photometry_app.core.research_cpu import available_cpus
+from photometry_app.core.research_cpu import available_cpus, claim_capacity
+from photometry_app.core.research_diagnostics import diagnosis
 from photometry_app.core.research_storage import StorageLimits
 from photometry_app.ui.research_language import local_result, log_step, observations, stage_text
 from photometry_app.ui.research_job import (
-    EB_ENGINE, ENGINE, LocalJob, NEA_ENGINE, SOLAR_ENGINE, SUPPORTED_ENGINES, TESS_ENGINE,
+    BUSY_ARCHIVE, EB_ENGINE, ENGINE, INSUFFICIENT_SOLAR, INVALID_IMAGE, LocalJob, MIXED_SOLAR, NEA_ENGINE,
+    SOLAR_ENGINE, SUPPORTED_ENGINES, TESS_ENGINE,
     expand_manifest, protocol, resources_ready, solar_protocol,
 )
 
@@ -28,6 +31,7 @@ CAUGHT_UP = "No new batches for this computer"
 
 def _is_transient_archive_error(message: str) -> bool:
     return message.startswith((
+        BUSY_ARCHIVE,
         "The connection to the archive failed.",
         "The archive request timed out.",
     ))
@@ -59,6 +63,10 @@ class WorkerRun(QObject):
         self.download_folder = ""
         self.storage = StorageLimits()
         self.gpu_available = False
+        self.free_vram_mb = 0
+        self.scheduling_enabled = False
+        self._avoid = {}
+        self._unit_id = self._archive = ""
         self._claim_folder = ""
         self._lock = None
         self.reset()
@@ -87,6 +95,8 @@ class WorkerRun(QObject):
         self._steps = set()
         self._pending_media = None
         self._transient_failures = 0
+        self._diagnostics_enabled = False
+        self._failure = None
         self._retrying_release = False
         self._retry_delay = RETRY_ARCHIVE_SECONDS
         self._retry_stage = ""
@@ -208,11 +218,22 @@ class WorkerRun(QObject):
                 hardware=["CPU", "GPU"] if self.gpu_available else ["CPU"],
                 tess_version=1,
             )
+        if self.scheduling_enabled:
+            self._avoid = {key: until for key, until in self._avoid.items() if until > monotonic()}
+            try:
+                body["capacity"] = claim_capacity(self._claim_folder or QDir.tempPath(), self._claim_storage,
+                                                  self.free_vram_mb if self.gpu_available else 0, self._avoid)
+            except OSError:
+                self._end("Could not check available download space. Check the download folder.")
+                return
         # Keep the idle controls stable while an automatic check is in flight.
         stage = self.stage if self.checking_for_work else "Requesting a batch"
         self._send("claim", stage, id=self.campaign, body=body)
 
     def _send(self, action, stage, **data):
+        if action == "release" and self._diagnostics_enabled and self._failure:
+            data["body"] = self._failure
+        self._failure = None
         self.pending, self.stage = action, stage
         self.changed.emit()
         self.request.emit(action, data)
@@ -267,7 +288,13 @@ class WorkerRun(QObject):
             else:
                 self._claim()
         elif action == "claim":
+            self._diagnostics_enabled = data.get("diagnostics_version") == 1
             if data.get("available") is False:
+                blocked = data.get("waiting_for", [])
+                details = {"temporary": "temporary space", "ram": "available memory",
+                           "vram": "GPU memory", "cooldown": "archive or batch cooldown"}
+                reason = ", ".join(text for key, text in details.items() if key in blocked)
+                guidance = f"No suitable batch right now · {reason}" if reason else ""
                 follow = data.get("wait_for_followups") is True
                 # The catalog's available count is campaign-wide. Claims are per member and PC.
                 contributed = self.completed > 0 or self._has_prior_reports
@@ -275,12 +302,12 @@ class WorkerRun(QObject):
                     if not self._expired():
                         self.checking_for_work = True
                         waiting = "Waiting for follow-up work" if follow else "Waiting for work"
-                        self.stage = CAUGHT_UP if contributed else waiting
+                        self.stage = guidance or (CAUGHT_UP if contributed else waiting)
                         self._log(self.stage)
                         self.next_claim = monotonic() + POLL_SECONDS
                         self.changed.emit()
                     return
-                self._end(self.reason or (CAUGHT_UP if contributed else "No batches available right now."))
+                self._end(self.reason or guidance or (CAUGHT_UP if contributed else "No batches available right now."))
                 return
             self.checking_for_work = False
             try:
@@ -294,6 +321,9 @@ class WorkerRun(QObject):
                         or bool(solar_protocol and data.get("engine_version") in solar_protocol.SOLAR_ENGINES) != solar):
                     raise ValueError()
                 self.lease = str(UUID(data["id"]))
+                self._unit_id = data.get("unit_id", "")
+                self._archive = data.get("archive", "")
+                self._measure_usage = data.get("resource_version") == 1
                 self.batch_started = monotonic()
                 self.paused_seconds = 0
                 self._pause_start = None
@@ -302,7 +332,11 @@ class WorkerRun(QObject):
                 self.due = monotonic() + seconds_left(data["expires_at"])
                 self.batch = expand_manifest(data["manifest"], data.get("engine_version"))["id"]
                 self.batch_kind = self.batch.split("_", 1)[0]
+                estimate = data.get("estimate") or {}
+                if estimate.get("seconds"):
+                    self._log(f"Similar verified work took about {estimate['seconds']} seconds.")
             except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+                self._failure = diagnosis({"error": "InvalidManifest"}, "", 0, 0)
                 self.stop("The assignment was invalid. Refresh before retrying.")
                 return
             if self.reason:
@@ -400,6 +434,7 @@ class WorkerRun(QObject):
             self.changed.emit()
 
     def _submit(self, report):
+        resources = getattr(self.job, "resources", None)
         if getattr(self.job, "cleanup_pending", False):
             # Submit the completed batch, but don't accumulate another download.
             self.reason = CLEANUP_PENDING
@@ -411,9 +446,19 @@ class WorkerRun(QObject):
             self._log(local_result(report, self.batch), media=media)
             self._log("Sending measurements for review")
             self.percent = 99
-            self._send("submit", "Submitting results", id=self.lease, body={"report": report})
+            body = {"report": report}
+            if (getattr(self, "_measure_usage", False) and isinstance(resources, dict)
+                    and set(resources) == {"ram", "scratch", "download", "vram"}
+                    and all(type(n) is int and 0 <= n <= 1048576 and n % 16 == 0 for n in resources.values())):
+                elapsed = round(monotonic() - self.batch_started - self.paused_seconds)
+                if 1 <= elapsed <= 3600:
+                    body["resources"] = dict(resources, seconds=elapsed)
+            self._send("submit", "Submitting results", id=self.lease, body=body)
 
     def _handle_stall(self, stalled_seconds):
+        self._failure = diagnosis({"error": "Stalled"}, self.stage, self.percent, monotonic()-self.batch_started)
+        if self.scheduling_enabled and self._unit_id:
+            self._avoid[self._unit_id] = monotonic() + 900
         mins = max(1, int(round(stalled_seconds / 60)))
         step = stage_text(self.stage)
         detail = f"Batch stalled for {mins} min at {self.percent}% ({step})."
@@ -446,9 +491,22 @@ class WorkerRun(QObject):
         if not self.active:
             return
         self._last_progress = 0.0
+        event = getattr(self.job, "failure_event", {})
+        minimum = event.get("retry_after", 0)
+        self._failure = diagnosis(event, self.stage, self.percent,
+                                  monotonic()-self.batch_started-self.paused_seconds)
         cleanup_pending = bool(self.job and getattr(self.job, "cleanup_pending", False))
+        bad_images = self._failure["code"] in ("dimensions", "insufficient", "invalid_image", "missing") or (
+            message.startswith((MIXED_SOLAR, INSUFFICIENT_SOLAR, INVALID_IMAGE)))
+        network = self._failure["code"] in ("busy", "timeout", "connection", "range") or (
+            self.scheduling_enabled and self._archive and self._failure["http_status"] == 403)
+        if self.scheduling_enabled:
+            if self._unit_id:
+                self._avoid[self._unit_id] = monotonic() + 900
+            if network and self._archive:
+                self._avoid[self._archive] = monotonic() + max(minimum, 120 * 2 ** self._transient_failures)
         if (not self.reason and not self.finish_after_batch and not cleanup_pending
-                and self.lease and _is_transient_archive_error(message)
+                and self.lease and (bad_images or network or _is_transient_archive_error(message))
                 and self._transient_failures < MAX_TRANSIENT_ARCHIVE_RETRIES):
             self._transient_failures += 1
             if self.job:
@@ -458,13 +516,19 @@ class WorkerRun(QObject):
             if not cleanup_pending and not self._expired():
                 self.pausing = self.held = self.checking_for_work = False
                 self._log(message)
+                reason = "Unusable images" if bad_images else "Archive temporarily unreachable"
+                self._retry_delay = SKIP_RETRY_SECONDS if bad_images else RETRY_ARCHIVE_SECONDS
+                if network and self.scheduling_enabled and self._archive:
+                    # The next claim excludes this host. Other archives can still work.
+                    self._retry_delay = SKIP_RETRY_SECONDS * 2 ** (self._transient_failures - 1) + random.randint(0, 5)
+                elif network:
+                    self._retry_delay = max(minimum, RETRY_ARCHIVE_SECONDS * 2 ** (self._transient_failures - 1))
                 self._log(
-                    f"Archive temporarily unreachable · skipping to a new batch in "
-                    f"{RETRY_ARCHIVE_SECONDS}s ({self._transient_failures}/{MAX_TRANSIENT_ARCHIVE_RETRIES})"
+                    f"{reason} · skipping to a new batch in "
+                    f"{self._retry_delay}s ({self._transient_failures}/{MAX_TRANSIENT_ARCHIVE_RETRIES})"
                 )
                 self._retrying_release = True
-                self._retry_delay = RETRY_ARCHIVE_SECONDS
-                self._retry_stage = f"Archive busy · trying a new batch in {RETRY_ARCHIVE_SECONDS}s"
+                self._retry_stage = f"{reason} · trying a new batch in {self._retry_delay}s"
                 self._send("release", "Returning unfinished batch", id=self.lease)
                 return
             if cleanup_pending:

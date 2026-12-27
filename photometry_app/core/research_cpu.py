@@ -1,6 +1,9 @@
 """Local CPU limits for the Research Network panel and its isolated worker."""
 import ctypes as ct
 import os
+import shutil
+
+from photometry_app.core.research_storage import GB
 
 
 def available_cpus():
@@ -21,9 +24,8 @@ def preset_limits(count):
     return max(1, count // 8), max(1, count // 2), count
 
 
-def frame_workers():
-    """Recheck the child's current affinity and RAM before each parallel image stage."""
-    count = available_cpus()
+def available_memory():
+    """Available physical bytes, or unknown when the OS does not expose them."""
     if os.name == "nt":
         # MEMORYSTATUSEX contains two DWORDs followed by seven DWORDLONGs.
         class Memory(ct.Structure):
@@ -34,7 +36,39 @@ def frame_workers():
         memory = Memory()
         memory.length = ct.sizeof(memory)
         if ct.windll.kernel32.GlobalMemoryStatusEx(ct.byref(memory)):
-            # Leave 1 GiB for the stack and other apps. Allow 512 MiB of
-            # temporary arrays per concurrent full-quadrant detection.
-            return min(count, max(1, (memory.available - 2**30) // (512 * 2**20)))
+            return memory.available
+    else:
+        try:
+            with open("/proc/meminfo", encoding="ascii") as source:
+                for line in source:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1]) * 1024
+        except (OSError, ValueError, IndexError):
+            pass
+        try:
+            import psutil
+            return psutil.virtual_memory().available
+        except (ImportError, OSError, NotImplementedError):
+            pass
+    return None
+
+
+def claim_capacity(folder, limits, vram, avoid):
+    def bucket(mib):
+        return max(0, min(1048576, int(mib) // 128 * 128))
+
+    space = shutil.disk_usage(folder).free - limits.reserve * GB
+    ram = available_memory()
+    return dict(ram=None if ram is None else bucket(ram >> 20),
+                temporary=bucket(min(space, limits.temporary * GB) >> 20),
+                vram=bucket(vram), avoid=list(avoid)[-16:])
+
+
+def frame_workers():
+    """Recheck the child's current affinity and RAM before each parallel image stage."""
+    count = available_cpus()
+    memory = available_memory() if os.name == "nt" else None
+    if memory is not None:
+        # Leave 1 GiB for the stack and other apps and 512 MiB per concurrent frame.
+        return min(count, max(1, (memory - 2**30) // (512 * 2**20)))
     return min(count, 3, int(os.getenv("CAST_WORKER_CORES", count)))

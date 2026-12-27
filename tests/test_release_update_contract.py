@@ -40,6 +40,40 @@ def _pep440_version(semantic_version: str) -> str:
 
 
 class ReleaseUpdateContractTest(unittest.TestCase):
+    def test_publisher_uses_checked_in_smoke_inputs(self):
+        publisher = PUBLISHER_PATH.read_text(encoding="utf-8-sig").replace("\\", "/")
+        script = "scripts/run_source_startup_smoke.py"
+        self.assertIn(script, publisher)
+        self.assertTrue((ROOT / script).is_file())
+        for extension in ("png", "webp", "fits", "xisf"):
+            self.assertTrue((ROOT / "packaging/fixtures" / f"smoke_tiny.{extension}").is_file())
+
+    def test_packaged_startup_only_stops_its_own_child(self):
+        from unittest.mock import patch
+        from scripts import run_packaged_alpha_smoke as smoke
+
+        with patch.object(smoke.subprocess, "Popen") as launch, patch.object(smoke.time, "sleep"):
+            child = launch.return_value
+            child.poll.return_value = None
+            result = smoke._run_startup_smoke(Path("fixture.exe"))
+            self.assertTrue(result["success"])
+            child.terminate.assert_called_once_with()
+            child.wait.assert_called_once_with(timeout=5)
+            self.assertFalse(Path(launch.call_args.kwargs["env"]["LOCALAPPDATA"]).exists())
+
+    def test_research_failure_simulations_gate_desktop_builds(self):
+        def source(name):
+            return (ROOT / "packaging" / name).read_text(encoding="utf-8-sig").replace("\\", "/")
+
+        suite = "tests/test_research_resilience.py"
+        windows = source("publish_github_update.ps1")
+        mac = source("build_macos_unsigned.sh")
+        self.assertIn(suite, source("pack_macos_build_kit.ps1"))
+        self.assertLess(mac.index(suite), mac.index("-m PyInstaller"))
+        self.assertLess(windows.index(suite), windows.index('"-m", "PyInstaller"'))
+        for name in ("reliability", "worker", "storage"):
+            self.assertIn(f"tests/test_research_{name}.py", windows)
+
     def test_public_atlas_data_is_consistent_between_builds(self) -> None:
         public = set((ROOT / "packaging/public_app_data.txt").read_text().splitlines())
         self.assertTrue({"sky_atlas_ngc.json.gz", "sky_atlas_messier.json"}.issubset(public))

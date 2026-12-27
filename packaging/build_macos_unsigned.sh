@@ -31,7 +31,8 @@ echo "Using Python: $PYTHON_BIN"
 
 echo "Ensuring packaging dependencies..."
 "$PYTHON_BIN" -m pip install -e .
-"$PYTHON_BIN" -m pip install "pyinstaller>=6.0"
+"$PYTHON_BIN" -m pip install "pyinstaller>=6.0" pytest
+"$PYTHON_BIN" -m pytest tests/test_research_resilience.py -q
 
 echo "Preparing macOS .icns (best effort)..."
 "$PYTHON_BIN" "$ROOT/packaging/prepare_macos_icon.py"

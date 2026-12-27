@@ -187,6 +187,69 @@ class TestWorker(unittest.TestCase):
         self.reply("claim", self.lease)
         return self.run_state.job
 
+    def test_negotiated_scheduling_avoids_busy_archive_after_confirmed_return(self):
+        run = self.run_state
+        self.panel.refresh.click()
+        self.reply("catalog", dict(self.catalog, scheduling_version=1))
+        self.assertTrue(run.scheduling_enabled)
+        self.worker.start.click()
+        self.assertEqual(self.calls[-1][1]["body"]["capacity"]["avoid"], [])
+        unit = str(uuid4())
+        self.reply("claim", dict(self.lease, unit_id=unit, archive="a.example", diagnostics_version=1))
+        run.job.failure_event = dict(error="ImageArchiveError", http_status=429, retry_after=600)
+        run.job.failed.emit("busy")
+        self.assertEqual(self.calls[-1][0], "release")
+        self.assertNotIn("retry_after", self.calls[-1][1]["body"])
+        self.reply("release", dict(released=True))
+        self.assertTrue(15 <= run._retry_delay <= 20)
+        run._claim()
+        self.assertEqual(self.calls[-1][1]["id"], self.row["id"])
+        self.assertEqual(set(self.calls[-1][1]["body"]["capacity"]["avoid"]), {unit, "a.example"})
+        self.reply("claim", dict(available=False, waiting_for=["ram", "cooldown"]))
+        self.assertIn("available memory", run.stage)
+        self.assertIn("cooldown", run.stage)
+        self.assertEqual(run.completed, 0)
+
+    def test_no_blind_retry_after_lost_submission_or_release_reply(self):
+        job = self.launch()
+        job.done.emit(REPORT)
+        self.reply("submit", {})
+        self.assertFalse(self.run_state.active)
+        self.assertEqual([a for a, _ in self.calls if a in ("claim", "submit", "release")], ["claim", "submit"])
+        self.assertEqual(self.run_state.completed, 0)
+
+    def test_resource_sample_requires_negotiation_and_keeps_report_unchanged(self):
+        self.lease.update(resource_version=1, estimate={"seconds": 82})
+        job = self.launch()
+        self.run_state.batch_started -= 20
+        job.resources = dict(ram=1024, vram=0, scratch=128, download=256)
+        job.done.emit(REPORT)
+        action, request = self.calls[-1]
+        self.assertEqual(action, "submit")
+        self.assertEqual(request["body"]["report"], REPORT)
+        self.assertEqual(request["body"]["resources"]["ram"], 1024)
+        self.assertGreaterEqual(request["body"]["resources"]["seconds"], 20)
+
+    def test_bad_usage_reading_never_prevents_submission(self):
+        self.lease["resource_version"] = 1
+        job = self.launch()
+        job.resources = dict(ram=-1, path="private")
+        job.done.emit(REPORT)
+        self.assertEqual(self.calls[-1][1]["body"], {"report": REPORT})
+
+    def test_diagnostics_negotiated_and_sanitized(self):
+        self.lease["diagnostics_version"] = 1
+        job = self.launch()
+        job.progress.emit("Downloading image 2 of 6 (attempt 3/5)", 11, False)
+        job.failure_event = {"error": "ConnectTimeout", "detail": "private path", "url": "private"}
+        job.failed.emit("private text")
+        action, request = self.calls[-1]
+        self.assertEqual(action, "release")
+        body = request["body"]
+        self.assertEqual((body["code"], body["stage"], body["percent"]), ("timeout", "download", 11))
+        self.assertEqual((body["frame_number"], body["attempt"]), (2, 3))
+        self.assertNotIn("private", str(body))
+
     def test_finish_after_batch_paused_then_submit_once(self):
         job = self.launch()
         run = self.run_state
@@ -1104,6 +1167,7 @@ class TestWorker(unittest.TestCase):
         self.assertFalse(self.panel.email.text())
 
     def test_stop_close_and_release(self):
+        self.lease["diagnostics_version"] = 1
         job = self.launch()
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Cancel):
             self.panel.close()
@@ -1112,6 +1176,7 @@ class TestWorker(unittest.TestCase):
             self.panel.close()
         self.assertTrue(job.stopped)
         self.assertEqual(self.calls[-1][0], "release")
+        self.assertNotIn("body", self.calls[-1][1])
         self.reply("release", dict(released=True))
         self.assertTrue(self.connection.closed)
         self.assertFalse(self.panel.isVisible())
@@ -1221,7 +1286,10 @@ sys.exit(panel_job.run(sys.stdin, sys.stdout))
                 self.assertEqual(self.calls[-1], ("release", {"id": self.lease["id"]}))
                 self.assertFalse(receipt.exists())
                 self.assertEqual(list(downloads.iterdir()), [keep])
-                self.assertEqual(list((Path(directory) / "results").iterdir()), [])
+                results = Path(directory) / "results"
+                self.assertTrue(all(p.name == ".archive-cache-v1" for p in results.iterdir()))
+                self.assertFalse(list(results.rglob("*.part")))
+                self.assertLessEqual(len(list(results.rglob("*.bin"))), 1)
                 self.assertFalse(list(Path(directory).rglob("submission.json")))
                 with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
                     self.panel.close()
@@ -1343,6 +1411,31 @@ sys.exit(panel_job.run(sys.stdin, sys.stdout))
                 self.assertTrue(done.wait(5000))
                 self.assertEqual(done.at(0)[0], REPORT)
                 self.assertFalse(scratch.exists())
+
+    def test_mixed_solar_batch_releases_without_submitting_or_claiming_before_ack(self):
+        from photometry_app.ui import research_run
+        job = self.launch()
+        message = research_job.worker_error(
+            {"error": "MixedSolarDimensions"}, ("Downloading image 2 of 12", 7),
+            "sol_stereo_a_cor2_20261220_0953_w05",
+        )
+        job.failed.emit(message)
+        self.assertTrue(job.stopped)
+        self.assertEqual(self.calls[-1][0], "release")
+        self.assertFalse(self.run_state.next_claim)
+        self.reply("release", dict(released=True))
+        self.assertEqual(self.run_state._retry_delay, research_run.SKIP_RETRY_SECONDS)
+        self.assertIn("different dimensions", self.worker.activity.log.toPlainText())
+        self.assertEqual(self.run_state.completed, 0)
+        self.run_state.next_claim = -1
+        self.run_state.tick()
+        self.assertEqual(self.calls[-1][0], "claim")
+        self.reply("claim", self.lease)
+        self.run_state.finish_current()
+        self.run_state.job.failed.emit(message)
+        self.reply("release", dict(released=True))
+        self.assertFalse(self.run_state.active)
+        self.assertNotIn("submit", [action for action, _ in self.calls])
 
     def test_transient_archive_connection_error_retries_then_stops_after_limit(self):
         conn_err = research_job.worker_error(

@@ -61,15 +61,19 @@ def decam_cutout(session,frame,path, *, before_write=None):
     from astropy.nddata import Cutout2D
     from astropy.wcs import WCS
     raw=path.with_suffix(".fz")
-    digest=hashlib.sha256()
-    with session.get(frame["url"],stream=True,timeout=(15,150)) as response, raw.open("xb") as f:
-        for block in response.iter_content(262144):
-            if before_write:
-                before_write(f.tell(), len(block))
-            f.write(block)
-            digest.update(block)
-            if f.tell()>768_000_000:
-                raise ValueError("Oversize DECam product")
+    from photometry_app.core import research_images as store
+    cache = vars(session).get("archive_cache")
+    url = frame["url"]
+    restored = cache and cache.restore(url, raw, 768_000_000, before_write)
+    if not restored:
+        with session.get(url,stream=True,timeout=(15,150)) as response, raw.open("xb") as f:
+            for block in response.iter_content(262144):
+                if before_write:
+                    before_write(f.tell(), len(block))
+                f.write(block)
+                if f.tell()>768_000_000:
+                    raise ValueError("Oversize DECam product")
+            store.check_length(response, f.tell())
     with fits.open(raw,memmap=False) as hdus:
         hdr=hdus[0].header
         if ("decam" not in hdr.get("INSTRUME","").lower() or
@@ -101,8 +105,11 @@ def decam_cutout(session,frame,path, *, before_write=None):
             break
         else:
             raise ValueError("Predicted position falls outside usable DECam detectors")
+    if cache and not restored:
+        cache.put_file(url, raw)
+    fingerprint = store.digest(raw)
     raw.unlink()
-    return digest.hexdigest()
+    return fingerprint
 
 
 def recovery_report(result,hashes):
@@ -212,7 +219,8 @@ def _saved_tess_report(path, unit, batch, engine):
     return tess_report(result, followup=followup)
 
 
-def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None, gpu_pace=None, oc_provider=None, on_preview=None):
+def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None, gpu_pace=None,
+            oc_provider=None, on_preview=None, usage=None):
     import requests
     from photometry_app.core import research_images as store
 
@@ -221,7 +229,7 @@ def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None
             response = super().get(url, allow_redirects=False, **kwargs)
             if response.status_code != 200:
                 response.close()
-                raise ValueError(f"Archive returned HTTP {response.status_code}")
+                raise store.ImageArchiveError(response.status_code, response.headers.get("Retry-After"))
             return response
 
     assignment = str(UUID(lease["id"]))
@@ -270,6 +278,8 @@ def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None
     print("Local evidence folder",destination)
     evidence = destination / "evidence.json"
     if oc:
+        if usage is not None:
+            usage.update(scratch=0, download=0)
         from photometry_app.core import oc_campaign
         provider = oc_provider if oc_provider is not None else oc_campaign.StagedArchivePhotometryProvider()
         report = oc_campaign.analyse_oc_unit(
@@ -307,10 +317,18 @@ def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None
     paths, hashes = [], {}
     with tempfile.TemporaryDirectory(prefix="cast-fields-", dir=scratch) as temp, Archive() as session:
         session.headers["User-Agent"]="CAst-Asteroid-Comet-Discovery/2.0 (+https://github.com/OgetayKayali/citizen-astronomy/issues)"
+        session.archive_cache = store.ArchiveCache(output, storage)
+        try:
+            session.archive_cache.prune()
+        except OSError:
+            pass  # Optional cache may be busy or unavailable.
         used = 0
 
         def check_write(offset, pending):
             storage.check_write(temp, used + offset, pending)
+            if usage is not None:
+                usage["scratch"] = max(usage.get("scratch", 0), used + offset + pending)
+                usage["download"] = usage.get("download", 0) + pending
 
         guard = check_write if storage else None
         if tess:
@@ -318,6 +336,8 @@ def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None
             from photometry_app.core.research_cpu import frame_workers
             with requests.Session() as s3_session:
                 s3_session.headers["User-Agent"] = session.headers["User-Agent"]
+                s3_session.archive_cache = session.archive_cache
+                s3_session.retry_seconds = store.retry_seconds
                 if binary:
                     from photometry_app.core import eb_pipeline
                     result = eb_pipeline.analyse_eb_tile(
@@ -343,6 +363,24 @@ def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None
                 storage.check_free(output)
         else:
             total = len(batch["frames"])
+            download_options = {}
+            if solar:
+                from photometry_app.core import solar_instruments as inst
+                spec = inst.INSTRUMENTS[batch["instrument"]]
+                shapes = set()
+
+                def check_shape(raw_shape):
+                    _, shape = inst.frame_geometry(raw_shape, spec)
+                    shapes.add(shape)
+                    if len(shapes) > 1:
+                        raise inst.MixedSolarDimensions(f"Mixed frame dimensions in solar batch: {sorted(shapes)}")
+
+                download_options["on_shape"] = check_shape
+            if checkpoint:
+                def retry_image(attempt, attempts):
+                    checkpoint(f"Downloading image {i+1} of {total} (attempt {attempt}/{attempts})", 4 + 44*i//total)
+
+                download_options["on_retry"] = retry_image
             for i, frame in enumerate(batch["frames"]):
                 if checkpoint:
                     checkpoint(f"Downloading image {i+1} of {total}", 4 + 44*i//total)
@@ -352,7 +390,7 @@ def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None
                 if recovery and batch["observer"]=="W84":
                     hashes[path.name]=decam_cutout(session,frame,path,before_write=guard)
                 else:
-                    hashes[path.name] = store.download(url,path,session,before_write=guard)
+                    hashes[path.name] = store.download(url, path, session, before_write=guard, **download_options)
                 used += path.stat().st_size
                 paths.append(path)
             if storage:

@@ -43,6 +43,7 @@ $RequiredPaths = @(
     "research_server\solar_work.py",
     "research_server\tess_work.py",
     "research_server\tess_fits.py",
+    "tests\test_research_resilience.py",
     "packaging\hooks",
     "packaging\runtime_hooks",
     "packaging\build_macos_unsigned.sh",

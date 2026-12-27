@@ -285,6 +285,7 @@ class ResearchNetworkPanel(QDialog):
         self._quit_after_stop = False
         self.run = WorkerRun(self)
         self.run.gpu_available = self._gpu.available
+        self.run.free_vram_mb = self._gpu.free_vram_mb
         self.run.request.connect(lambda action, data: self._send(action, **data))
         self.run.finished.connect(self._run_finished)
         self._session_timer = QTimer(self, singleShot=True)
@@ -1070,6 +1071,7 @@ class ResearchNetworkPanel(QDialog):
                 self._session_timer.start(24 * 3600 * 1000)
                 self._send("catalog")
             elif action == "catalog":
+                self.run.scheduling_enabled = data.get("scheduling_version") == 1
                 self._campaigns = [self._campaign(row) for row in data["campaigns"]]
                 self.pace.update(self._campaigns)
                 if not self.run.active:
@@ -1712,7 +1714,7 @@ class WorkerPage(QWidget):
         fields.addWidget(self.devices)
         self.load.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         fields.addWidget(self.load)
-        self.privacy = _label("Images stay on this PC. CAst shares measurements, matches and image fingerprints.")
+        self.privacy = _label("Images stay on this PC. CAst shares measurements, matches, image fingerprints and brief failure diagnostics.")
         fields.addWidget(self.privacy)
         fields.addStretch()
         self.settings_area = _scroll(form)

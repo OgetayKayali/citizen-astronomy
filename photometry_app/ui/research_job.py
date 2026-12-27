@@ -141,6 +141,10 @@ SOLAR_ENGINE = solar_protocol.SOLAR_ENGINE if solar_protocol else None
 SUPPORTED_ENGINES = tuple(e for e in (ENGINE, NEA_ENGINE, TESS_ENGINE, EB_ENGINE, SOLAR_ENGINE) if e)
 WORKER_UNAVAILABLE = "Research worker unavailable. Repair or reinstall CAst to restore it."
 LOW_SPACE = "Free space is low. Check the download and results drives in Worker → Advanced before restarting."
+MIXED_SOLAR = "This batch contains solar images of different dimensions and needs to be regrouped."
+INSUFFICIENT_SOLAR = "Too few usable solar pixels or frames for a reliable search."
+BUSY_ARCHIVE = "The image archive is temporarily unavailable."
+INVALID_IMAGE = "The archive returned an unreadable or incomplete FITS image."
 
 
 def worker_error(event, stage, batch):
@@ -157,6 +161,9 @@ def worker_error(event, stage, batch):
         "PermissionError": "Access denied. Check permissions for the download and results folders.",
         "ArchiveRangeError": "The archive returned an incomplete or incorrect TESS image range.",
         "InsufficientTessData": "Too few usable TESS measurements for this search.",
+        "MixedSolarDimensions": MIXED_SOLAR,
+        "InsufficientSolarData": INSUFFICIENT_SOLAR,
+        "InvalidArchiveImage": INVALID_IMAGE,
         "SSLError": "The secure connection to the archive failed. Check the network and system clock.",
         "WorkerExit": "The local worker exited unexpectedly.",
     }.get(code)
@@ -164,6 +171,10 @@ def worker_error(event, stage, batch):
         status = event["http_status"]
         message = ("The archive ignored the TESS byte range. CAst stopped to avoid downloading the full cube."
                    if status == 200 else f"The TESS archive returned HTTP {status}.")
+    elif code == "ImageArchiveError":
+        status = event["http_status"]
+        message = (f"{BUSY_ARCHIVE} HTTP {status}." if status in (408, 429) or 500 <= status < 600
+                   else f"The image archive returned HTTP {status}.")
     elif code in ("ImportError", "ModuleNotFoundError"):
         module = f" ({event['module']})" if event.get("module") else ""
         message = f"CAst could not load a worker component{module}. Check the installation."
@@ -252,6 +263,8 @@ class LocalJob(QObject):
         self._policy = None
         self._stage = ("Starting worker", 0)
         self._error_text = ""
+        self.failure_event = {}
+        self.resources = None
 
     def set_policy(self, policy):
         if self._closed or policy == self._policy:
@@ -293,6 +306,8 @@ class LocalJob(QObject):
         data = dict(cores=cores, scratch=self._scratch.path(),
                     child_lock=str(self._scratch.record.with_suffix(".child.lock")),
                     storage=asdict(limits), lease=lease_payload)
+        if lease.get("resource_version") == 1:
+            data["resource_version"] = 1
         if self._policy:
             data["policy"] = self._policy
         args = ["--research-worker"] if getattr(sys, "frozen", False) else ["-I", "-B", "-u", str(SCRIPT)]
@@ -320,6 +335,7 @@ class LocalJob(QObject):
             while self.proc.canReadLine():
                 event = json.loads(bytes(self.proc.readLine()))
                 if "report" in event:
+                    self.resources = event.get("resources")
                     self._report = validate_manifest_report(
                         event["report"], self._frames, engine=self._engine,
                         science=self._science in (1, 2, 3, 4, 6), recovery=self._recovery,
@@ -330,6 +346,7 @@ class LocalJob(QObject):
                     if clean is not None:
                         self.preview.emit(clean)
                 elif "error" in event:
+                    self.failure_event = event
                     self._error_text = worker_error(event, self._stage, self._batch)
                 else:
                     stage, percent = event["stage"], event["percent"]
@@ -338,6 +355,7 @@ class LocalJob(QObject):
                     self._stage = stage, percent
                     self._advance()
         except (KeyError, TypeError, ValueError):
+            self.failure_event = {"error": "InvalidReport"}
             self._finish("The worker returned an invalid message.")
 
     def _validate_preview(self, raw):
@@ -384,6 +402,7 @@ class LocalJob(QObject):
             self._read()
             success = code == 0 and status == QProcess.ExitStatus.NormalExit and self._report is not None
             if not success and not self._error_text:
+                self.failure_event = {"error": "WorkerExit"}
                 self._error_text = worker_error({"error": "WorkerExit", "location": f"exit {code}"},
                                                 self._stage, self._batch)
             self._finish("" if success else self._error_text)

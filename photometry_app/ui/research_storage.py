@@ -9,7 +9,8 @@ from uuid import UUID, uuid4
 
 from PySide6.QtCore import QLockFile, QObject, QStandardPaths, Signal
 
-from photometry_app.core.research_storage import INCOMPLETE, RESULTS, is_link, results_size
+from photometry_app.core.research_cache import ArchiveCache
+from photometry_app.core.research_storage import INCOMPLETE, RESULTS, StorageLimits, is_link, results_size
 
 MARKER = ".cast-batch"
 
@@ -251,6 +252,11 @@ def inspect_storage(clear=False):
 
 def cleanup_on_startup():
     inspect_storage(clear=True)
+    try:
+        # Settings may not have loaded yet. Only remove expired or interrupted writes.
+        ArchiveCache(RESULTS, StorageLimits(cache=1000)).prune()
+    except OSError:
+        pass
 
 
 def readable(size):
@@ -266,7 +272,8 @@ class StorageScan(QObject):
     """Run drive queries and evidence enumeration away from the GUI thread."""
     finished = Signal(str, str, str)
 
-    def __init__(self, folder, clear):
+    def __init__(self, folder, clear, limits=None):
+        self.limits = limits
         super().__init__()
         self.folder, self.clear = folder, clear
 
@@ -279,13 +286,20 @@ class StorageScan(QObject):
 
         usage = inspect_storage(self.clear)
         try:
+            size, removed = ArchiveCache(RESULTS, self.limits).prune(clear=self.clear)
+            usage.cleared += removed
+            cached = readable(size)
+        except OSError:
+            cached = "Unavailable"
+            usage.skipped += 1
+        try:
             saved = readable(results_size())
         except OSError:
             saved = "Unavailable"
         results_drive = RESULTS
         while not results_drive.exists() and results_drive.parent != results_drive:
             results_drive = results_drive.parent
-        details = (f"Temporary files   {readable(usage.temporary)}     ·     Saved results   {saved}\n"
+        details = (f"Temporary files   {readable(usage.temporary)}     ·     Cache   {cached}     ·     Saved results   {saved}\n"
                    f"Free on download drive   {free(self.folder)}     ·     Free on results drive   {free(results_drive)}")
         notes = []
         if self.clear:

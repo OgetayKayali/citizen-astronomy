@@ -154,10 +154,14 @@ class LoadControls(QWidget):
             grid.addWidget(_label(title), 3, col)
             grid.addWidget(spin, 4, col)
             spin.valueChanged.connect(self._save_storage)
+        cache = number("Download cache", 0, 1000, self.integer("cache_gb", defaults.cache), " GB")
+        cache.setSpecialValueText("Off")
+        self.space_limits["cache"] = cache
+        cache.valueChanged.connect(self._save_storage)
         self._save_storage()
-        grid.addWidget(_label("Total downloads can exceed temporary space. CAst removes images after each "
-                              "batch and checks for interrupted downloads at startup. When saved results reach "
-                              "the limit, CAst finishes the current batch and stops before new downloads."), 5, 0, 1, 3)
+        grid.addWidget(cache, 5, 0)
+        grid.addWidget(_label("Download cache on the results drive. Reuse verified public data for up to "
+                              "24 hours. Set to Off to disable reuse."), 5, 1, 1, 2)
         grid.addWidget(_label("Disk usage on this PC", "campaignTitle"), 6, 0, 1, 3)
         self._scan = None
         self.disk_usage = _label("Checking disk usage…")
@@ -170,7 +174,7 @@ class LoadControls(QWidget):
         actions.addWidget(self.clear_temp)
         actions.addStretch()
         grid.addLayout(actions, 8, 0, 1, 3)
-        grid.addWidget(_label("Clears interrupted downloads and unfinished analysis files. Active and paused "
+        grid.addWidget(_label("Clears cached data, interrupted downloads and unfinished analysis files. Active and paused "
                               "batches, saved results and other files are kept."), 9, 0, 1, 3)
         self.cleanup_status = _label("")
         self.cleanup_status.hide()
@@ -224,7 +228,8 @@ class LoadControls(QWidget):
         limits = self.run.storage
         self.storage_summary.setText(
             f"Allow {limits.temporary + limits.reserve} GB free for {limits.temporary} GB of temporary "
-            f"images and a {limits.reserve} GB reserve. Folder and storage changes apply to the next batch."
+            f"images and a {limits.reserve} GB reserve. Changes apply to the next batch. Compatible servers "
+            "use rounded memory, GPU memory and temporary space estimates to match work to this PC."
         )
         for key, value in values.items():
             self.save(key + "_gb", value)
@@ -236,7 +241,7 @@ class LoadControls(QWidget):
         self.clear_temp.setEnabled(False)
         self.cleanup_status.hide()
         self.disk_usage.setText("Clearing temporary files…" if clear else "Checking disk usage…")
-        self._scan = StorageScan(self.run.download_folder or QDir.tempPath(), clear)
+        self._scan = StorageScan(self.run.download_folder or QDir.tempPath(), clear, self.run.storage)
         self._scan.finished.connect(self._storage_scanned)
         QThreadPool.globalInstance().start(self._scan.run)
 

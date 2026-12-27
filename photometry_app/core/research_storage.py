@@ -98,8 +98,11 @@ class StorageLimits:
     temporary: int = 2
     reserve: int = 2
     results: int = 5
+    cache: int = 1
 
     def __post_init__(self):
+        if type(self.cache) is not int or not 0 <= self.cache <= 1000:
+            raise ValueError("Invalid cache limit")
         if any(type(n) is not int or not 1 <= n <= 1000
                for n in (self.temporary, self.reserve, self.results)):
             raise ValueError("Invalid storage limits")

@@ -49,9 +49,19 @@ Continuous runs have no total download cap. CAst works on one batch at a time. T
 
 The defaults allow **2 GB of temporary data per batch** and keep **2 GB free** on each drive. Allow **4 GB free** on the download drive for a full batch, plus room for results if they share the drive. CAst processes full DECam exposures one at a time, so a follow-up can transfer more than the temporary space limit. TESS reads only the requested pixel tile and metadata into memory.
 
+### Why are some batches waiting for verification?
+
+CAst starts with a small sample from each new campaign, instrument and observation period. More work opens as results are verified. A campaign can have unfinished work even when none is available for your computer. Existing assignments and submitted reports remain in place.
+
+When supported, the worker includes rounded estimates of its own memory, GPU pool use, temporary space, input volume and elapsed time separately from your scientific report. These help estimate how much space and time similar batches need. The server keeps individual usage measurements for up to 90 days and uses accepted runs from at least three contributors for shared estimates. These estimates do not affect credit.
+
 ### What if the drive fills up or I close CAst?
 
-If space runs low, the worker stops and tries to return the unfinished batch. Closing CAst during work asks you to confirm the stop. CAst removes temporary images when a batch ends, including after a stop or failure. Saved results stay on this PC. By default CAst stops starting new downloads once saved results reach **5 GB**.
+If space runs low, the worker stops and tries to return the unfinished batch. Closing CAst during work asks you to confirm the stop. CAst removes the batch's temporary files when it ends. Saved results stay on this PC. By default CAst stops starting new downloads once saved results reach **5 GB**.
+
+**Worker → Advanced → Download cache** reserves up to **1 GB** by default on the results drive for public archive data. CAst verifies each copy before reuse and ignores entries older than 24 hours. This can save downloading the same frame again if a later image fails. Set the cache to **Off** to disable reuse. **Clear temporary files** also removes cached downloads and keeps your saved results.
+
+On compatible servers, CAst sends rounded estimates of available memory, GPU memory and usable temporary space with each request for work. If a batch is too large or its archive is busy, CAst can look for another batch in the same campaign. When no suitable batch is available, continuous work checks again automatically.
 
 After a crash, CAst checks for abandoned downloads and unfinished analysis files at startup and when you start a run. If cleanup fails after a batch, CAst stops requesting new batches. It still sends a completed report. Reconnect any missing drive, free up space if needed and select **Worker → Advanced → Clear temporary files**. This checks previous download folders too. CAst leaves active or paused batches, saved results, unrelated files and older folders it cannot verify alone.
 

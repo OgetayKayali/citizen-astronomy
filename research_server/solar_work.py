@@ -290,6 +290,55 @@ def _expand_frames(instrument: str, raw_frames, *, min_frames: int = 6, max_fram
     return out
 
 
+def solar_windows(frames, win_size, stride):
+    """Shared observing-gap and overlap rules for new work and offline proposals."""
+    if win_size < 6 or not 1 <= stride <= win_size:
+        raise ValueError("Invalid window or stride")
+    frames = sorted(frames, key=lambda r: r[1])
+    dedup: list[tuple[str, float, float]] = []
+    last_jd = -1.0
+    for key, jd, exp in frames:
+        if jd > last_jd + 1e-6:
+            dedup.append((key, jd, exp))
+            last_jd = jd
+    if len(dedup) < 6:
+        return
+
+    dts = sorted(dedup[i + 1][1] - dedup[i][1] for i in range(len(dedup) - 1))
+    med_dt = dts[len(dts) // 2] if dts else 0.01
+    gap_limit = max(0.05, 4.5 * med_dt)  # days
+    runs: list[list[tuple[str, float, float]]] = [[dedup[0]]]
+    for item in dedup[1:]:
+        if item[1] - runs[-1][-1][1] > gap_limit:
+            runs.append([item])
+        else:
+            runs[-1].append(item)
+
+    for run in runs:
+        if len(run) < 6:
+            continue
+        starts: list[int] = []
+        idx = 0
+        while idx + 6 <= len(run):
+            starts.append(idx)
+            if idx + win_size >= len(run):
+                break
+            idx += stride
+        # Tail-align final window if 1..5 trailing frames were left uncovered after the last full stride
+        if starts:
+            last_end = min(len(run), starts[-1] + win_size)
+            if last_end < len(run):
+                tail_start = max(0, len(run) - win_size)
+                if tail_start > starts[-1] and len(run) - tail_start >= 6:
+                    starts.append(tail_start)
+
+        for st in starts:
+            chunk = run[st:st + win_size]
+            if len(chunk) < 6 or (chunk[-1][1] - chunk[0][1]) > 2.4:
+                continue
+            yield chunk
+
+
 def expand_solar(unit: dict) -> dict:
     """Validate and expand a compact solar survey or follow-up manifest."""
     if not isinstance(unit, dict):

@@ -2,11 +2,19 @@
 
 Version history for Citizen Astronomy (CAst), newest first. Installer releases and delta updates are published on the [Releases](https://github.com/OgetayKayali/citizen-astronomy/releases) page.
 
-Current app version: **0.1.2-beta.6**
+Current app version: **0.1.2-beta.7**
 
 This log also tracks finished fixes and features staged for the next published update. Group notes by mode (or App/Display). Prefer one short bullet per change—not intermediate debugging steps.
 
-## Pending for next release (after 0.1.2-beta.6)
+## 0.1.2-beta.7 (release candidate)
+
+### Research Network
+
+- Reuse verified public downloads for up to 24 hours. The cache defaults to 1 GB. Resize it, disable it or clear temporary files under Worker settings.
+- The worker checks for incompatible solar image sizes during download and respects archive retry delays.
+- Compatible servers can skip a busy archive and match work to available memory and temporary space within the selected campaign.
+- New work opens in stages as sample batches pass scientific verification. Operators can review proposed corrections to quarantined batches.
+- The worker can share short failure codes and rounded resource usage with a compatible server. These help diagnose outages and improve estimates for future batches. Local file paths, raw errors and images stay on the device.
 
 ## 0.1.2-beta.6
 

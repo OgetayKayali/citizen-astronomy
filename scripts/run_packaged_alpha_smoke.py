@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -18,50 +19,23 @@ DEFAULT_EXE = next((candidate for candidate in DEFAULT_EXE_CANDIDATES if candida
 DEFAULT_FIXTURES = ROOT / "packaging" / "fixtures"
 
 
-def _startup_error_log_path() -> Path:
-    local_app_data = os.getenv("LOCALAPPDATA")
-    if local_app_data:
-        return Path(local_app_data) / "CitizenAstronomy" / "startup-error.log"
-    return Path.home() / ".citizen-astronomy" / "startup-error.log"
-
-
-def _kill_previous_instances(exe_name: str) -> None:
-    helper_pid = os.getpid()
-    try:
-        import psutil
-    except ImportError:
-        return
-
-    for process in psutil.process_iter(["pid", "name", "cmdline"]):
-        try:
-            if process.info["pid"] in {helper_pid, os.getpid()}:
-                continue
-            command_line = " ".join(process.info.get("cmdline") or [])
-            process_name = str(process.info.get("name") or "")
-            if exe_name.casefold() not in command_line.casefold() and exe_name.casefold() not in process_name.casefold():
-                continue
-            process.terminate()
-        except Exception:
-            continue
-
-
 def _run_startup_smoke(exe_path: Path) -> dict[str, object]:
-    _kill_previous_instances(exe_path.name)
-    startup_log = _startup_error_log_path()
-    log_existed_before = startup_log.exists()
-    if log_existed_before:
-        startup_log.unlink()
+    # Start with a fresh profile. Only stop the child that this smoke launched.
+    with tempfile.TemporaryDirectory(prefix="cast-startup-") as directory:
+        return _check_startup(exe_path, Path(directory))
 
-    stdout_path = ROOT / "_tmp_alpha_review_packaged_startup_smoke_out.txt"
-    stderr_path = ROOT / "_tmp_alpha_review_packaged_startup_smoke_err.txt"
-    for path in (stdout_path, stderr_path):
-        if path.exists():
-            path.unlink()
+
+def _check_startup(exe_path: Path, profile: Path) -> dict[str, object]:
+    startup_log = profile / "CitizenAstronomy" / "startup-error.log"
+
+    stdout_path = profile / "stdout.txt"
+    stderr_path = profile / "stderr.txt"
 
     with stdout_path.open("w", encoding="utf-8") as stdout_handle, stderr_path.open("w", encoding="utf-8") as stderr_handle:
         process = subprocess.Popen(
             [str(exe_path)],
             cwd=str(exe_path.parent),
+            env={**os.environ, "LOCALAPPDATA": str(profile), "APPDATA": str(profile)},
             stdout=stdout_handle,
             stderr=stderr_handle,
         )
@@ -72,18 +46,17 @@ def _run_startup_smoke(exe_path: Path) -> dict[str, object]:
         try:
             process.terminate()
             process.wait(timeout=5)
-        except Exception:
-            try:
-                process.kill()
-            except Exception:
-                pass
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
 
     return {
         "success": exit_code is None and not startup_log.exists(),
         "status": "startup_ok" if exit_code is None else "startup_failed",
         "exit_code": exit_code,
         "startup_error_log_created": startup_log.exists(),
-        "startup_error_log": str(startup_log),
+        "startup_error": startup_log.read_text(encoding="utf-8", errors="replace") if startup_log.exists() else "",
+        "stderr": stderr_path.read_text(encoding="utf-8", errors="replace") if exit_code is not None else "",
     }
 
 
@@ -145,7 +118,9 @@ def run_packaged_alpha_smoke(
         about_result = {"success": about_code == 0, "error": ""}
 
     success = bool(
-        startup_result.get("success")
+        format_code == 0
+        and about_code == 0
+        and startup_result.get("success")
         and bool(format_result.get("success"))
         and bool(about_result.get("success"))
     )

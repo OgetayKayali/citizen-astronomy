@@ -262,7 +262,7 @@ $velopackOutputDirectory = Join-Path $distDirectory "velopack"
 $releaseNotesPath = Join-Path $distDirectory "CitizenAstronomy-release-notes.md"
 $tag = "v$Version"
 
-$startupSmokePath = Join-Path $projectRoot "_tmp_startup_smoke.py"
+$startupSmokePath = Join-Path $projectRoot "scripts\run_source_startup_smoke.py"
 foreach ($requiredPath in @($specPath, $startupSmokePath)) {
     if (-not (Test-Path -LiteralPath $requiredPath -PathType Leaf)) {
         throw "Required release input is missing: $requiredPath"
@@ -352,9 +352,27 @@ try {
         throw "GitHub release '$tag' already exists in '$Repository'. Refusing to overwrite it."
     }
 
-    Invoke-NativeCommand -FilePath $pythonPath -ArgumentList @(
-        "packaging\generate_smoke_fixtures.py"
-    ) -Description "Generating packaged smoke fixtures"
+    # Use the committed fixtures. Rewriting the XISF adds a timestamp and dirties the release tree.
+    foreach ($format in @("fits", "png", "webp", "xisf")) {
+        $fixture = Join-Path $fixturesPath "smoke_tiny.$format"
+        if (-not (Test-Path -LiteralPath $fixture -PathType Leaf)) {
+            throw "Missing packaged smoke fixture: $fixture"
+        }
+    }
+
+    $researchTests = @(
+        "-m", "pytest", "-q",
+        "tests\test_research_resilience.py",
+        "tests\test_research_worker.py",
+        "tests\test_research_storage.py",
+        "tests\test_solar_survey.py"
+    )
+    # The public desktop tree excludes the private queue and archive service.
+    if (Test-Path -LiteralPath "research_server\preflight_worker.py") {
+        $researchTests += "tests\test_research_reliability.py"
+    }
+    Invoke-NativeCommand -FilePath $pythonPath -ArgumentList $researchTests `
+        -Description "Testing offline Research Network failures and recovery"
 
     Invoke-NativeCommand -FilePath $pythonPath -ArgumentList @(
         "-m", "PyInstaller",
@@ -400,7 +418,7 @@ try {
     ) -Description "Running release packaging tests"
 
     Invoke-NativeCommand -FilePath $pythonPath -ArgumentList @(
-        "_tmp_startup_smoke.py"
+        $startupSmokePath
     ) -Description "Running source startup smoke"
 
     Invoke-NativeCommand -FilePath $pythonPath -ArgumentList @(

@@ -197,7 +197,7 @@ File: `CitizenAstronomyAlphaReview.spec`
 
 | Check | Command / harness |
 |-------|---------------------|
-| Source startup | `_tmp_startup_smoke.py` or `python -m photometry_app.main` |
+| Source startup | `python scripts/run_source_startup_smoke.py` or `python -m photometry_app.main` |
 | Packaged startup | `scripts/run_packaged_alpha_smoke.py` |
 | Qt image plugins + TIFF-LZW | `--qt-image-format-smoke` |
 | PNG / WebP / FITS / XISF | `--packaged-format-smoke` with `packaging/fixtures/` |

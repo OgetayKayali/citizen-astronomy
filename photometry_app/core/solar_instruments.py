@@ -338,6 +338,18 @@ def build_static_mask(
     return valid
 
 
+class MixedSolarDimensions(ValueError):
+    """The assigned images cannot be stacked on one detector grid."""
+
+
+def frame_geometry(shape, spec, bin_factor=None):
+    """Use the same effective dimensions for download checks and calibration."""
+    bf = spec.bin_default if bin_factor is None else int(bin_factor)
+    if bf > 1 and min(shape) // bf < 512:
+        bf = 1
+    return bf, tuple(n // bf for n in shape)
+
+
 def read_solar_frame(
     path: Path | str,
     instrument: str,
@@ -362,9 +374,7 @@ def read_solar_frame(
         raise ValueError(f"Unexpected frame dimensions {raw.shape} for {instrument}")
 
     # Determine effective binning (never bin below 512 px)
-    bf = spec.bin_default if bin_factor is None else int(bin_factor)
-    if bf > 1 and min(raw.shape) // bf < 512:
-        bf = 1
+    bf, _ = frame_geometry(raw.shape, spec, bin_factor)
     data = _bin_image(raw, bf)
 
     mid_dt, exp_s = _parse_datetime(hdr)

@@ -32,6 +32,10 @@ FOLLOWUP_VERSION = "cast-solar-followup-v1"
 SCIENCE_VERSION = 6
 
 
+class InsufficientSolarData(ValueError):
+    """The images do not support a valid motion search."""
+
+
 def _robust_mad(values: np.ndarray) -> tuple[float, float]:
     valid = np.asarray(values[np.isfinite(values)], dtype=np.float64)
     if valid.size < 16:
@@ -145,7 +149,7 @@ def prepare_solar_cube(
         raise ValueError("Solar shift-and-stack requires at least 5 frames")
     shapes = {f["shape"] for f in frames}
     if len(shapes) != 1:
-        raise ValueError(f"Mixed frame dimensions in solar batch: {sorted(shapes)}")
+        raise inst.MixedSolarDimensions(f"Mixed frame dimensions in solar batch: {sorted(shapes)}")
     h, w = frames[0]["shape"]
     spec = frames[0]["spec"]
 
@@ -973,13 +977,8 @@ def _search_pass(
     track_cube_all = np.where(common_ok[None, :, :], np.nan_to_num(search_cube, nan=0.0), np.nan).astype(np.float32)
     usable_idx = _usable_frame_indices(track_cube_all)
     if len(usable_idx) < 4:
-        return [], {
-            "backend": "cpu" if backend == "cpu" else backend,
-            "coarse_factor": cf,
-            "n_velocities": int(len(vel)),
-            "grid_hash": grid_hash,
-            "raw_seeds": 0,
-        }
+        # Never report a negative detection when no search was performed.
+        raise InsufficientSolarData("Too few usable solar frames to run the tracker")
     if len(usable_idx) < n:
         track_cube = track_cube_all[usable_idx]
         search_times_s = times_s[usable_idx]
@@ -1206,7 +1205,7 @@ def analyse_solar_batch(
 
     prep = prepare_solar_cube(frames, subtract_stars=subtract_stars, checkpoint=checkpoint)
     if prep["common_valid_frac"] < 0.08:
-        raise ValueError("Insufficient usable coronal field after masking")
+        raise InsufficientSolarData("Insufficient usable coronal field after masking")
 
     if preview_dir is not None:
         try:
