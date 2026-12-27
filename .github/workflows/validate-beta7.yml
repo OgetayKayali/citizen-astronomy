@@ -1,0 +1,75 @@
+name: Validate beta.7 on macOS
+
+on:
+  push:
+    branches: [validation/beta.7-research]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 75
+    env:
+      RELEASE_TAG: v0.1.2-beta.7
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Restore unchanged public textures and Moon tiles from beta.6
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/base.zip" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.1.2-beta.6/CitizenAstronomy.CAst-0.1.2-beta.6-beta-full.nupkg"
+          echo "6521dea22df3c603e5409552d5475992cdb0cc6af0cab52a2a6181ce2cf3dddd  $RUNNER_TEMP/base.zip" | shasum -a 256 -c -
+          python - <<'PY'
+          import os, shutil, zipfile
+          from pathlib import Path
+          with zipfile.ZipFile(Path(os.environ["RUNNER_TEMP"]) / "base.zip") as package:
+              for member in package.namelist():
+                  key = member.removeprefix("lib/app/_internal/")
+                  if key.endswith("/") or key == member:
+                      continue
+                  if key.startswith(("assets/moon_tiles/", "textures/milky_way_tiles_32k_padded_lzw_benchmark/")) or key in ("textures/moon_lroc_color_16bit_srgb_8k.tif", "textures/moon_ldem_16.tif"):
+                      dest = Path(key).resolve()
+                      assert dest.is_relative_to(Path.cwd())
+                      dest.parent.mkdir(parents=True, exist_ok=True)
+                      with package.open(member) as src, dest.open("xb") as out:
+                          shutil.copyfileobj(src, out)
+          PY
+
+      - name: Check tag matches app version
+        run: |
+          set -euo pipefail
+          app_version="$(python -c 'import re, pathlib; print(re.search(r"APP_VERSION\s*=\s*\"([^\"]+)\"", pathlib.Path("photometry_app/app_metadata.py").read_text()).group(1))')"
+          if [[ "v$app_version" != "$RELEASE_TAG" ]]; then
+            echo "Tag $RELEASE_TAG does not match APP_VERSION $app_version." >&2
+            exit 1
+          fi
+          echo "APP_VERSION=$app_version" >> "$GITHUB_ENV"
+
+      - name: Build app
+        run: |
+          set -euo pipefail
+          python -m venv .venv
+          .venv/bin/python -m pip install -U pip
+          chmod +x packaging/build_macos_unsigned.sh
+          PYTHON_BIN="$GITHUB_WORKSPACE/.venv/bin/python" ./packaging/build_macos_unsigned.sh
+
+      - name: Smoke test packaged app
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          set -euo pipefail
+          "_tmp_macos_unsigned_dist/Citizen Astronomy.app/Contents/MacOS/CitizenAstronomy" \
+            --packaged-format-smoke \
+            --packaged-format-smoke-fixtures packaging/fixtures
+          .venv/bin/python scripts/check_packaged_research.py \
+            --exe "_tmp_macos_unsigned_dist/Citizen Astronomy.app/Contents/MacOS/CitizenAstronomy"
+
+          unzip -tq packaging/dist/macos-unsigned/CitizenAstronomy-macos-unsigned.zip
