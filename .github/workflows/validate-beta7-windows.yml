@@ -151,6 +151,9 @@ jobs:
           $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Citizen Astronomy (CAst).lnk"
           $linkTarget = (New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath
           if (!(Test-Path $link) -or $linkTarget -notin @($app,(Get-InstalledExecutable))) { throw "Shortcut mismatch $linkTarget" }
-          $entries = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
-          if (!($entries | Where-Object { $_.DisplayName -like 'Citizen Astronomy*' -and $_.DisplayVersion -eq '0.1.2-beta.7' })) { throw 'Registration missing' }
+          # Velopack 1.2.0 records major.minor.patch here. About must match the full prerelease above.
+          $entry = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\CitizenAstronomy.CAst'
+          Write-Output "Uninstall entry $($entry.DisplayName) $($entry.DisplayVersion)"
+          if ($entry.DisplayName -ne 'Citizen Astronomy (CAst)' -or $entry.DisplayVersion -ne '0.1.2') { throw 'Registration mismatch' }
+          if ($entry.InstallLocation.TrimEnd('\') -ne $root.TrimEnd('\') -or $entry.UninstallString -notlike "*$updater*--uninstall*") { throw 'Uninstall command mismatch' }
           .venv\Scripts\python scripts/check_packaged_research.py --exe (Get-InstalledExecutable)
