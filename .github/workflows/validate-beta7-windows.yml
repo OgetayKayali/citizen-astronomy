@@ -1,0 +1,101 @@
+name: Validate beta.7 on Windows
+on:
+  push:
+    branches: [validation/beta.7-research]
+    paths: [.github/workflows/validate-beta7-windows.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    runs-on: windows-2025
+    timeout-minutes: 65
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PIP_NO_CACHE_DIR: "1"
+      VPK_TELEMETRY_OPTOUT: "1"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the published beta.6 on this disposable runner
+        shell: pwsh
+        run: |
+          $root = "$env:LOCALAPPDATA\CitizenAstronomy.CAst"
+          if (Test-Path $root) { throw 'Expected a fresh runner' }
+          $setup = "$env:RUNNER_TEMP\beta6.exe"
+          curl.exe -fsSL --retry 3 -o $setup "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v0.1.2-beta.6/CitizenAstronomy.CAst-beta-Setup.exe"
+          if ((Get-FileHash $setup).Hash -ne '1107aca8d64c7d183f6dd4daeed44d4364c22aeef28cb585065447d51f441a69') { throw 'Setup mismatch' }
+          $installer = Start-Process $setup -ArgumentList '--silent' -WindowStyle Hidden -PassThru
+          if (!$installer.WaitForExit(300000) -or $installer.ExitCode) { throw 'Install failed' }
+          Remove-Item -LiteralPath $setup
+          Start-Sleep -Seconds 8
+          Get-Process CitizenAstronomyAlphaReview -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$root\*" } | Stop-Process
+          $old = Get-Item "$root\packages\*-full.nupkg"
+          if ((Get-FileHash $old).Hash -ne '6521dea22df3c603e5409552d5475992cdb0cc6af0cab52a2a6181ce2cf3dddd') { throw 'Base mismatch' }
+          New-Item -ItemType Directory -Path packages
+          Copy-Item $old.FullName -Destination packages
+          $data = (Get-ChildItem $root -Filter 'moon_ldem_16.tif' -File -Recurse | Select-Object -First 1).Directory.Parent.FullName
+          foreach ($item in 'textures\moon_ldem_16.tif','textures\moon_lroc_color_16bit_srgb_8k.tif') {
+            Copy-Item "$data\$item" -Destination $item
+          }
+          foreach ($item in 'textures\milky_way_tiles_32k_padded_lzw_benchmark','assets\moon_tiles') {
+            New-Item -ItemType Junction -Path $item -Target "$data\$item"
+          }
+          Get-PSDrive -PSProvider FileSystem
+      - name: Build the unsigned desktop from the public source
+        run: |
+          python -m venv .venv
+          .venv\Scripts\python -m pip install -e . pytest pyinstaller
+          if ($LASTEXITCODE) { exit 1 }
+          .venv\Scripts\python -m pytest -q tests/test_research_resilience.py tests/test_release_update_contract.py
+          if ($LASTEXITCODE) { exit 1 }
+          .venv\Scripts\python -m PyInstaller --noconfirm --clean CitizenAstronomyAlphaReview.spec
+          if ($LASTEXITCODE) { exit 1 }
+          dotnet tool install --tool-path .tools vpk --version 1.2.0
+          if ($LASTEXITCODE) { exit 1 }
+          .tools\vpk pack --outputDir packages --channel beta --runtime win-x64 --packId CitizenAstronomy.CAst --packVersion 0.1.2-beta.7 --packDir dist/CitizenAstronomyAlphaReview --packAuthors Ogetay --packTitle 'Citizen Astronomy (CAst)' --delta BestSize --icon assets/citizen_astronomy.ico --mainExe CitizenAstronomyAlphaReview.exe --aumid CitizenAstronomy.CAst --shortcuts StartMenuRoot --noPortable true
+          if ($LASTEXITCODE) { exit 1 }
+          Get-ChildItem packages
+      - name: Check interrupted patch recovery, update and retained settings
+        run: |
+          $root = "$env:LOCALAPPDATA\CitizenAstronomy.CAst"
+          $updater = "$root\Update.exe"
+          $app = "$root\CitizenAstronomyAlphaReview.exe"
+          $base = (Get-Item "$root\packages\*-full.nupkg").FullName
+          $full = Get-Item 'packages\*beta.7-beta-full.nupkg'
+          $delta = Get-Item 'packages\*beta.7-beta-delta.nupkg'
+          $target = "$root\packages\$($full.Name)"
+          $settings = "$env:LOCALAPPDATA\CitizenPhotometry\settings.json"
+          New-Item -Force -ItemType Directory (Split-Path $settings) | Out-Null
+          '{"theme":"nord","updater_validation_sentinel":"beta7"}' | Set-Content $settings -Encoding utf8
+          function Check-Version([string]$expected) {
+            $result = (& $app --about-dialog-smoke | Out-String) | ConvertFrom-Json
+            if (!$result.success -or $result.version -ne $expected) { throw "Expected $expected" }
+            Write-Output "Verified $expected"
+          }
+          Check-Version '0.1.2-beta.6'
+          $bad = "$env:RUNNER_TEMP\truncated.nupkg"
+          $inputStream = $delta.OpenRead()
+          $buffer = [byte[]]::new(1024)
+          [void]$inputStream.Read($buffer,0,1024)
+          $inputStream.Dispose()
+          [IO.File]::WriteAllBytes($bad,$buffer)
+          $fail = Start-Process $updater -ArgumentList @('--silent','patch','--old',$base,'--delta',$bad,'--output',"$env:RUNNER_TEMP\invalid.nupkg") -WindowStyle Hidden -PassThru -Wait
+          if ($fail.ExitCode -eq 0) { throw 'Incomplete patch was accepted' }
+          Check-Version '0.1.2-beta.6'
+          $patch = Start-Process $updater -ArgumentList @('--silent','patch','--old',$base,'--delta',$delta.FullName,'--output',$target) -WindowStyle Hidden -PassThru -Wait
+          if ($patch.ExitCode -or (Get-FileHash $target).Hash -ne (Get-FileHash $full).Hash) { throw 'Delta reconstruction failed' }
+          $apply = Start-Process $updater -ArgumentList @('--silent','apply','--norestart','--package',$target) -WindowStyle Hidden -PassThru -Wait
+          if ($apply.ExitCode) { throw 'Upgrade failed' }
+          Check-Version '0.1.2-beta.7'
+          if ((Get-Content $settings -Raw | ConvertFrom-Json).updater_validation_sentinel -ne 'beta7') { throw 'Settings missing' }
+          $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Citizen Astronomy (CAst).lnk"
+          if ((New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath -ne $app) { throw 'Shortcut mismatch' }
+          $entries = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
+          if (!($entries | Where-Object { $_.DisplayName -like 'Citizen Astronomy*' -and $_.DisplayVersion -eq '0.1.2-beta.7' })) { throw 'Registration missing' }
+          .venv\Scripts\python scripts/check_packaged_research.py --exe $app

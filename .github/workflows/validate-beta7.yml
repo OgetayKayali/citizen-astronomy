@@ -3,6 +3,7 @@ name: Validate beta.7 on macOS
 on:
   push:
     branches: [validation/beta.7-research]
+    paths-ignore: ['.github/workflows/**']
 
 permissions:
   contents: read
