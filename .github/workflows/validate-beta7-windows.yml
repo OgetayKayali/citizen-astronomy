@@ -54,8 +54,12 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           .venv\Scripts\python -m pytest -q tests/test_research_resilience.py tests/test_release_update_contract.py
           if ($LASTEXITCODE) { exit 1 }
+      - name: Freeze the desktop
+        run: |
           .venv\Scripts\python -m PyInstaller --noconfirm --clean CitizenAstronomyAlphaReview.spec
           if ($LASTEXITCODE) { exit 1 }
+      - name: Package the local upgrade
+        run: |
           dotnet tool install --tool-path .tools vpk --version 1.2.0
           if ($LASTEXITCODE) { exit 1 }
           .tools\vpk pack --outputDir packages --channel beta --runtime win-x64 --packId CitizenAstronomy.CAst --packVersion 0.1.2-beta.7 --packDir dist/CitizenAstronomyAlphaReview --packAuthors Ogetay --packTitle 'Citizen Astronomy (CAst)' --delta BestSize --icon assets/citizen_astronomy.ico --mainExe CitizenAstronomyAlphaReview.exe --aumid CitizenAstronomy.CAst --shortcuts StartMenuRoot --noPortable true
@@ -73,10 +77,35 @@ jobs:
           $settings = "$env:LOCALAPPDATA\CitizenPhotometry\settings.json"
           New-Item -Force -ItemType Directory (Split-Path $settings) | Out-Null
           '{"theme":"nord","updater_validation_sentinel":"beta7"}' | Set-Content $settings -Encoding utf8
+          function Get-InstalledExecutable {
+            $exe = Get-ChildItem $root -File -Recurse -Filter CitizenAstronomyAlphaReview.exe |
+              Where-Object { Test-Path (Join-Path $_.DirectoryName '_internal') } |
+              Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+            if (!$exe) { throw 'Installed application missing' }
+            return $exe.FullName
+          }
           function Check-Version([string]$expected) {
-            $result = (& $app --about-dialog-smoke | Out-String) | ConvertFrom-Json
-            if (!$result.success -or $result.version -ne $expected) { throw "Expected $expected" }
-            Write-Output "Verified $expected"
+            $exe = Get-InstalledExecutable
+          @'
+          import json, subprocess, sys
+          from pathlib import Path
+          exe, expected = sys.argv[1:]
+          p = subprocess.run([exe, "--about-dialog-smoke"], cwd=Path(exe).parent,
+                             capture_output=True, text=True, timeout=90, check=True)
+          for offset, char in enumerate(p.stdout):
+              if char != "{":
+                  continue
+              try:
+                  item, _ = json.JSONDecoder().raw_decode(p.stdout[offset:])
+              except ValueError:
+                  continue
+              if item.get("success") is True and item.get("version") == expected:
+                  print("Verified", expected)
+                  break
+          else:
+              raise ValueError((expected, p.stdout[-400:], p.stderr[-400:]))
+          '@ | python - $exe $expected
+            if ($LASTEXITCODE) { throw "Expected $expected" }
           }
           Check-Version '0.1.2-beta.6'
           $bad = "$env:RUNNER_TEMP\truncated.nupkg"
@@ -89,13 +118,39 @@ jobs:
           if ($fail.ExitCode -eq 0) { throw 'Incomplete patch was accepted' }
           Check-Version '0.1.2-beta.6'
           $patch = Start-Process $updater -ArgumentList @('--silent','patch','--old',$base,'--delta',$delta.FullName,'--output',$target) -WindowStyle Hidden -PassThru -Wait
-          if ($patch.ExitCode -or (Get-FileHash $target).Hash -ne (Get-FileHash $full).Hash) { throw 'Delta reconstruction failed' }
+          if ($patch.ExitCode) { throw 'Delta reconstruction failed' }
+          $feed = (Get-Content packages/releases.beta.json -Raw | ConvertFrom-Json).Assets
+          foreach ($package in $full,$delta) {
+            $metadata = @($feed | Where-Object FileName -eq $package.Name)
+            if ($metadata.Count -ne 1 -or $metadata[0].SHA256 -ne (Get-FileHash $package).Hash) { throw 'Feed mismatch' }
+          }
+          # The native updater changes ZIP compression and order. Require identical extracted files.
+          @'
+          import hashlib, sys, zipfile
+          def payload(path):
+              files = {}
+              with zipfile.ZipFile(path) as archive:
+                  for item in archive.infolist():
+                      if item.is_dir():
+                          continue
+                      if item.filename in files:
+                          raise ValueError("Repeated path")
+                      with archive.open(item) as stream:
+                          files[item.filename] = hashlib.file_digest(stream, "sha256").digest()
+              return files
+          expected = payload(sys.argv[1])
+          if not expected or payload(sys.argv[2]) != expected:
+              raise ValueError("Package content differs")
+          print(len(expected), "file hashes verified")
+          '@ | python - $full.FullName $target
+          if ($LASTEXITCODE) { throw 'Reconstructed payload mismatch' }
           $apply = Start-Process $updater -ArgumentList @('--silent','apply','--norestart','--package',$target) -WindowStyle Hidden -PassThru -Wait
           if ($apply.ExitCode) { throw 'Upgrade failed' }
           Check-Version '0.1.2-beta.7'
           if ((Get-Content $settings -Raw | ConvertFrom-Json).updater_validation_sentinel -ne 'beta7') { throw 'Settings missing' }
           $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Citizen Astronomy (CAst).lnk"
-          if ((New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath -ne $app) { throw 'Shortcut mismatch' }
+          $linkTarget = (New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath
+          if (!(Test-Path $link) -or $linkTarget -notin @($app,(Get-InstalledExecutable))) { throw "Shortcut mismatch $linkTarget" }
           $entries = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
           if (!($entries | Where-Object { $_.DisplayName -like 'Citizen Astronomy*' -and $_.DisplayVersion -eq '0.1.2-beta.7' })) { throw 'Registration missing' }
-          .venv\Scripts\python scripts/check_packaged_research.py --exe $app
+          .venv\Scripts\python scripts/check_packaged_research.py --exe (Get-InstalledExecutable)
