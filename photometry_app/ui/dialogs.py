@@ -13483,6 +13483,8 @@ class SettingsDialog(QDialog):
             "Variable Ephemeris treats a star as up when its altitude is at least this value. Default 5°."
         )
         self._telescope_input = QLineEdit(settings.telescope)
+        self._telescope_input.setPlaceholderText('e.g. 14" Newtonian, RedCat 51')
+        self._telescope_input.setToolTip("Optional telescope or lens model name saved with your observing setup.")
         self._telescope_focal_length_input = QDoubleSpinBox()
         self._configure_optional_float_spin_box(self._telescope_focal_length_input, settings.telescope_focal_length_mm, 0.1, 100000.0, " mm", decimals=1, step=10.0)
         self._telescope_focal_length_input.valueChanged.connect(self._update_setup_derived_fields)
@@ -13491,6 +13493,11 @@ class SettingsDialog(QDialog):
         self._telescope_focal_ratio_input = QDoubleSpinBox()
         self._configure_optional_float_spin_box(self._telescope_focal_ratio_input, settings.telescope_focal_ratio, 0.1, 100.0, "", decimals=2, step=0.1)
         self._camera_input = QLineEdit(settings.camera)
+        self._camera_input.setPlaceholderText("e.g. ZWO ASI2600MM Pro, Moravian G2-3200")
+        self._camera_input.setToolTip(
+            "Camera model name for your setup notes and exports. "
+            "Sensor dimensions (in pixels) are read automatically from each image."
+        )
         self._camera_pixel_size_input = QDoubleSpinBox()
         self._configure_optional_float_spin_box(self._camera_pixel_size_input, settings.camera_pixel_size_um, 0.1, 1000.0, " um", decimals=2, step=0.1)
         self._camera_pixel_size_input.valueChanged.connect(self._update_setup_derived_fields)

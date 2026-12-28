@@ -12,9 +12,10 @@
           "title": "Open Cluster Flow",
           "requires": "Start Citizen Astronomy (CAst). If another workspace is open, choose **Mode → Choose Mode…** to reach the mode picker.",
           "actions": [
-            "Scroll down to **Interactive Simulations**. Click the **Cluster Flow** card outlined in the screenshot."
+            "Scroll down to **Interactive Simulations**. Click the **Cluster Flow** card outlined in the screenshot.",
+            "The mode opens on a forming cosmic web. For the cluster in these lessons, set **Version** to **Scientific**. Under **Scene**, set **Model** to **Cluster flow** and click **Apply scene & restart**."
           ],
-          "check": "The workspace opens with **CLUSTER FLOW** above the controls. After the filament network is ready, a glowing gas distribution appears and the simulation time begins to advance.",
+          "check": "The workspace opens with **CLUSTER FLOW** above the controls. After you apply the cluster scene, a glowing gas distribution appears and the simulation time begins to advance.",
           "image": "launch.webp",
           "alt": "The Simulations row of the CAst launcher with the Cluster Flow card highlighted.",
           "links": [
@@ -124,7 +125,7 @@
         {
           "id": "field",
           "title": "Switch from density to temperature",
-          "requires": "Open **View** in a live or replayed run. Click the **Camera motion** heading to collapse it if you need more room.",
+          "requires": "Open **View** in a live or replayed run. If the panel has a **Version** menu at the top, choose **Scientific**. Click the **Camera motion** heading to collapse it if you need more room.",
           "actions": [
             "Click the arrow beside **Display field** and select **Temperature**. Compare the pattern with **Gas density**, which shows where gas collects.",
             "If the field is too dim to inspect, move **Exposure** to the right a little. In the same menu, try **Gas speed** to see how fast gas moves or **Compression / shocks** to see where flows converge."

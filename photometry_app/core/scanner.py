@@ -104,6 +104,11 @@ def scan_fits_tree(root_path: Path, observation_timezone: str = "UTC") -> ScanRe
     )
 
 
+def discover_image_paths(root_path: Path) -> list[Path]:
+    """List the images a folder scan would inspect, without opening them."""
+    return [path for _object_name, path in _discover_candidate_paths(root_path)[0]]
+
+
 def _discover_candidate_paths(root_path: Path) -> tuple[list[tuple[str, Path]], dict[str, int]]:
     files_root = root_path / "Files"
     if files_root.exists():

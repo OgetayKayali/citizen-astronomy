@@ -79,6 +79,7 @@ vec3 traceKerrRay(vec2 pixel) {
         if(volume && volumeNear(1.0/u,state.n.z)) {
             KerrState mid=kerrStep(state,l,q,h*.5);
             float r=1.0/mid.radial.x,sigma=r*r+spin*spin*mid.n.z*mid.n.z;
+            volumeRise=next.n.z-state.n.z;
             volumeSample(normalize(mid.n).yzx,r,l,-mid.radial.y*r*r/(r*r-2.0*r+spin*spin),
                 mid.delay,h*sigma,light,transmission);
             if(transmission<.001) {

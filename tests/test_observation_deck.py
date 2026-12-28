@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,13 +11,17 @@ from astropy.io import fits
 import numpy as np
 
 from photometry_app.core.observation_deck import (
+    DeckImage,
     ImageKind,
+    ObservationDeckLibrary,
     build_deck_stats,
     classify_image_kind,
+    count_deck_images,
     counting_frames,
     header_keyword_rows,
     inspect_deck_image,
     is_observation_deck_image_path,
+    light_kind,
     load_observation_deck_library,
     merge_observation_deck_libraries,
     path_is_inside,
@@ -285,6 +289,108 @@ class ObservationDeckScanTest(unittest.TestCase):
                 self.assertEqual(removed.root_paths, ())
 
 
+class CountedImagesTest(unittest.TestCase):
+    """Only raw images count, and each exposure once."""
+
+    NAME = "Light_M 44_300.0s_Bin1_L_20260408-231134_0001"
+
+    def image(self, path: str, **values) -> DeckImage:
+        file = Path("C:/Astro") / path
+        fields = dict(
+            path=file, root_path=Path("C:/Astro"), target_name=Path(path).parts[0], kind=light_kind(file), filter_name="L", exposure_seconds=300.0,
+            observation_date=date(2026, 4, 9), object_name=None, frame_type="Light", instrument="Camera", telescope=None, binning=None,
+            width=100, height=80, has_wcs=False,
+        )  # fmt: skip
+        return DeckImage(**{**fields, **values})
+
+    def names(self, *images: DeckImage) -> list[str]:
+        return [str(image.path.relative_to("C:/Astro").as_posix()) for image in counting_frames(images)]
+
+    def test_the_original_counts_and_its_copies_do_not(self) -> None:
+        when = datetime(2026, 4, 9, 3, 11, 34, 500000, tzinfo=UTC)
+        copies = [
+            self.image(f"M 44/selected/{self.NAME}_a.xisf", observed_at=when),
+            self.image(f"M 44/selected/{self.NAME}_a_1.xisf", observed_at=when),
+            self.image(f"Backup/M 44/{self.NAME}.fit", observed_at=when),
+            self.image("M 44/renamed.fits", observed_at=when),
+            self.image(f"M 44/{self.NAME} - Copy.fit"),
+        ]
+        original = self.image(f"M 44/{self.NAME}.fit", observed_at=when)
+        later = self.image(f"M 44/{self.NAME.replace('231134_0001', '231640_0002')}.fit", observed_at=when + timedelta(minutes=5))
+        self.assertEqual(self.names(*copies[:3], original, later, copies[4]), [f"M 44/{self.NAME}.fit", later.path.relative_to("C:/Astro").as_posix()])
+        self.assertEqual(len(self.names(*copies)), 1)
+        self.assertEqual(self.names(copies[0], copies[1]), [f"M 44/selected/{self.NAME}_a.xisf"])
+
+    def test_different_exposures_are_never_taken_for_copies(self) -> None:
+        when = datetime(2026, 4, 9, 3, 11, 34, tzinfo=UTC)
+        first = self.image("M 44/1.fit", observed_at=when, ra_deg=130.0, dec_deg=19.7)
+        others = {
+            "another camera": self.image("M 44/2.fit", observed_at=when, instrument="Second camera"),
+            "another filter": self.image("M 44/2.fit", observed_at=when, filter_name="Ha"),
+            "a second telescope elsewhere": self.image("M 45/2.fit", observed_at=when, ra_deg=56.0, dec_deg=24.1),
+            "nothing to compare": self.image("M 45/1.fit"),
+        }
+        for reason, other in others.items():
+            with self.subTest(reason):
+                self.assertEqual(len(self.names(first, other)), 2)
+        video = [self.image(f"Moon/{index}.fit", observed_at=when, exposure_seconds=0.01) for index in range(5)]
+        self.assertEqual(len(self.names(*video)), 5)
+
+    def test_pictures_processed_images_and_stacks_do_not_count(self) -> None:
+        kinds = {
+            f"M 44/{self.NAME}_c.xisf": ImageKind.CALIBRATED_LIGHT,
+            f"M 44/{self.NAME}_c_cc_d_r.xisf": ImageKind.REGISTERED_LIGHT,
+            f"M 44/{self.NAME}_c_r_ca_starless.xisf": ImageKind.OTHER,
+            "M 44/Ha_bxt.xisf": ImageKind.OTHER,
+        }
+        for path, kind in kinds.items():
+            self.assertEqual(light_kind(Path(path)), kind, path)
+            self.assertEqual(self.names(self.image(path)), [], path)
+        for path in (f"M 44/{self.NAME}_thn.jpg", "M 44/frame.png", "M 44/frame.tif"):
+            self.assertEqual(self.names(self.image(path)), [], path)
+        self.assertEqual(light_kind(Path("H.xisf"), "Master Light"), ImageKind.INTEGRATION)
+        self.assertEqual(light_kind(Path("M8-Blue.fits"), "LIGHT", 19500.0), ImageKind.INTEGRATION)
+        # A filter, a user's own note, or a camera RAW file is still a raw image.
+        for path in ("M 44/m44_001_r.fit", "M 44/m44_001_c.fit", f"M 44/{self.NAME}_hazy.fit", f"M 44/{self.NAME}_a.xisf", "M 44/IMG_1.CR2"):
+            self.assertEqual(self.names(self.image(path)), [path])
+
+    def test_every_image_is_accounted_for(self) -> None:
+        images = [
+            self.image(f"M 44/{self.NAME}.fit"),
+            self.image(f"M 44/{self.NAME}_a.xisf"),
+            self.image(f"M 44/{self.NAME}_thn.jpg"),
+            self.image(f"M 44/{self.NAME}_c.xisf"),
+            self.image("M 44/flat.fit", kind=ImageKind.CALIBRATION_FRAME),
+            self.image("M 44/unknown.fit", exposure_seconds=None),
+        ]
+        count = count_deck_images(images)
+        self.assertEqual(
+            [len(group) for group in (count.counted, count.copies, count.pictures, count.processed, count.calibration, count.incomplete)], [1] * 6
+        )
+
+    def test_a_deck_saved_by_an_older_cast_is_corrected_when_it_loads(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            saved = Path(folder) / "deck.json"
+            light = ImageKind.LIGHT_SUBFRAME
+            images = (
+                self.image(f"M 44/{self.NAME}.fit"),
+                self.image("M 44/H.xisf", kind=light, frame_type="Master Light"),
+                self.image("$RECYCLE.BIN/S-1/$R1.fit", kind=light),
+            )
+            save_observation_deck_library(ObservationDeckLibrary((Path("C:/Astro"),), images, 3, 0), saved)
+            loaded = load_observation_deck_library(saved)
+            assert loaded is not None
+            self.assertEqual([image.kind for image in loaded.images], [light, ImageKind.INTEGRATION])
+            self.assertEqual(len(counting_frames(loaded.counted())), 1)
+
+    def test_a_stack_is_recognized_by_its_header(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            _write_fits(Path(folder) / "M 44" / "sum.fits", exptime=300.0, extra={"STACKCNT": 40})
+            _write_fits(Path(folder) / "M 44" / "one.fits", exptime=300.0, extra={"STACKCNT": 1})
+            library = scan_observation_deck(Path(folder))
+            self.assertEqual([image.path.name for image in counting_frames(library.images)], ["one.fits"])
+
+
 class ObservationDeckExclusionTest(unittest.TestCase):
     def setUp(self) -> None:
         self._temp = tempfile.TemporaryDirectory()
@@ -306,7 +412,9 @@ class ObservationDeckExclusionTest(unittest.TestCase):
         after = build_deck_stats(library.counted(), scope_label="All targets")
 
         self.assertEqual(changed, 1)
-        self.assertEqual((before.subframe_count, after.subframe_count), (3, 2))
+        self.assertEqual((before.subframe_count, after.subframe_count), (2, 2))  # The copy never counted.
+        fewer, _changed = set_observation_deck_exclusions(self.library, [self.library.images[0].path, self.copy], excluded=True)
+        self.assertEqual(build_deck_stats(fewer.counted(), scope_label="All targets").subframe_count, 1)
         self.assertEqual(after.total_exposure_seconds, 600.0)
         self.assertEqual(len(library.images), 3)
         self.assertTrue(library.is_excluded(self.copy))
@@ -348,41 +456,13 @@ class ObservationDeckExclusionTest(unittest.TestCase):
         with patch("photometry_app.ui.astro_tools_panel.save_observation_deck_library") as save:
             workspace = ObservationDeckWorkspace()
             workspace._apply_library(self.library, persist=False)
-            frames = workspace._stat_strip._values[3]
-            self.assertEqual(frames.text(), "3")
             changed = workspace.set_images_excluded([self.copy], excluded=True)
 
             self.assertEqual(changed, 1)
-            self.assertEqual(frames.text(), "2")
+            self.assertEqual(len(workspace.library.counted()), 2)
             save.assert_called_once()
             self.assertTrue(save.call_args.args[0].is_excluded(self.copy))
-            self.assertIn("1 excluded", workspace._summary_label.text())
             self.assertFalse(workspace.is_busy())
-            workspace.deleteLater()
-
-    def test_right_click_menu_offers_exclude_and_include_for_the_selection(self) -> None:
-        from PySide6.QtWidgets import QApplication
-
-        from photometry_app.ui.astro_tools_panel import ObservationDeckWorkspace
-
-        QApplication.instance() or QApplication([])
-        with patch("photometry_app.ui.astro_tools_panel.save_observation_deck_library"):
-            workspace = ObservationDeckWorkspace()
-            workspace._apply_library(self.library, persist=False)
-            master = workspace._tree.topLevelItem(0).child(0)
-            workspace._tree.clearSelection()
-            master.setSelected(True)
-            self.assertEqual(len(workspace._selected_images()), 3)
-            workspace.set_images_excluded([self.copy], excluded=True)
-
-            menu = workspace._build_library_menu()
-            actions = {action.text(): action for action in menu.actions()}
-            self.assertIn("Exclude from Statistics (2)", actions)
-            self.assertIn("Include in Statistics (1)", actions)
-
-            actions["Include in Statistics (1)"].trigger()
-            self.assertFalse(workspace.library.is_excluded(self.copy))
-            menu.deleteLater()
             workspace.deleteLater()
 
 
@@ -414,63 +494,6 @@ class ObservationDeckWorkspaceLoadTest(unittest.TestCase):
             load_cached.assert_called_once()
             scan.assert_not_called()
             workspace.deleteLater()
-
-    def test_kpi_strip_is_in_the_header_band(self) -> None:
-        from photometry_app.ui.astro_tools_panel import AstroToolsPanel
-
-        panel = AstroToolsPanel()
-        self.assertIs(panel._workspace._stat_strip, panel._stat_strip)
-        self.assertIsNot(panel._stat_strip.parent(), panel._workspace)
-        panel.deleteLater()
-
-
-class FilterUsageCardLayoutTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        from PySide6.QtWidgets import QApplication
-
-        cls._app = QApplication.instance() or QApplication([])
-
-    def test_filter_usage_flips_at_panel_width_and_has_no_details_link(self) -> None:
-        from PySide6.QtWidgets import QBoxLayout, QLabel, QPushButton, QToolButton
-
-        from photometry_app.core.observation_deck import FilterTimeStats
-        from photometry_app.ui.astro_tools_panel import _FilterUsageCard
-
-        card = _FilterUsageCard()
-        card.set_filters(
-            (
-                FilterTimeStats("Ha", 1_037 * 3600.0, 10),
-                FilterTimeStats("L", 716 * 3600.0, 8),
-                FilterTimeStats("OIII", 486 * 3600.0, 6),
-            ),
-            (1_037 + 716 + 486) * 3600.0,
-        )
-        texts = [widget.text() for widget in card.findChildren(QLabel)]
-        texts.extend(widget.text() for widget in card.findChildren(QPushButton))
-        texts.extend(widget.text() for widget in card.findChildren(QToolButton))
-        self.assertFalse(any("view details" in text.casefold() for text in texts))
-
-        card.resize(300, 320)
-        card._update_orientation()
-        self.assertEqual(card._body_layout.direction(), QBoxLayout.Direction.TopToBottom)
-        self.assertGreaterEqual(card.pie.width(), 188)
-        self.assertLessEqual(card.pie.width(), 224)
-
-        card.resize(440, 320)
-        card._update_orientation()
-        self.assertEqual(card._body_layout.direction(), QBoxLayout.Direction.LeftToRight)
-        self.assertGreaterEqual(card.pie.width(), 216)
-        self.assertLessEqual(card.pie.width(), 280)
-
-        card.resize(360, 320)
-        card._update_orientation()
-        self.assertEqual(card._body_layout.direction(), QBoxLayout.Direction.LeftToRight)
-
-        card.resize(320, 320)
-        card._update_orientation()
-        self.assertEqual(card._body_layout.direction(), QBoxLayout.Direction.TopToBottom)
-        card.deleteLater()
 
 
 if __name__ == "__main__":

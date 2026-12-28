@@ -349,6 +349,27 @@ class AstrometryNetClientTest(unittest.TestCase):
         self.assertGreaterEqual(match_count, 30)
         self.assertLess(rms_pixels, 0.4)
 
+    def test_rotated_wcs_scales_zero_based_positions_on_each_axis(self) -> None:
+        for transform in ("CD", "PC"):
+            with self.subTest(transform=transform):
+                header = Header()
+                header.update({"NAXIS": 2, "NAXIS1": 200, "NAXIS2": 120,
+                               "CTYPE1": "RA---TAN", "CTYPE2": "DEC--TAN",
+                               "CRPIX1": 53.25, "CRPIX2": 31.5, "CRVAL1": 10., "CRVAL2": 20.})
+                if transform == "PC":
+                    header.update({"CDELT1": .00027, "CDELT2": .00027})
+                matrix = np.array([[-.8, .6], [.6, .8]]) * (.00027 if transform == "CD" else 1.)
+                for i,j in np.ndindex(2,2):
+                    header[f"{transform}{i+1}_{j+1}"] = matrix[i,j]
+                source = celestial_wcs(header)
+                scaled = scale_wcs_pixel_grid(source, source_width=200, source_height=120,
+                                              target_width=400, target_height=60)
+                x, y = np.array([0., 52.25, 171.]), np.array([0., 30.5, 106.])
+                sky = source.pixel_to_world_values(x, y)
+                np.testing.assert_allclose(scaled.world_to_pixel_values(*sky), [2*x, .5*y], atol=1e-6)
+                self.assertEqual(scaled.pixel_shape, (400, 60))
+                np.testing.assert_allclose(source.wcs.crpix, [53.25, 31.5])
+
     def test_scale_wcs_pixel_grid_doubles_image_coordinates(self) -> None:
         header = Header()
         header["NAXIS"] = 2
@@ -415,6 +436,84 @@ class AstrometryNetClientTest(unittest.TestCase):
         self.assertTrue(valid)
         self.assertEqual(reasons, [])
         self.assertEqual(celestial_wcs(header).pixel_n_dim, 2)
+
+    def test_validate_wcs_rejects_header_without_scale_or_transform_keywords(self) -> None:
+        header = Header()
+        header["NAXIS"] = 2
+        header["NAXIS1"] = 2184
+        header["NAXIS2"] = 1472
+        header["CTYPE1"] = "RA---TAN"
+        header["CTYPE2"] = "DEC--TAN"
+        header["CRPIX1"] = 1092
+        header["CRPIX2"] = 736
+        header["CRVAL1"] = 118.575331770819
+        header["CRVAL2"] = 22.1707025508142
+        header["RA"] = 118.575331770819
+        header["DEC"] = 22.1707025508142
+        header["SCALE"] = 0.878445
+        header["PIXSCALE"] = 0.878445
+        header["ANGLE"] = 179.13
+        header["FOCALLEN"] = 1594
+        header["XPIXSZ"] = 6.8
+        header["YPIXSZ"] = 6.8
+
+        valid, reasons = validate_wcs(header)
+
+        self.assertFalse(valid)
+        self.assertTrue(any("scale/transform" in reason.lower() for reason in reasons), msg=str(reasons))
+        seed = infer_metadata_wcs_seed(header, 2184, 1472)
+        self.assertIsNotNone(seed)
+        assert seed is not None
+        self.assertAlmostEqual(seed.pixel_scale_x_arcsec, 0.878445, places=5)
+
+    def test_validate_wcs_rejects_implausible_default_scale_and_singular_matrix(self) -> None:
+        dummy_scale = Header()
+        dummy_scale["CTYPE1"] = "RA---TAN"
+        dummy_scale["CTYPE2"] = "DEC--TAN"
+        dummy_scale["CRPIX1"] = 1092
+        dummy_scale["CRPIX2"] = 736
+        dummy_scale["CRVAL1"] = 118.57
+        dummy_scale["CRVAL2"] = 22.17
+        dummy_scale["CDELT1"] = 1.0
+        dummy_scale["CDELT2"] = 1.0
+
+        valid_dummy, reasons_dummy = validate_wcs(dummy_scale)
+        self.assertFalse(valid_dummy)
+        self.assertTrue(any("plausible" in reason.lower() for reason in reasons_dummy), msg=str(reasons_dummy))
+
+        singular = Header()
+        singular["CTYPE1"] = "RA---TAN"
+        singular["CTYPE2"] = "DEC--TAN"
+        singular["CRPIX1"] = 500.0
+        singular["CRPIX2"] = 500.0
+        singular["CRVAL1"] = 10.0
+        singular["CRVAL2"] = 20.0
+        singular["CD1_1"] = -0.00024
+        singular["CD1_2"] = 0.0
+        singular["CD2_1"] = 0.0
+        singular["CD2_2"] = 0.0
+
+        valid_singular, _ = validate_wcs(singular)
+        self.assertFalse(valid_singular)
+
+    def test_validate_wcs_accepts_pc_matrix_with_unit_cdelt(self) -> None:
+        header = Header()
+        header["CTYPE1"] = "RA---TAN"
+        header["CTYPE2"] = "DEC--TAN"
+        header["CRPIX1"] = 1092.0
+        header["CRPIX2"] = 736.0
+        header["CRVAL1"] = 118.57
+        header["CRVAL2"] = 22.17
+        header["PC1_1"] = 0.00024388
+        header["PC1_2"] = -3.73e-06
+        header["PC2_1"] = 3.57e-06
+        header["PC2_2"] = 0.00024398
+        header["CDELT1"] = 1.0
+        header["CDELT2"] = 1.0
+
+        valid, reasons = validate_wcs(header)
+        self.assertTrue(valid, msg=str(reasons))
+        self.assertEqual(reasons, [])
 
     def test_prepare_plate_solve_input_keeps_jpeg_source_file(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

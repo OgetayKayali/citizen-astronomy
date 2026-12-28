@@ -23,7 +23,7 @@ env:
 
 jobs:
   build:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'v')
+    if: github.event_name == 'workflow_dispatch' || (startsWith(github.event.release.tag_name, 'v') && !contains(github.event.release.assets.*.name, 'CitizenAstronomy-macos-arm64-unsigned.zip'))
     runs-on: macos-15
     timeout-minutes: 90
     env:

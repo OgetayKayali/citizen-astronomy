@@ -11,10 +11,12 @@ from typing import TYPE_CHECKING, TypeVar
 from PySide6.QtCore import QObject, Qt, QThread, Signal
 
 from photometry_app.app_metadata import application_install_path
+from photometry_app.assistant.deck_science_tools import DeckSearchState
 from photometry_app.assistant.program_map import mode_info
 from photometry_app.assistant.tools import ToolCancelled, ToolFailure
 from photometry_app.core.models import AppMode
-from photometry_app.core.observation_deck import ObservationDeckLibrary
+from photometry_app.core.deck_science import SearchSeries
+from photometry_app.core.observation_deck import DeckImage, ObservationDeckLibrary
 
 if TYPE_CHECKING:
     from photometry_app.ui.astro_tools_panel import ObservationDeckWorkspace
@@ -52,6 +54,10 @@ class UiInvoker(QObject):
         if request.error is not None:
             raise request.error
         return request.result  # type: ignore[return-value]
+
+    def post(self, function: Callable[[], object]) -> None:
+        """Run on the UI thread when it is free, without waiting for the result."""
+        self._requested.emit(_UiCall(function))
 
     def _run(self, request: object) -> None:
         if not isinstance(request, _UiCall):
@@ -113,6 +119,29 @@ class MainWindowAssistantBridge:
 
     def set_deck_exclusions(self, paths: tuple[Path, ...], excluded: bool, cancel_event: threading.Event) -> int:
         return self._invoker.call(lambda: self._deck().set_images_excluded(paths, excluded=excluded), cancel_event)
+
+    def store_deck_index(self, images: tuple[DeckImage, ...], cancel_event: threading.Event) -> None:
+        self._invoker.call(lambda: self._deck().store_sky_index(images), cancel_event)
+
+    def start_deck_search(self, series: tuple[SearchSeries, ...], goal: str, cancel_event: threading.Event) -> None:
+        def start() -> None:
+            if not self._deck().start_science_search(series, goal):
+                raise ToolFailure("The Observation Deck is busy. Try again when it finishes.")
+
+        self._invoker.call(start, cancel_event)
+
+    def deck_search_state(self, cancel_event: threading.Event) -> DeckSearchState:
+        def read() -> DeckSearchState:
+            science = self._deck().science
+            return DeckSearchState(
+                running=science.is_running(), message=science.progress_message, report=science.report, error=science.last_error
+            )
+
+        return self._invoker.call(read, cancel_event)
+
+    def cancel_deck_search(self) -> None:
+        # Posted, not awaited: the UI thread may itself be waiting for this chat to stop.
+        self._invoker.post(lambda: self._deck().science.cancel_search())
 
     def protected_roots(self) -> list[Path]:
         roots: list[Path] = []

@@ -2056,6 +2056,11 @@ class CatalogService:
         return stars
 
 
+    def query_variable_stars(self, center_ra_deg: float, center_dec_deg: float, radius_deg: float) -> list[CatalogStar]:
+        """Known variable stars from VSX in one cone."""
+        return self._query_vsx(SkyCoord(center_ra_deg * u.deg, center_dec_deg * u.deg), radius_deg * u.deg)
+
+
     def _query_vsx(self, center: SkyCoord, radius: u.Quantity) -> list[CatalogStar]:
 
         tables = self._query_vizier_region(center, radius, "B/vsx/vsx", columns=["*"])

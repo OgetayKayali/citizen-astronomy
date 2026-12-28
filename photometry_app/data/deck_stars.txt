@@ -1,0 +1,5 @@
+deck_stars.bin holds the 25,503 stars brighter than V = 7.5 from the Hipparcos Catalogue (ESA, 1997, ESA SP-1200),
+read from HEASARC. Each record is 5 bytes, little-endian and sorted from bright to faint:
+  uint16 right ascension  (value / 65536 * 360 degrees)
+  int16  declination      (value / 32767 * 90 degrees)
+  uint8  V magnitude      (value / 20 - 2)

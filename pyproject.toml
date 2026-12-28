@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "citizen-photometry"
-version = "0.1.2b7"
+version = "0.1.2b8"
 description = "Desktop tool for citizen-science photometry from FITS image series."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -57,6 +57,8 @@ photometry_app = [
     "data/constellations.json",
     "data/constellations.lines.json",
     "data/earth_blue_marble.jpg",
+    "data/deck_stars.bin",
+    "data/deck_stars.txt",
     "data/earth_blue_marble.txt",
     "data/exoclock_transits.json",
     "data/globular_clusters.json",

@@ -20,7 +20,7 @@ from photometry_app.assistant.providers import DEFAULT_PROVIDER_ID as DEFAULT_AI
 from photometry_app.assistant.providers import PROVIDER_IDS as AI_PROVIDER_IDS
 from photometry_app.assistant.providers import REASONING_EFFORT_DEFAULT as DEFAULT_AI_REASONING_EFFORT
 from photometry_app.assistant.providers import normalize_provider_id, normalize_reasoning_effort
-from photometry_app.core.target_markers import coerce_asteroid_visual_marker_style
+from photometry_app.core.target_markers import coerce_asteroid_visual_marker_style, coerce_target_field_marker_style
 from photometry_app.core.tracking_sweep import sweep_algorithm, sweep_backend
 from photometry_app.core.scan_comps import DEFAULT_COMPS_PER_SET
 from photometry_app.core.models import (
@@ -781,6 +781,14 @@ class AppSettings:
     asteroid_target_marker_line_width: float = 4.0
 
     asteroid_blink_frame_duration_ms: int = 50
+
+    transient_marker_style: str = "target"
+
+    transient_marker_color: str = "#ef4444"
+
+    transient_marker_line_width: float = 2.0
+
+    transient_marker_show_labels: bool = True
 
     asteroid_show_ra_dec: bool = True
 
@@ -2277,6 +2285,19 @@ def _settings_from_payload(payload: dict[str, object], config_path: Path, use_la
 
         asteroid_blink_frame_duration_ms=min(2000, max(50, int(payload.get("asteroid_blink_frame_duration_ms", 50)))),
 
+        # Start from the asteroid shape and color until a transient marker has been saved.
+        transient_marker_style=coerce_target_field_marker_style(
+            payload.get("transient_marker_style", _coerce_asteroid_visual_marker_style(payload.get("asteroid_visual_marker_style")))
+        ),
+
+        transient_marker_color=_coerce_hex_color(
+            payload.get("transient_marker_color", payload.get("asteroid_target_marker_line_color")), default="#ef4444"
+        ),
+
+        transient_marker_line_width=min(8.0, max(0.5, float(payload.get("transient_marker_line_width", 2.0)))),
+
+        transient_marker_show_labels=bool(payload.get("transient_marker_show_labels", True)),
+
         asteroid_show_ra_dec=bool(payload.get("asteroid_show_ra_dec", True)),
 
         asteroid_equatorial_grid_enabled=bool(payload.get("asteroid_equatorial_grid_enabled", False)),
@@ -3018,6 +3039,14 @@ def _settings_payload(settings: AppSettings, config_base_path: Path) -> dict[str
         "asteroid_target_marker_line_width": min(8.0, max(0.5, float(settings.asteroid_target_marker_line_width))),
 
         "asteroid_blink_frame_duration_ms": min(2000, max(50, int(settings.asteroid_blink_frame_duration_ms))),
+
+        "transient_marker_style": coerce_target_field_marker_style(settings.transient_marker_style),
+
+        "transient_marker_color": _coerce_hex_color(settings.transient_marker_color, default="#ef4444"),
+
+        "transient_marker_line_width": min(8.0, max(0.5, float(settings.transient_marker_line_width))),
+
+        "transient_marker_show_labels": bool(settings.transient_marker_show_labels),
 
         "asteroid_show_ra_dec": bool(settings.asteroid_show_ra_dec),
 

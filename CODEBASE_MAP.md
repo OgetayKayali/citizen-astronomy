@@ -302,7 +302,7 @@ Worker count fields of `0` typically mean “auto” via `resolve_*` helpers in 
 | `hr_diagram` | HR Diagram | Explore card |
 | `distance_map` | Distance Map | Explore card |
 | `astrostack` | Deep Stack | Explore card |
-| `astro_tools` | Observation Deck | **Menu only** — not on launcher cards |
+| `astro_tools` | Observation Deck | Launcher top bar and status strip, not a card |
 
 ### Mode switch flow
 
@@ -330,7 +330,7 @@ Worker count fields of `0` typically mean “auto” via `resolve_*` helpers in 
 | Sky Atlas (`SKY_VIEW`) | Sky View panel + GL/moon/star modules | `sky_atlas*`, `milky_way_*` | `SkyAtlasCustomOverlayImportWorker`; async inside GL/moon |
 | Sky Explorer | Explorer panel | `sky_explorer`, `survey_images`, `catalogs` | `SkyExplorerWorker`, `SkyExplorerSurveyWorker`, `SkyExplorerDetectWorker` |
 | Distance Map | `distance_map_view.DistanceMapPanel` | `distance_map`, `distance_map_display`, `distance_map_clusters` | `DistanceMapWorker` |
-| Observation Deck | `astro_tools_panel.AstroToolsPanel` | `observation_map` | `ObservationMapScanWorker` (panel-local) |
+| Observation Deck | `astro_tools_panel.AstroToolsPanel`, `deck_overview.DeckOverview`, `deck_sky_map.DeckSkyMap`, `deck_charts`, `deck_style` (colors from the CAst theme), `deck_science_view.DeckScienceView` (Briefing) | `observation_deck`, `deck_objects`, `deck_moves` (follows moved files), `deck_science`, `deck_reports`, `observation_map` | `ObservationDeckScanWorker`, `DeckPlanWorker`, `DeckSearchWorker` (panel-local) |
 
 ### Launcher card assets (`assets/mode_launcher/`)
 
@@ -449,6 +449,12 @@ Worker count fields of `0` typically mean “auto” via `resolve_*` helpers in 
 | Module | Role |
 |--------|------|
 | `observation_map.py` | Observation coverage / contribution map data |
+| `observation_deck.py` | Archive library: scan, classify, count raw exposures once, statistics, exclusions, sky positions |
+| `deck_science.py` | Plan and run science searches over the library (read-only); vet and grade candidates |
+| `deck_objects.py` | Group images into objects with true frames, nights and exposures (read-only) |
+| `deck_previews.py` | Stretched preview pictures, cached in CAst's data folder |
+| `deck_cutouts.py` | Before, now and difference pictures of one finding (read-only) |
+| `deck_reports.py` | Save search reports, the user's decisions and seen-image counts beside the deck database |
 
 ### 9.11 Sky Atlas & Milky Way
 
@@ -532,7 +538,7 @@ Large dialog suite (~11k lines). Major public dialogs:
 | Module | Mode | Role |
 |--------|------|------|
 | `distance_map_view.py` | Distance Map | Panel + 3D GL view |
-| `astro_tools_panel.py` | Observation Deck | Calendar / contribution map UI |
+| `astro_tools_panel.py` | Observation Deck | Panel with the Overview and Briefing pages; loads, scans and saves the library |
 | `sky_view_star_renderer.py` | Sky Atlas | GPU/CPU star PSF renderer |
 | `sky_view_milky_way_gl.py` | Sky Atlas | OpenGL MW tile layer |
 | `sky_view_milky_way_pixel_probe_support.py` | Sky Atlas | Debug pixel probe |
@@ -883,7 +889,7 @@ From `pyproject.toml` (Python ≥ 3.11):
 | Milky Way tiles | `core/milky_way_assets.py`, `ui/sky_view_milky_way_gl.py` |
 | Moon | `ui/moon_system.py` |
 | Distance Map | `core/distance_map*.py`, `ui/distance_map_view.py` |
-| Observation Deck | `core/observation_map.py`, `ui/astro_tools_panel.py` |
+| Observation Deck | `core/observation_deck.py`, `core/deck_*.py`, `ui/astro_tools_panel.py`, `ui/deck_*.py` |
 | Background jobs | `ui/workers.py` |
 | Dialogs | `ui/dialogs.py` |
 | Mode launcher | `ui/mode_launcher.py` |

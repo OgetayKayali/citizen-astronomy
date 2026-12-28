@@ -307,6 +307,27 @@ class TestResearchPanel(unittest.TestCase):
         self.assertTrue(p.refresh.isVisible())
         self.assertIn("No campaigns",p.results.findChild(QLabel).text())
 
+    def test_four_campaigns_preserve_survey_memberships_and_filters(self):
+        p = self.panel
+        p.enable_navigation()
+        engines = ("ztf-deep","nea-track","solar-survey","tess-eb","tess-diff")
+        rows = [dict(campaign(name, joined=i < 2), engine_version=f"cast-{name}-v1")
+                for i, name in enumerate(engines)]
+        self.login(*rows)
+        self.assertEqual(p.overview.cards.count(), 4)
+        self.assertEqual(p.joined_only.text(), "Joined (1)")
+        p._browse_campaigns("")
+        buttons = {g.findChild(QLabel,"campaignTitle").text():g.findChild(QPushButton)
+                   for g in p.results.findChildren(QFrame,"campaignGroup") if g.isVisible()}
+        self.assertEqual(set(buttons), {"Asteroid","Comet","Exoplanet","Variable Star"})
+        buttons["Asteroid"].click()
+        self.assertEqual(len(self.visible_cards()), 2)
+        p._browse_campaigns("Exoplanet")
+        card, = self.visible_cards()
+        self.assertEqual(card.findChild(QLabel,"campaignTitle").text(), "tess-diff")
+        self.assertEqual([r["id"] for r in p._campaigns], [r["id"] for r in rows])
+        self.assertEqual(len(self.connection.calls), 2)
+
     def test_binary_survey_offers_cpu_worker(self):
         self.login(dict(campaign("Binary Star Survey"), engine_version="cast-tess-eb-v1"))
         card, = self.visible_cards()
@@ -321,6 +342,11 @@ class TestResearchPanel(unittest.TestCase):
         self.login(dict(campaign("ZTF"), archive_mode="both"),
                    dict(campaign("TESS"), engine_version="cast-tess-diff-v1"),
                    dict(campaign("NEA"), engine_version="cast-nea-track-v1", archive_mode="both"))
+        for name in ("Exoplanet", "Asteroid"):
+            group = next(g for g in self.panel.results.findChildren(QFrame, "campaignGroup")
+                         if g.isVisible() and name in g.findChild(QPushButton).accessibleName())
+            group.findChild(QPushButton).click()
+            self.app.processEvents()
         ztf, tess, nea = [" ".join(label.text() for label in card.findChildren(QLabel))
                           for card in self.visible_cards()]
         self.assertIn("1.92 GB per batch", ztf)
@@ -375,7 +401,8 @@ class TestResearchPanel(unittest.TestCase):
         self.assertEqual(campaign_kind(dict(title="TESS Binary Star Survey")), "binary")
         self.assertEqual(campaign_kind(dict(title="A future project")), "observatory")
         kinds = {r["title"] for r in rows}
-        self.assertEqual({a.kind for a in overview.shelf.findChildren(CampaignArt) if a.isVisible()}, kinds)
+        self.assertEqual({a.kind for a in overview.shelf.findChildren(CampaignArt) if a.isVisible()},
+                         {"asteroid", "exoplanet", "binary"})
         for kind in kinds | {"observatory"}:
             self.assertFalse(_picture(kind).isNull(), kind)
         overview.primary.click()
@@ -503,6 +530,26 @@ class TestResearchPanel(unittest.TestCase):
         self.assertIsNone(p._pinned_key)
         p.shutdown()
         self.assertFalse(p._journal_pages)
+
+    def test_report_distinguishes_third_checks_from_personal_matches(self):
+        item = dict(title="Survey", batch_key="tile", received_at="2026-12-20T00:00:00Z",
+                    label="Desktop", verdict="pending", run_rc=100, earned=100,
+                    tracks=0, unmatched=0, engine_version="cast-ztf-deep-v1")
+        for state, stage, message in [
+            ("disputed", "third_check", "third independent check"),
+            ("disputed", "three_returned", "Three reports are in"),
+            ("held", "outside_pair", "Your result differed"),
+            ("reproduced", None, "Two volunteers found matching results"),
+            ("disputed", None, "comparison needs further review"),
+        ]:
+            with self.subTest(stage=stage, state=state):
+                card = self.panel._report_card(dict(item, analysis=state, review_stage=stage))
+                text = " ".join(label.text() for label in card.findChildren(QLabel))
+                self.assertIn(message, text)
+                self.assertIn("100 RC earned", text)
+                if stage:
+                    self.assertNotIn("Two volunteers found matching results", text)
+                card.deleteLater()
 
     def test_spotlight_only_shows_checked_leads_and_links_to_the_report(self):
         self.panel.enable_navigation()

@@ -18,6 +18,21 @@ _SCENES = {
 }
 
 
+def campaign_family(row):
+    """A missing/unknown engine keeps its own entry and original join target."""
+    return {"cast-ztf-deep-v1": "Asteroid", "cast-nea-track-v1": "Asteroid",
+            "cast-solar-survey-v1": "Comet", "cast-tess-diff-v1": "Exoplanet",
+            "cast-tess-eb-v1": "Variable Star", "cast-oc-survey-v1": "Variable Star"}.get(
+                row.get("engine_version"))
+
+
+def campaign_groups(rows):
+    groups = {}
+    for row in rows:
+        groups.setdefault(campaign_family(row) or row["id"], []).append(row)
+    return groups
+
+
 def campaign_kind(campaign):
     """Prefer the actual search engine. Older catalog and history rows may lack one."""
     engine = campaign.get("engine_version") or ""

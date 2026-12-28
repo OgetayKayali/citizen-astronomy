@@ -40,6 +40,7 @@ from photometry_app.core.models import (
 
 from photometry_app.core.settings import (
     AppSettings,
+    _settings_from_payload,
     DEFAULT_ASTROMETRY_TIMEOUT_SECONDS,
     DEFAULT_EPHEMERIS_MIN_ALTITUDE_DEG,
     ObservingSitePreset,
@@ -100,6 +101,16 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(normalize_astrometry_timeout_seconds(99999), 3600)
         self.assertEqual(normalize_astrometry_timeout_seconds("600"), 600)
         self.assertEqual(resolve_astrometry_timeout_seconds(None), DEFAULT_ASTROMETRY_TIMEOUT_SECONDS)
+
+    def test_transient_marker_starts_from_the_saved_asteroid_marker(self) -> None:
+        config_path = Path(self._config_dir.name) / "settings.json"
+        payload = {"asteroid_visual_marker_style": "brackets", "asteroid_target_marker_line_color": "#00ff88"}
+        for saved, expected in (
+            (payload, ("brackets", "#00ff88")),
+            ({**payload, "transient_marker_style": "none", "transient_marker_color": "#ffffff"}, ("none", "#ffffff")),
+        ):
+            loaded = _settings_from_payload(saved, config_path, False)
+            self.assertEqual((loaded.transient_marker_style, loaded.transient_marker_color), expected)
 
     def test_settings_round_trip_preserves_comparison_pair_method(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -2155,6 +2166,14 @@ class SettingsTest(unittest.TestCase):
 
                 asteroid_target_marker_line_width=4.5,
 
+                transient_marker_style="none",
+
+                transient_marker_color="#22d3ee",
+
+                transient_marker_line_width=3.5,
+
+                transient_marker_show_labels=False,
+
                 asteroid_mp4_export_scale_percent=175,
 
                 image_equatorial_grid_enabled=True,
@@ -2206,6 +2225,12 @@ class SettingsTest(unittest.TestCase):
             self.assertEqual(loaded.asteroid_target_marker_outline_color, "#1f2937")
 
             self.assertEqual(loaded.asteroid_target_marker_line_width, 4.5)
+
+            self.assertEqual(
+                (loaded.transient_marker_style, loaded.transient_marker_color,
+                 loaded.transient_marker_line_width, loaded.transient_marker_show_labels),
+                ("none", "#22d3ee", 3.5, False),
+            )
 
             self.assertEqual(loaded.asteroid_mp4_export_scale_percent, 175)
 

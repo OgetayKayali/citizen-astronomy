@@ -8,10 +8,10 @@ The example shows the field of SN 2019giy in four public ZTF exposures. In the s
 
 ## How It Works
 
-1. Choose **Mode > Transient Finder**. Click **Open** and select the folder containing the repeated images. The first image appears as a preview. To change folders later, use **File > Open Folder** (`Ctrl+Shift+O`).
+1. Choose **Mode > Transient Finder**. Click **Open** and select the folder containing the repeated images. The first image appears as a preview. Step through the other images with the controls below it. To change folders later, click the folder name beside **Search** or use **File > Open Folder** (`Ctrl+Shift+O`).
 2. For a first run, keep **Min Frames** at 2, **Threshold** at 5.0 sigma, **ROI** at 3% and **PSF** at **Spatial**. If you know which visits predate the event, [choose the reference](#choosing-a-reference). Otherwise keep **Leave one out**. Click **Search**.
 3. Follow the **Work Log** while CAst checks coordinates, searches each filter separately and measures the same positions across exposures. **Cancel** requests a stop at the next checkpoint. A solver, catalog query or frame measurement in progress can take time to return.
-4. Select a row. For a **Δ** score, open **Difference** and click **Show frame**. Compare **Brightest** and **Faintest** on the **Light curve** tab, then turn on **Center Candidate** and **Blink**. Check whether the stars nearby also change.
+4. Select a row. For a **Δ** score, open **Difference** and click **Show frame**. Compare **Brightest** and **Faintest** on the **Light curve** tab, then click **Center**, zoom in and press **Blink**. Check whether the stars nearby also change.
 5. Use **Inspector** to check the individual measurements and **Export CSV** to save them. For a confirmed variable, follow up with [Differential Photometry](differential_photometry.md).
 
 For a guided example, download the [NGC 7331 practice images](https://www.ogetay.com/citizen-astronomy-cast/datasets/sn2025rbs-practice.zip). Extract the archive, open the **NGC 7331 practice** folder and compare July with November. The galaxy has a bright nucleus. Verify the image coordinates against surrounding stars before using them for a catalog match.
@@ -65,6 +65,8 @@ Check the solved count and skipped files in **Work Log**. A **Check WCS** warnin
 | **Covariance** | Checked when available | With **Fit host**, account for neighboring pixels that share noise and for later measurements that share a reference. Search several visits together for a faint brightening. |
 | **Field stars** | Checked when available | With **Covariance**, estimate the stellar PSF from comparison stars across the full image, including the excluded border. |
 | **Scale** | Checked when available | Use field stars for relative brightness. Clear this to keep the stellar PSF while estimating brightness from a ring around the nucleus. |
+
+**Fit host**, **Covariance**, **Field stars** and **Scale** are in the **Host fit** menu. The button shows whether the fit is on for the next search.
 
 Run **Search** again to apply changes. If a folder gives no results, check for enough overlapping images in the same filter, skipped measurements, saturation and absent sky coverage before lowering the threshold.
 
@@ -165,10 +167,13 @@ Each point is a measurement at the same sky position, even if CAst found no dist
 
 ### Image Panel
 
-- Use **Center Candidate** to center the selected source at your current zoom. Scroll to zoom and drag to pan. **Display** adjusts stretch, curves and inversion for viewing only.
-- Select multiple rows with `Ctrl` or `Shift` to see several crosshairs. `Ctrl+A` selects the visible candidates. The active row drives the light curve and playback. Where possible, switching candidates keeps the current exposure.
-- **Blink** cycles through all usable measurements in time order. Choose 0.10, 0.18, 0.35 (default), 0.50 or 0.70 seconds per frame. A crosshair on a faint image can mark a projected position without a visible peak.
-- **Hide Info** and **Show Info** toggle the image overlay. The overlay gives the current exposure's relative flux, source S/N and FWHM when available. Source S/N uses the statistical error before the calibration allowance.
+- Scroll to zoom and drag to pan at any time, including during playback. **Center** moves to the selected source at your current zoom and **Fit** shows the whole image. **Display** adjusts stretch, curves and inversion for viewing only. It also has an option to center each candidate when you select its row.
+- **Marker** sets the shape, color and thickness of the marker. Choose **Square aim**, **Circle**, **Corner brackets**, **Open crosshair**, **Pointer** or **None**. CAst remembers your choice.
+- Select multiple rows with `Ctrl` or `Shift` to mark several candidates. The active row uses your marker and the others are blue. `Ctrl+A` selects the visible candidates. The active row drives the light curve and playback. Where possible, switching candidates keeps the current exposure.
+- Use the previous and next buttons, the slider or the frame list to change images. Click the image first to use the left and right arrow keys, and `Space` to start or stop **Blink**.
+- Open the frame list to choose which images blink. Check at least two. The previous and next buttons follow the same choice, while the slider and list reach every frame.
+- **Blink** plays the checked frames in time order. Your zoom and position stay put, and CAst corrects for small pointing shifts so the candidate holds still. Choose 0.10, 0.18, 0.35 (default), 0.50 or 0.70 seconds per frame. A marker on a faint image can show a projected position without a visible peak.
+- **Info** shows or hides the measurements over the image. The overlay gives the current exposure's relative flux, source S/N and FWHM when available. Source S/N uses the statistical error before the calibration allowance.
 
 ## Checking a Candidate
 
@@ -185,11 +190,11 @@ Each point is a measurement at the same sky position, even if CAst found no dist
 
 For `difference_method=joint_host`, the signed flux and uncertainty use the selected science exposure's count scale. The event has `difference_psf_model=local`. The `joint_science_files_json` list identifies the later exposures used, while `reference_files_json` lists only earlier exposures. A nonempty `joint_snr` gives the combined change score. The individual flux and uncertainty still refer to one exposure. On the event row, `covariance_fit` is 1 for the covariance-aware model and 0 for a scalar fit, including a scalar retry. It is empty for other methods.
 
-**Export Blink** saves the current candidate as a looping GIF or an MP4 with the chosen interval, zoom, display stretch, markers and visible overlay. Set **Hide Info** before exporting if you want just the marked image.
+**Export blink** saves the checked frames of the current candidate as a looping GIF or an MP4 with the chosen interval, zoom, display stretch, markers and visible overlay. Turn off **Info** before exporting if you want just the marked image.
 
 ## Machine Learning Assist
 
-**Review labels** opens the cutout review for the full result set. Save examples locally as Real, Artifact, Known Object, Moving Object, Noise or Unsure. **Train Model** uses saved labels to train a local random forest and updates **ML Score**. It requires examples from at least two classes. Check the training summary in **Work Log**.
+In the **Labels** menu, **Review labels** opens the cutout review for the full result set. Save examples locally as Real, Artifact, Known Object, Moving Object, Noise or Unsure. **Train model** uses saved labels to train a local random forest and updates **ML Score**. It requires examples from at least two classes. Check the training summary in **Work Log**.
 
 Existing labels are preserved. Changes in source positions and measured features can affect label matching and older model scores. Review recent examples and validate the model on separate observations before relying on it. The search works without a model.
 

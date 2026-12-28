@@ -498,7 +498,9 @@ def campaign_card(c, join, start, active_campaign, show_details, *, detail=False
     lay.setSpacing(7)
     lay.addLayout(metrics([("People assigned",f"{c['holders']:,}"),("Assigned PCs",f"{c['devices']:,}"),
                             ("Awaiting verification",f"{completed_batches(c) - c['verified']:,}")]))
-    lay.addWidget(_label("Two independent runs per batch" if c.get("copies")==2 else "One run per batch","bodyText"))
+    lay.addWidget(_label(
+        "Two members independently check each new batch. If the comparison is inconclusive, a third member can check the same data."
+        if c.get("copies")==2 else "One run per batch", "bodyText"))
     if c["archive_mode"]!="off":
         lay.addWidget(_label(
             "When CAst finds an unmatched transit candidate, it checks other TESS sectors that observed the same star and queues compact follow-up cutouts."

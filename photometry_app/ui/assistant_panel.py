@@ -514,11 +514,11 @@ class AssistantPanel(QWidget):
         for question in ("How do I make a light curve?", "How do I find an asteroid?", "How do I stack images?"):
             button = QPushButton(question)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.clicked.connect(partial(self._draft_question, question))
+            button.clicked.connect(partial(self.draft_question, question))
             layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignLeft)
         self._transcript.add_widget(self._starters)
 
-    def _draft_question(self, question: str) -> None:
+    def draft_question(self, question: str) -> None:
         self._input.setPlainText(question)
         self._input.moveCursor(QTextCursor.MoveOperation.End)
         self._input.setFocus()

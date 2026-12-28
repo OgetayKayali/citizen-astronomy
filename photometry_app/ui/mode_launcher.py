@@ -48,8 +48,9 @@ from PySide6.QtWidgets import (
 
 from photometry_app.app_metadata import application_root_path
 from photometry_app.ui.launcher_navigation import (
-    LauncherNavigation, ResearchActivity, _CONTENT_MAX_WIDTH, launcher_content_width, launcher_icon,
+    DeckActivity, LauncherNavigation, ResearchActivity, _CONTENT_MAX_WIDTH, launcher_content_width, launcher_icon,
 )
+from photometry_app.core.deck_summary import deck_has_library, load_deck_summary
 from photometry_app.core.models import AppMode
 
 ModeLauncherTier = Literal["science", "explore"]
@@ -933,6 +934,7 @@ class ModeLauncherWidget(QWidget):
     settings_requested = Signal()
     view_run_requested = Signal()
     pause_requested = Signal()
+    deck_requested = Signal(str)  # "overview", "briefing", or "add"
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -957,6 +959,7 @@ class ModeLauncherWidget(QWidget):
         self.navigation = LauncherNavigation()
         self.navigation.home.clicked.connect(self.show_home)
         self.navigation.research.clicked.connect(self.research_requested)
+        self.navigation.deck.clicked.connect(lambda: self.deck_requested.emit("overview"))
         self.navigation.settings.clicked.connect(self.settings_requested)
         outer_layout.addWidget(self.navigation)
         self.pages = QStackedWidget()
@@ -975,7 +978,16 @@ class ModeLauncherWidget(QWidget):
         activity_row = QHBoxLayout()
         activity_row.setSpacing(0)
         activity_row.addStretch()
-        activity_row.addWidget(self.activity, 1)
+        self.deck_activity = DeckActivity()
+        self.deck_activity.open_requested.connect(self.deck_requested)
+        self._status_row = QWidget()
+        self._status_row.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._status_layout = QHBoxLayout(self._status_row)
+        self._status_layout.setContentsMargins(0, 0, 0, 0)
+        self._status_layout.setSpacing(_CARD_GAP)
+        self._status_layout.addWidget(self.activity, 1)
+        self._status_layout.addWidget(self.deck_activity, 1)
+        activity_row.addWidget(self._status_row, 1)
         activity_row.addStretch()
         home_layout.addLayout(activity_row)
 
@@ -1074,6 +1086,15 @@ class ModeLauncherWidget(QWidget):
 
     def sync_activity(self, worker, *, signed_in: bool) -> None:
         self.activity.sync(worker, signed_in=signed_in)
+        # A running search has more to say than a finished archive.
+        running = worker is not None and worker.run.active
+        self._status_layout.setStretch(0, 3 if running else 1)
+        self._status_layout.setStretch(1, 2 if running else 1)
+
+    def sync_deck(self) -> None:
+        summary = load_deck_summary()
+        self.deck_activity.sync(summary, has_library=deck_has_library())
+        self.navigation.deck.set_count(summary.waiting if summary is not None else 0)
 
     def clear_card_focus(self) -> None:
         self.setFocus(Qt.FocusReason.OtherFocusReason)
@@ -1091,6 +1112,7 @@ class ModeLauncherWidget(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        self.sync_deck()
         QTimer.singleShot(0, self._sync_layout)
         if self.pages.currentWidget() is self._home_page:
             self._load_previews()
@@ -1213,7 +1235,9 @@ class ModeLauncherWidget(QWidget):
         try:
             column_width = launcher_content_width(host_width)
             self.navigation.fit(host_width, max(0, (host_width - column_width) // 2))
-            self.activity.setMaximumWidth(column_width)
+            self._status_row.setMaximumWidth(column_width)
+            # The top bar still leads to the deck when there is room for only one strip.
+            self.deck_activity.setVisible(column_width >= 640)
             if self._content_column.width() != column_width:
                 self._content_column.setFixedWidth(column_width)
             science_columns = launcher_grid_column_count(

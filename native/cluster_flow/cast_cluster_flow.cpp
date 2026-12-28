@@ -3,9 +3,16 @@
 // export are the lab's own code (vendor/apps/cosmic/cosmic_core.hpp). Session::frame
 // is one pass of run()'s window loop without ImGui: CAst's Qt panel edits the same
 // state through this C API, and CAst's OpenGL window supplies the context and framebuffer.
+// The Artistic version (art_shaders.hpp, art_renderer.hpp) is CAst's own second way to draw
+// the same frames; drawScene below is the lab's picture, shown as the Scientific version.
 #include "cosmic_core.hpp"
+#include "art_shaders.hpp"
 
+#include <condition_variable>
 #include <cstring>
+#include <map>
+#include <ranges>
+#include <set>
 #include <unordered_map>
 
 #define CAST_API extern "C" __declspec(dllexport)
@@ -47,11 +54,37 @@ void* glProc(char const* name) {
 
 constexpr GLenum texture3D = 0x806F, rgba32f = 0x8814, clampEdge = 0x812F, wrapR = 0x8072;
 
-float defaultDistance(bool cosmology, float clusterBox) { return !cosmology && clusterBox > 2 ? 3.8f : 3.f; }
+#include "web_timeline.hpp"
+#include "art_renderer.hpp"
+
+// CAst opens on a cosmological volume whose web forms in under a minute.
+constexpr int webSeed = 27;  // A large hub near the center, with filaments on every side.
+Options openingScene() {
+    Options o;
+    o.seed = webSeed;
+    o.cosmology.enabled = true;
+    o.cosmology.mesh = 64;
+    o.maxDt = .05f;
+    o.tracers = 100000;
+    return o;
+}
+
+// Billions of years from the Big Bang to scale factor a, by integrating da / (a H).
+double cosmicAge(cosmic::Cosmology const& c, double a) {
+    constexpr int steps = 2000;
+    const double low = std::log(1e-7), width = (std::log(a) - low) / steps;
+    double sum = 0;
+    for (int i = 0; i < steps; ++i) sum += width / c.hubbleGyr(std::exp(low + (i + .5) * width));
+    return sum;
+}
+double startAge(cosmic::Cosmology const& c) { return cosmicAge(c, 1. / (1 + c.startRedshift)); }
+double untilToday(cosmic::Cosmology const& c) { return cosmicAge(c, 1) - startAge(c); }
+
+float defaultDistance(bool cosmology, float clusterBox) { return cosmology ? 2.75f : clusterBox > 2 ? 3.8f : 3.f; }
 
 // run()'s locals, in its order, for cosmic_view launched without arguments.
 struct Session {
-    Options options;
+    Options options = openingScene();
     GLuint prog = 0, vao = 0, texture = 0, tracerProg = 0, tracerVao = 0, tracerBuffer = 0;
     std::unique_ptr<Worker> worker;
     Snapshot snapshot;
@@ -70,13 +103,33 @@ struct Session {
     cosmic_view::CameraMotion camera = options.camera, movieCamera = options.camera;
     Vector cameraTarget = options.focus;
     bool showTracers = true;
-    int mode = options.mode, samples = 192, frame = 0, accuracy = 1;
+    int mode = options.mode, samples = 192, frame = 0, accuracy = 4;  // CAst: Custom, for its longer steps.
     bool pendingScene = false;
     std::string status;
     Clock::time_point lastPlayback = Clock::now();
     // CAst: live evolution paused while the mode is hidden; Save image path from CAst's dialog.
     bool suspended = false;
     std::string savePath;
+    // CAst: the Artistic version.
+    bool artistic = true;
+    ArtSettings art;
+    std::unique_ptr<ArtRenderer> artRenderer;
+    // CAst: the forming web of a cosmological volume, live or recorded, at the time on show.
+    int matter = 0;  // 0 dark matter, 1 gas.
+    WebTimeline liveWeb;
+    std::unique_ptr<WebTimeline> replayWeb;
+    WebView webDrawn;
+    // The paths matter took to where it is on show.
+    bool streams = false, pathsReady = false;
+    PathView pathsDrawn;
+    double webTime = 0, webRate = 0, webSeen = 0, webSinceStep = 0, webStep = 0;
+    bool webFollow = true, webPlaying = false, stoppedToday = false;
+    static constexpr double webPace = .9;  // Billions of years per second when played back.
+    int movieTotal = 0;
+    bool gasStale = false;  // The gas on the GPU is older than the frame on show.
+    // The live scene while a full-detail recording is on show.
+    std::unique_ptr<Controls> setAside;
+    BakeRequest bakeAside;
 
     Session() {
         prog = program();
@@ -101,7 +154,8 @@ struct Session {
         glTexParameteri(texture3D, GL_TEXTURE_WRAP_S, clampEdge);
         glTexParameteri(texture3D, GL_TEXTURE_WRAP_T, clampEdge);
         glTexParameteri(texture3D, wrapR, clampEdge);
-        bakeSettings.duration = options.duration;
+        bakeSettings.duration = static_cast<float>(untilToday(options.cosmology));
+        bakeSettings.frames = 120;
         bakeSettings.grid = options.cacheGrid;
         bakeSettings.tracers = options.cacheTracers;
         worker = std::make_unique<Worker>(options);
@@ -114,6 +168,8 @@ struct Session {
     ~Session() {
         worker.reset();
         movie.finish();
+        artRenderer.reset();
+        replayWeb.reset();
         if (movieFbo) gl_delete_framebuffers(1, &movieFbo);
         if (movieTexture) glDeleteTextures(1, &movieTexture);
         glDeleteTextures(1, &texture);
@@ -126,6 +182,7 @@ struct Session {
 
     void loadCache(std::string const& path) {
         auto loaded = std::make_unique<cosmic::CacheReader>(path);
+        auto web = loaded->info().cosmology.enabled ? std::make_unique<WebTimeline>(path) : nullptr;
         replay = std::move(loaded);
         cachePath = path;
         playing = false;
@@ -133,6 +190,127 @@ struct Session {
         replayFrame = -1;
         controls.run = false;
         uploaded = ~0u;
+        replayWeb = std::move(web);
+        webDrawn = {};
+        playbackFps = static_cast<float>(options.fps);
+        if (replayWeb && webShown()) {
+            // The whole history in about 15 seconds.
+            playbackFps = std::clamp(replay->info().frames / 15.f, 1.f, 60.f);
+            playing = true;
+        }
+    }
+
+    bool webShown() const {
+        if (!artistic || matter != 0) return false;
+        return replay ? replayWeb && replayWeb->hasDark() : snapshot.cosmology.enabled && !liveWeb.empty();
+    }
+    WebTimeline& web() { return replay && replayWeb ? *replayWeb : liveWeb; }
+    double shownWebTime() { return replay && replayWeb ? replayWeb->timeAt(playHead) : webTime; }
+    bool webFinished() { return !controls.run && !bakeStatus.busy && liveWeb.lastScale() >= .9999; }
+
+    void showWebTime(double time) {
+        if (replay) {
+            if (!replayWeb) return;
+            playHead = static_cast<float>(replayWeb->indexAt(time));
+            playing = false;
+            return;
+        }
+        webTime = std::clamp(time, liveWeb.first(), liveWeb.last());
+        webPlaying = false;
+        webFollow = webTime >= liveWeb.last() - 1e-3;
+    }
+
+    // Keeps the live web's history and moves the time on show.
+    void advanceWeb(double wall, bool fresh) {
+        if (replay) return;
+        if (fresh) {
+            if (!snapshot.cosmology.enabled) liveWeb.clear();
+            else {
+                if (liveWeb.empty() || snapshot.time < liveWeb.last()) {
+                    webTime = webRate = webSeen = webSinceStep = webStep = 0;
+                    webFollow = true;
+                    webPlaying = stoppedToday = false;
+                }
+                liveWeb.add(snapshot.time, snapshot.scaleFactor, snapshot.dark, cosmic::pathPoints(snapshot.tracers, WebTimeline::pathCount), untilToday(snapshot.cosmology));
+            }
+        }
+        if (liveWeb.empty()) return;
+        // Stop once at today; Resume in another view goes on into the future.
+        if (controls.run && !stoppedToday && snapshot.scaleFactor >= 1) {
+            controls.run = false;
+            stoppedToday = true;
+        }
+        const double last = liveWeb.last();
+        webSinceStep += wall;
+        if (last > webSeen) {
+            webStep = last - webSeen;
+            const double rate = webStep / std::max(webSinceStep, 1e-3);
+            webRate = webRate > 0 ? webRate + .15 * (rate - webRate) : rate;
+            webSeen = last;
+            webSinceStep = 0;
+        }
+        if (webPlaying) {
+            webTime += wall * webPace;
+            if (webTime >= last) {
+                webTime = last;
+                webPlaying = false;
+                webFollow = true;
+            }
+        } else if (webFollow) {
+            // Glide a step behind the solver, whose states arrive in jumps.
+            const bool forming = controls.run || bakeStatus.busy;
+            const double goal = forming ? last - webStep : last, rate = !forming ? .2 : webSinceStep < 3 ? webRate : 0;
+            webTime = std::clamp(webTime + rate * wall + (goal - webTime) * std::min(1., 1.5 * wall), std::min(webTime, last), last);
+        }
+    }
+
+    PathView const* shownPaths(double time, bool wait) {
+        pathsReady = false;
+        if (!streams || !snapshot.cosmology.enabled || (replay && !replayWeb)) return nullptr;
+        pathsReady = web().paths(time, art.streamSpan, wait, pathsDrawn);
+        return pathsReady ? &pathsDrawn : nullptr;
+    }
+
+    // False if this computer cannot draw it; the lab's picture is shown instead.
+    bool drawArt(int width, int height, bool exported) {
+        GLint output = 0;
+        glGetIntegerv(0x8CA6 /* GL_FRAMEBUFFER_BINDING */, &output);
+        try {
+            if (!artRenderer) artRenderer = std::make_unique<ArtRenderer>();
+            ArtView view;
+            const Vector outward = camera.outward();
+            view.eye = cameraTarget + outward * distance;
+            view.forward = outward * (-1.f);
+            view.right = camera.right();
+            view.up = camera.up();
+            view.focus = cameraTarget;
+            view.slice = slice;
+            view.slicePosition = slicePosition;
+            view.samples = samples;
+            if (webShown()) {
+                // While a recording loads, the last picture stays.
+                web().select(shownWebTime(), exported, webDrawn);
+                PathView const* paths = webDrawn.ready() ? shownPaths(webDrawn.time, exported) : nullptr;
+                if (webDrawn.ready()) artRenderer->drawWeb(webDrawn, paths, view, art, width, height, exported);
+                else {
+                    glViewport(0, 0, width, height);
+                    glClearColor(0, 0, 0, 1);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                }
+                if (std::string failed = web().error(); !failed.empty()) status = failed;
+            } else artRenderer->draw(texture, snapshot, shownPaths(snapshot.time, exported), view, art, width, height, exported);
+            if (glGetError() == GL_OUT_OF_MEMORY) throw std::runtime_error("not enough graphics memory");
+            return true;
+        } catch (std::exception const& e) {
+            status = std::string("The Artistic version could not be drawn here, so the Scientific one is shown: ") + e.what();
+            artistic = false;
+            artRenderer.reset();
+            gl_bind_framebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(output));
+            gl_active_texture(0x84C0);
+            while (glGetError() != GL_NO_ERROR) {
+            }
+            return false;
+        }
     }
 
     // Keep pending commands until the worker acknowledges them.
@@ -149,7 +327,8 @@ struct Session {
 
     bool sceneLocked() const { return exporting || bakeStatus.busy || replay != nullptr; }
 
-    void drawScene(int renderWidth, int renderHeight, int offset) {
+    void drawScene(int renderWidth, int renderHeight, int offset, bool exported = false) {
+        if (artistic && uploaded && !snapshot.volume.empty() && drawArt(renderWidth, renderHeight, exported)) return;
         int width = renderWidth, height = renderHeight, left = offset, viewWidth = std::max(1, renderWidth - offset);
         auto uniform = [&](char const* name) { return gl_get_uniform_location(prog, name); };
         glViewport(0, 0, width, height);
@@ -230,14 +409,20 @@ struct Session {
                 movieFrame = 0;
                 cancelMovie = false;
                 movieCamera = camera;
+                // The web glides between recorded moments at its playback speed; other views show one per video frame.
+                movieTotal = webShown() ? 1 + static_cast<int>(std::lround((replay->info().frames - 1) * double(movieFps) / playbackFps)) : replay->info().frames;
             } catch (std::exception const& e) {
                 gl_bind_framebuffer(GL_FRAMEBUFFER, framebuffer);
                 status = e.what();
             }
         }
+        bool freshFrame = false;
         if (worker) {
             std::lock_guard lock(worker->mutex);
-            if (!replay && worker->latest.generation != uploaded) snapshot = worker->latest;
+            if (!replay && worker->latest.generation != uploaded) {
+                snapshot = worker->latest;
+                freshFrame = true;
+            }
             if (!worker->latest.error.empty()) status = worker->latest.error;
             bakeStatus = worker->bakeStatus;
         }
@@ -269,7 +454,9 @@ struct Session {
                     }
                 }
             }
-            int wanted = exporting ? movieFrame : std::clamp(static_cast<int>(playHead), 0, replay->info().frames - 1);
+            if (exporting && webShown()) playHead = std::min(static_cast<float>(double(movieFrame) * playbackFps / movieFps), replay->info().frames - 1.f);
+            // The web reads its own moments; one full frame tells the rest of the view what this is.
+            int wanted = webShown() ? std::max(replayFrame, 0) : exporting ? movieFrame : std::clamp(static_cast<int>(playHead), 0, replay->info().frames - 1);
             if (wanted != replayFrame) {
                 static_cast<cosmic::Frame&>(snapshot) = replay->read(wanted);
                 ++snapshot.generation;
@@ -277,7 +464,10 @@ struct Session {
                 replayFrame = wanted;
             }
         }
-        if (!snapshot.volume.empty() && snapshot.generation != uploaded) {
+        if (snapshot.generation != uploaded) gasStale = true;
+        if (webShown() && !snapshot.volume.empty()) uploaded = snapshot.generation;  // It draws no gas.
+        else if (!snapshot.volume.empty() && gasStale) {
+            gasStale = false;
             glBindTexture(texture3D, texture);
             gl_tex_image_3d(texture3D, 0, rgba32f, snapshot.grid, snapshot.grid, snapshot.grid, 0, GL_RGBA, GL_FLOAT, snapshot.volume.data());
             gl_bind_buffer(GL_ARRAY_BUFFER, tracerBuffer);
@@ -285,20 +475,21 @@ struct Session {
                            snapshot.tracers.data(), GL_DYNAMIC_DRAW);
             uploaded = snapshot.generation;
         }
+        advanceWeb(wallDelta, freshFrame);
         pushControls();
         gl_bind_framebuffer(GL_FRAMEBUFFER, framebuffer);
         drawScene(width, height, 0);
         if (exporting) {
             try {
                 gl_bind_framebuffer(GL_FRAMEBUFFER, movieFbo);
-                drawScene(movieWidth, movieHeight, 0);
+                drawScene(movieWidth, movieHeight, 0, true);
                 auto pixels = readFrame(movieWidth, movieHeight);
                 gl_bind_framebuffer(GL_FRAMEBUFFER, framebuffer);
                 std::string error;
                 if (!movie.write_frame(pixels.data(), movieWidth, movieHeight, error)) throw std::runtime_error(error);
                 ++movieFrame;
-                playHead = static_cast<float>(movieFrame - 1);
-                if (movieFrame >= replay->info().frames || cancelMovie) {
+                if (!webShown()) playHead = static_cast<float>(movieFrame - 1);
+                if (movieFrame >= movieTotal || cancelMovie) {
                     if (!movie.finish_checked(error)) throw std::runtime_error(error);
                     exporting = false;
                     status = (cancelMovie ? "Partial movie saved: " : "MP4 saved: ") + moviePath;
@@ -410,6 +601,24 @@ Fields const& fields() {
         add(f, "focus.y", Lock::View, [](S& s) { return double(s.cameraTarget.y); }, [](S& s, double v) { s.cameraTarget.y = float(v); });
         add(f, "focus.z", Lock::View, [](S& s) { return double(s.cameraTarget.z); }, [](S& s, double v) { s.cameraTarget.z = float(v); });
 
+        // CAst: the version on show and the Artistic one's own settings.
+        add(f, "artistic", Lock::View, [](S& s) { return s.artistic ? 1.0 : 0.0; }, [](S& s, double v) { s.artistic = v != 0; });
+        auto art = [&](char const* name, float ArtSettings::*member, double low, double high) {
+            add(f, name, Lock::View, [member](S& s) { return double(s.art.*member); }, [=](S& s, double v) {
+                s.art.*member = static_cast<float>(std::clamp(v, low, high));
+            });
+        };
+        art("art.exposure", &ArtSettings::exposure, .1, 5);
+        art("art.glow", &ArtSettings::glow, 0, 4);
+        add(f, "streams", Lock::View, [](S& s) { return s.streams ? 1.0 : 0.0; }, [](S& s, double v) { s.streams = v != 0; });
+        art("streams.light", &ArtSettings::streamLight, 0, 4);
+        art("streams.span", &ArtSettings::streamSpan, .2, 14);
+        art("web.depth", &ArtSettings::depth, .05, 1);
+        add(f, "matter", Lock::View, [](S& s) { return double(s.matter); }, [](S& s, double v) { s.matter = std::clamp(whole(v), 0, 1); });
+        // The age of the universe on show, in billions of years.
+        add(f, "web.age", Lock::View, [](S& s) { return s.shownWebTime() + startAge(s.snapshot.cosmology); },
+            [](S& s, double v) { if (s.webShown()) s.showWebTime(v - startAge(s.snapshot.cosmology)); });
+
         // Physics: live. Halo gravity, cooling and outbursts belong to Cluster flow.
         control(f, "speed", &Controls::speed);
         control(f, "gravity", &Controls::gravity, true);
@@ -441,7 +650,13 @@ Fields const& fields() {
 
         // Scene: pending until applied.
         scene(f, "scene.model", [](Controls& c) { return c.initial.cosmology.enabled ? 1.0 : 0.0; },
-              [](Controls& c, double v) { c.initial.cosmology.enabled = whole(v) == 1; });
+              [](Controls& c, double v) {
+                  const bool cosmology = whole(v) == 1;
+                  // Each model has its own opening seed; one that was typed in stays.
+                  if (cosmology != c.initial.cosmology.enabled && c.seed == (cosmology ? Options{}.seed : webSeed))
+                      c.seed = cosmology ? webSeed : Options{}.seed;
+                  c.initial.cosmology.enabled = cosmology;
+              });
         initial(f, "scene.clusterBox", &cosmic::InitialConditions::clusterBox, 1);
         cosmology(f, "scene.boxMpc", &cosmic::Cosmology::boxMpc);
         cosmology(f, "scene.hubble", &cosmic::Cosmology::hubble);
@@ -480,6 +695,20 @@ Fields const& fields() {
         add(f, "movieFps", Lock::Replay, [](S& s) { return double(s.movieFps); }, [](S& s, double v) { s.movieFps = std::clamp(whole(v), 1, 60); });
 
         auto read = [&](char const* name, std::function<double(Session&)> get) { f[name] = {std::move(get), {}}; };
+        read("web.shown", [](S& s) { return s.webShown() ? 1.0 : 0.0; });
+        read("web.firstAge", [](S& s) { return s.web().first() + startAge(s.snapshot.cosmology); });
+        read("web.lastAge", [](S& s) { return s.web().last() + startAge(s.snapshot.cosmology); });
+        read("web.todayAge", [](S& s) { return cosmicAge(s.snapshot.cosmology, 1); });
+        read("web.scale", [](S& s) { return s.web().scaleAt(s.shownWebTime()); });
+        read("web.moments", [](S& s) { return double(s.web().count()); });
+        read("web.particles", [](S& s) { return s.webDrawn.ready() ? double(s.webDrawn.at[1].points->size()) : 0.0; });
+        read("streams.ready", [](S& s) { return s.pathsReady ? 1.0 : 0.0; });
+        read("streams.count", [](S& s) { return s.pathsReady ? double(s.pathsDrawn.head[0].points->size()) : 0.0; });
+        read("streams.available", [](S& s) { return s.snapshot.cosmology.enabled && (!s.replay || s.replayWeb) && s.web().hasPaths() ? 1.0 : 0.0; });
+        read("web.playing", [](S& s) { return (s.replay ? s.playing : s.webPlaying) ? 1.0 : 0.0; });
+        read("web.finished", [](S& s) { return s.webFinished() ? 1.0 : 0.0; });
+        read("web.full", [](S& s) { return s.setAside ? 1.0 : 0.0; });
+        read("movieTotal", [](S& s) { return double(s.movieTotal); });
         read("run", [](S& s) { return s.controls.run ? 1.0 : 0.0; });
         read("playing", [](S& s) { return s.playing ? 1.0 : 0.0; });
         read("suspended", [](S& s) { return s.suspended ? 1.0 : 0.0; });
@@ -523,6 +752,41 @@ CAST_API int cf_help(char const* label, char* buffer, int size) {
 // cosmic_view --verify-worker: the lab's own worker, bake and cancellation check. No OpenGL.
 CAST_API int cf_verify_worker() {
     return guarded([] { return verifyWorker() == 0 ? 1 : 0; });
+}
+
+// How well a seed's large structure agrees between 32 and 64 mesh cells per side: the
+// correlation of the starting motion in 16 cubed blocks. 1 is the same universe. No OpenGL.
+CAST_API double cf_web_match(int seed) {
+    double result = 0;
+    guarded([&] {
+        constexpr int n = 16;
+        std::vector<double> motion[2];
+        for (int k = 0; k < 2; ++k) {
+            cosmic::InitialConditions initial;
+            initial.cosmology.enabled = true;
+            initial.cosmology.mesh = k ? 64 : 32;
+            const cosmic::Flow flow(16, static_cast<unsigned>(seed), initial);
+            motion[k].assign(n * n * n * 3, 0.);
+            const int m = initial.cosmology.mesh, wide = m / n;
+            for (std::size_t i = 0; i < flow.darkMatter().size(); ++i) {
+                const int x = static_cast<int>(i % m) / wide, y = static_cast<int>(i / m % m) / wide, z = static_cast<int>(i / m / m) / wide;
+                double* block = &motion[k][((z * n + y) * n + x) * 3];
+                auto const& v = flow.darkMatter()[i].velocity;
+                block[0] += v.x / (wide * wide * wide);
+                block[1] += v.y / (wide * wide * wide);
+                block[2] += v.z / (wide * wide * wide);
+            }
+        }
+        double ab = 0, aa = 0, bb = 0;
+        for (std::size_t i = 0; i < motion[0].size(); ++i) {
+            ab += motion[0][i] * motion[1][i];
+            aa += motion[0][i] * motion[0][i];
+            bb += motion[1][i] * motion[1][i];
+        }
+        result = ab / std::sqrt(aa * bb);
+        return 1;
+    });
+    return result;
 }
 
 CAST_API void* cf_create() {
@@ -591,7 +855,14 @@ CAST_API int cf_action(void* handle, char const* name) {
         const bool transport = !s.exporting && !s.bakeStatus.busy;
         if (action == "playPause") {
             if (transport) {
-                if (s.replay) s.playing = !s.playing;
+                if (s.replay) {
+                    s.playing = !s.playing;
+                    if (s.playing && s.webShown() && s.playHead >= s.replay->info().frames - 1.01f) s.playHead = 0;
+                } else if (s.webShown() && s.webFinished()) {
+                    s.webPlaying = !s.webPlaying;
+                    s.webFollow = false;
+                    if (s.webPlaying && s.webTime >= s.liveWeb.last() - .2) s.webTime = s.liveWeb.first();
+                }
                 else controls.run = !controls.run;
             }
         } else if (action == "restart") {
@@ -639,8 +910,10 @@ CAST_API int cf_action(void* handle, char const* name) {
             auto& p = controls.initial.cosmology;
             if (!s.sceneLocked() && p.enabled) {
                 auto box = p.boxMpc;
+                auto mesh = p.mesh;
                 p = cosmic::Cosmology{};
                 p.enabled = true;
+                p.mesh = mesh;
                 p.boxMpc = box;
                 s.pendingScene = true;
             }
@@ -652,7 +925,16 @@ CAST_API int cf_action(void* handle, char const* name) {
         } else if (action == "returnLive") {
             if (s.replay && !s.exporting) {
                 s.replay.reset();
+                s.replayWeb.reset();
+                s.webDrawn = {};
                 s.playing = false;
+                if (s.setAside) {
+                    // Back to the quicker scene, forming again.
+                    controls = *s.setAside;
+                    controls.run = controls.reset = true;
+                    s.bakeSettings = s.bakeAside;
+                    s.setAside.reset();
+                }
                 if (!s.worker) s.worker = std::make_unique<Worker>(s.options);
                 s.uploaded = ~0u;
             }
@@ -678,18 +960,31 @@ CAST_API int cf_action(void* handle, char const* name) {
     });
 }
 
+namespace {
+std::uint64_t bakeBytes(Session const& s) {
+    auto const& b = s.bakeSettings;
+    const std::uint64_t grid = std::min(b.grid, s.controls.grid), tracers = std::min(b.tracers, s.controls.tracers);
+    const std::uint64_t mesh = s.controls.initial.cosmology.enabled ? s.controls.initial.cosmology.mesh : 0;
+    return (grid * grid * grid * 8 + tracers * 18 + mesh * mesh * mesh * 6 + 24) * b.frames;
+}
+
 // Bake from start..., with CAst's file dialog in place of the lab's.
-CAST_API int cf_bake(void* handle, char const* chosen) {
-    return guarded([&] {
-        Session& s = *static_cast<Session*>(handle);
+int startBake(Session& s, char const* chosen) {
         if (s.exporting || s.bakeStatus.busy) return 0;
         Controls& controls = s.controls;
         std::string path = chosen ? chosen : "";
         try {
             if (controls.initial.cosmology.enabled) controls.initial.cosmology.validate();
             if (std::filesystem::path(path).extension().empty()) path += ".cflow";
+            // The lab checks the space for gas and tracers; dark matter needs more.
+            const auto parent = std::filesystem::absolute(path).parent_path();
+            std::filesystem::create_directories(parent);
+            if (std::filesystem::space(parent).available < bakeBytes(s) + 65536)
+                throw std::runtime_error("Not enough disk space for this recording. Choose another drive or record less detail.");
             if (!s.worker) s.worker = std::make_unique<Worker>(s.options);
             s.replay.reset();
+            s.replayWeb.reset();
+            s.webDrawn = {};
             s.handledCache.clear();
             controls.run = false;
             controls.reset = false;
@@ -704,8 +999,39 @@ CAST_API int cf_bake(void* handle, char const* chosen) {
             s.pendingScene = false;
         } catch (std::exception const& e) {
             s.status = e.what();
+            return 0;
         }
         return 1;
+}
+}  // namespace
+
+CAST_API int cf_bake(void* handle, char const* chosen) {
+    return guarded([&] { return startBake(*static_cast<Session*>(handle), chosen); });
+}
+
+// The same universe with two million dark matter particles, from its start to today.
+CAST_API int cf_full_detail(void* handle, char const* chosen) {
+    return guarded([&] {
+        Session& s = *static_cast<Session*>(handle);
+        if (s.exporting || s.bakeStatus.busy || s.replay || !s.controls.initial.cosmology.enabled) return 0;
+        const Controls quick = s.controls;
+        const BakeRequest settings = s.bakeSettings;
+        s.controls.initial.cosmology.validate();
+        // The gas keeps its grid: refining it too would take three times as long.
+        s.controls.initial.cosmology.mesh = 128;
+        s.controls.tracers = 60000;
+        s.bakeSettings.duration = static_cast<float>(untilToday(s.controls.initial.cosmology));
+        s.bakeSettings.frames = 120;
+        s.bakeSettings.grid = 64;
+        s.bakeSettings.tracers = 60000;
+        if (startBake(s, chosen)) {
+            s.setAside = std::make_unique<Controls>(quick);
+            s.bakeAside = settings;
+            return 1;
+        }
+        s.controls = quick;
+        s.bakeSettings = settings;
+        return 0;
     });
 }
 
@@ -786,7 +1112,7 @@ CAST_API int cf_render_png(void* handle, char const* path, int width, int height
         try {
             while (glGetError() != GL_NO_ERROR) {
             }
-            s.drawScene(width, height, 0);
+            s.drawScene(width, height, 0, true);
             saveFrame(path ? path : "", width, height, 0);
         } catch (std::exception const& e) {
             error = e.what();

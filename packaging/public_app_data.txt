@@ -1,6 +1,8 @@
 black_hole_sky_detail.jpg
 constellations.json
 constellations.lines.json
+deck_stars.bin
+deck_stars.txt
 earth_blue_marble.jpg
 earth_blue_marble.txt
 exoclock_transits.json

@@ -10,7 +10,12 @@ import unittest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 GUARD_MODULE = REPO_ROOT / "photometry_app" / "assistant" / "file_guard.py"
 # Core modules the assistant runs over the user's whole archive; they must stay read-only too.
-READ_ONLY_CORE_MODULES = (REPO_ROOT / "photometry_app" / "core" / "duplicate_images.py",)
+READ_ONLY_CORE_MODULES = (
+    REPO_ROOT / "photometry_app" / "core" / "duplicate_images.py",
+    REPO_ROOT / "photometry_app" / "core" / "deck_science.py",
+    REPO_ROOT / "photometry_app" / "core" / "deck_objects.py",
+    REPO_ROOT / "photometry_app" / "core" / "deck_cutouts.py",
+)
 
 _FORBIDDEN_MODULES = {"shutil", "tempfile", "send2trash"}
 _FORBIDDEN_OS_CALLS = {

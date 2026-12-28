@@ -2,6 +2,12 @@
 
 Use **Research Network** to help search telescope images for asteroids, transiting exoplanets and eclipsing binary stars. On **Home**, open **Research Network** and sign in or **Register** for the beta. In **Worker**, choose **Light** and set **Max batches** to **1**. In **Campaigns**, pick an open CPU campaign and click **Join & start**. Follow progress in **Worker** and check the report in **My research**.
 
+### How independent checks work
+
+Two different members process each new batch in paired campaigns. If CAst cannot match the results, it gives the batch priority for a third member. The network compares the three reports in pairs and reviews the evidence before using a match. Sometimes even identical measurements are hard to match when several objects follow similar paths. In that case the batch stays under investigation.
+
+In **My research → Reports**, you can see when a third check is requested, when all three reports are in and whether your result differed from the matching pair. You keep the credits earned for a valid submission. Repeating the analysis checks the same data. Confirming a discovery can require additional observations.
+
 ### Binary Star Survey
 
 Approved members can use a CPU to look for recurring pairs of eclipses in TESS data. The worker submits compact measurements and keeps detailed light curves on your computer. You earn the displayed research credits once for each valid report, even when no candidates are found. An independent review checks whether other measurements agree. A candidate still needs scientific follow-up before it can be called a discovery.

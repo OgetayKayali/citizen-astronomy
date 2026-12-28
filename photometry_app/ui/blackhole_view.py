@@ -18,7 +18,7 @@ from collections import deque
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QElapsedTimer, QPointF, QPropertyAnimation, QRectF, QStandardPaths, Qt, QTimer, Signal
+from PySide6.QtCore import QElapsedTimer, QEvent, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QSettings, QStandardPaths, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -27,6 +27,7 @@ from PySide6.QtGui import (
     QImage,
     QKeySequence,
     QPainter,
+    QPixmap,
     QShortcut,
     QSurfaceFormat,
 )
@@ -58,6 +59,15 @@ from photometry_app.core.milky_way_assets import MilkyWayAssetResolver
 
 # Fine Milky Way structure, see scripts/generate_black_hole_sky_detail.py.
 SKY_DETAIL_PATH = Path(__file__).resolve().parents[1] / "data" / "black_hole_sky_detail.jpg"
+# Gargantua as Interstellar frames it. The wide shot is the camera published by the film's
+# effects team (James et al. 2015, arXiv:1502.03808); the others were matched to published
+# frames by the size and place of the light ring, the slope of the disk and its horizon.
+FILM_SHOTS: tuple[tuple[str, dict[str, float]], ...] = (
+    ("Wide shot", dict(distance=74.1, inclination=86.56, yaw=0, fov=22.45, pan=-0.85, tilt=0, roll=0)),
+    ("Past Miller's planet", dict(distance=74.1, inclination=84.2, yaw=0, fov=10.12, pan=-6.72, tilt=0.92, roll=-22)),
+    ("From orbit", dict(distance=74.1, inclination=85, yaw=0, fov=40.9, pan=-14.28, tilt=-10.83, roll=-10)),
+    ("The plunge", dict(distance=6.3, inclination=86.62, yaw=0, fov=59.5, pan=58.5, tilt=9.24, roll=7.62)),
+)
 SKY_CREDIT = "Milky Way: ESA Gaia Sky 2020"
 LIBRARY_NAME = "cast_blackhole.dll"
 SHOT_NAMES = (
@@ -139,6 +149,10 @@ def default_export_directory() -> Path:
     pictures = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.PicturesLocation)
     base = Path(pictures) if pictures else Path.home()
     return base / "CAst Black Hole"
+
+
+def _settings() -> QSettings:
+    return QSettings("Citizen Astronomy", "BlackHole")
 
 
 def _native_path(path: str | Path) -> bytes:
@@ -515,6 +529,8 @@ class BlackHoleViewport(QOpenGLWindow):
         self.engine: BlackHoleEngine | None = None
         self.sky_note = SKY_CREDIT
         self.frame_error = ""
+        self.play_entrance = False  # Set before the view first draws.
+        self.artistic = False  # Likewise: the version it opens with.
         self._clock = QElapsedTimer()
         self._drags = {
             Qt.MouseButton.LeftButton: _Drag(),
@@ -568,6 +584,11 @@ class BlackHoleViewport(QOpenGLWindow):
                 self.sky_note = f"Milky Way unavailable: {exc}"
         engine.set_export_directory(default_export_directory())
         self._star_catalog_uploaded = self._star_catalog is None
+        engine.set("artistic", self.artistic)
+        if self.play_entrance:
+            self.play_entrance = False
+            engine.set("entrance", 1)
+            engine.set("entranceHold", 1)  # Until the panel has the stars.
         context = self.context()
         if context is not None:
             context.aboutToBeDestroyed.connect(self._teardown)
@@ -1010,6 +1031,27 @@ class _FullScreenWindow(QWidget):
         super().closeEvent(event)
 
 
+class _Picture(QWidget):
+    """The user's picture, as large as fits, for comparing with the view."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.picture = QPixmap()
+
+    def set_picture(self, picture: QPixmap) -> None:
+        self.picture = picture
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#090b0f"))
+        if self.picture.isNull():
+            return
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        size = self.picture.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
+        painter.drawPixmap(QRect(QPoint((self.width() - size.width()) // 2, (self.height() - size.height()) // 2), size), self.picture)
+
+
 class _FullScreenHint(QLabel):
     """Shortcut reminder near the bottom of the screen that fades out by itself."""
 
@@ -1039,6 +1081,7 @@ class BlackHolePanel(QWidget):
     """Black Hole mode: the lab's control panel beside its view."""
 
     PANEL_WIDTH = 340
+    ENTRANCE_WAIT_SECONDS = 15.0
 
     _star_catalog_loaded = Signal(object, str)
 
@@ -1052,6 +1095,7 @@ class BlackHolePanel(QWidget):
         self._catalog_state = "idle"
         self._catalog_textures: StarCatalogTextures | None = None
         self._catalog_error = ""
+        self._entrance_held_since = 0.0
         self._star_catalog_loaded.connect(self._finish_star_catalog)
 
         self._full_screen: _FullScreenWindow | None = None
@@ -1078,7 +1122,11 @@ class BlackHolePanel(QWidget):
         self._scroll.setFixedWidth(self.PANEL_WIDTH)
         layout.addWidget(self._scroll)
 
+        self._picture = _Picture(self._stage)
+        self._picture.hide()
+        layout.addWidget(self._picture, 1)
         self._view_host = QWidget(self._stage)
+        self._view_host.installEventFilter(self)
         self._view_host.setStyleSheet("background: #090b0f;")
         host_layout = QVBoxLayout(self._view_host)
         host_layout.setContentsMargins(0, 0, 0, 0)
@@ -1130,6 +1178,8 @@ class BlackHolePanel(QWidget):
             self._show_failure(library_error())
             return
         viewport = BlackHoleViewport()
+        viewport.play_entrance = self._entrance_on_open.isChecked()
+        viewport.artistic = _settings().value("version", "artistic") != "scientific"
         viewport.failed.connect(self._show_failure)
         viewport.frameRendered.connect(self._refresh)
         viewport.toggleControls.connect(self._toggle_controls)
@@ -1327,6 +1377,26 @@ class BlackHolePanel(QWidget):
         title.setObjectName("blackHoleTitle")
         scene.addWidget(title)
         scene.addWidget(_note("KERR / SCHWARZSCHILD LIGHT LAB", parent))
+        self._combo(
+            scene, "artistic", "Version", ("Scientific", "Artistic"),
+            "Scientific simulates the gas. Artistic paints the disk after the black hole in Interstellar. "
+            "Both bend light the same way, and each keeps its own camera and settings.",
+        ).edited.connect(self._version_chosen)
+        self._version_note = _note("Painted disk, calculated light bending. Inspired by Interstellar.", parent)
+        scene.addWidget(self._version_note)
+        self._film_shot = LabCombo(
+            "Film shot", ("Free camera", *(name for name, _ in FILM_SHOTS)),
+            tooltip="Put the camera where Interstellar has it. The wide shot is the published camera; the others are matched to frames of the film.",
+            parent=parent,
+        )
+        self._film_shot.edited.connect(self._film_shot_chosen)
+        scene.addWidget(self._film_shot)
+        self._compare_button = self._button(
+            "Compare with picture...", self._compare_clicked,
+            "Shows a picture of yours, such as a still from the film, beside the view at the same size.",
+        )
+        self._compare_row = _row(self._compare_button)
+        scene.addWidget(self._compare_row)
         self._combo(scene, "metric", "Spacetime", ("Schwarzschild", "Kerr (rotating)"))
         self._spin = self._slider(
             scene, "spin", "Spin", 0.0, 0.9, "a* = %.2f",
@@ -1344,7 +1414,7 @@ class BlackHolePanel(QWidget):
             "Fill the monitor with the view (F11, or double-click the view). Esc returns to the window; F1 shows the controls.",
         )
         scene.addWidget(_row(self._play, self._button("Reset scene", self._reset_scene), self._full_screen_button))
-        self._check(
+        self._physical = self._check(
             scene, "physical", "Physical appearance",
             "Includes gravitational redshift, gas-velocity Doppler shifts and g^4 bolometric brightness. Emission and RGB colors remain illustrative.",
         )
@@ -1385,6 +1455,15 @@ class BlackHolePanel(QWidget):
         c.addWidget(_note("Right-drag: look. Middle-drag: truck. WASD: move, Q/E: down/up. Hold Shift for faster movement.", parent, dim=False))
         self._check(c, "orbit", "Orbit camera")
         self._orbit_speed = self._slider(c, "orbitSpeed", "Orbit speed", -30.0, 30.0, "%.1f deg/s")
+
+        self._entrance_on_open = QCheckBox("Entrance when Black Hole opens", parent)
+        self._entrance_on_open.setToolTip(
+            "Fly in from the dark as the disk ignites, then drift slowly around it. Move the camera at any time to take over."
+        )
+        self._entrance_on_open.setChecked(_settings().value("entranceOnOpen", True, bool))
+        self._entrance_on_open.toggled.connect(lambda checked: _settings().setValue("entranceOnOpen", checked))
+        c.addWidget(self._entrance_on_open)
+        c.addWidget(_row(self._button("Play entrance", lambda: self._set("entrance", 1), "Fly into the current view.")))
 
         effects = _Section("Visual effects", True, parent)
         scene.addWidget(effects)
@@ -1532,7 +1611,23 @@ class BlackHolePanel(QWidget):
         show_disk.toggled.connect(lambda checked: self._set("disk", 1.0 if checked else 0.0))
         self._checks["disk"] = show_disk
         d.addWidget(_row(show_disk, _note("Prograde", parent)))
-        self._check(
+        self._art_group = QWidget(parent)
+        ag = QVBoxLayout(self._art_group)
+        ag.setContentsMargins(0, 0, 0, 0)
+        ag.setSpacing(8)
+        d.addWidget(self._art_group)
+        self._slider(
+            ag, "artInner", "Inner edge", 4.0, 14.0, "%.2f rg",
+            tooltip="Where the disk begins. 4.40 matches the film. Farther out, a dark gap sets the thin ring of light apart.",
+        )
+        self._slider(
+            ag, "film", "Film look", 0.0, 1.0, "%.2f",
+            tooltip="1 has the film's colors, exposure, lens glare and grain. 0 is a clean, golden picture.",
+        )
+        self._slider(ag, "artFibers", "Fibers", 0.0, 3.0, "%.2f", tooltip="Contrast of the fine strands. 0 leaves smooth bands.")
+        self._slider(ag, "artWisps", "Torn edge", 0.0, 2.0, "%.2f", tooltip="How raggedly the outer disk comes apart, and how much dust floats above and below it.")
+        self._slider(ag, "artHeat", "Heat", 0.4, 1.3, "%.2f", tooltip="Low is a dim amber disk, high is white-hot.")
+        self._evolving = self._check(
             d, "fluid", "Evolving fluid",
             "Effective-potential gas dynamics with pressure, viscous transport and cooling. Not GRMHD. Changing flow parameters rebuilds 512 tg of history in the background.",
         )
@@ -1581,7 +1676,7 @@ class BlackHolePanel(QWidget):
         self._grid.edited.connect(lambda index: self._set("flowGrid", 32 << index))
         fg.addWidget(self._grid)
         self._slider(d, "outer", "Outer radius", 8.0, 40.0, "%.1f rg")
-        self._slider(
+        self._outer_fade = self._slider(
             d, "outerFade", "Outer fade", 5.0, 50.0, "%.0f%%", factor=100.0,
             tooltip="Tapers height, emitted light and opacity over this fraction of the disk span, so the outskirts narrow smoothly into space.",
         )
@@ -1608,6 +1703,10 @@ class BlackHolePanel(QWidget):
         self._slider(q, "exposure", "Exposure", 0.1, 5.0, "%.3f")
         self._slider(q, "bloom", "Bloom", 0.0, 1.0, "%.3f", tooltip="Glow that spreads from the brightest gas across the frame.")
         self._slider(q, "streak", "Lens streak", 0.0, 1.0, "%.2f", tooltip="A soft horizontal streak from the brightest gas, like a cinema lens. 0 turns it off.")
+        self._haze = self._slider(
+            q, "haze", "Haze", 0.0, 1.0, "%.2f",
+            tooltip="How much of the glow spills over the black shadow, as in a real camera lens. 0 keeps it black.",
+        )
         self._combo(q, "quality", "Ray accuracy", ("Preview", "Standard", "Fine"))
         self._slider(q, "scale", "Render scale", 0.3, 1.0, "%.2f")
         self._samples = QCheckBox("4 samples per pixel", parent)
@@ -1724,6 +1823,50 @@ class BlackHolePanel(QWidget):
         if engine is not None:
             engine.set(key, 0.0 if engine.get(key) else 1.0)
 
+    def _film_shot_chosen(self, index: int) -> None:
+        engine = self._engine()
+        if engine is None or self._suppress or index == 0:
+            return
+        for name, value in FILM_SHOTS[index - 1][1].items():
+            engine.set(name, value)
+
+    # Side by side ------------------------------------------------------------
+
+    def _compare_clicked(self) -> None:
+        if self._picture.isVisibleTo(self._stage):
+            self.compare_with(QPixmap())
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self._controls, "Compare with picture", "", "Pictures (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff);;All files (*.*)"
+        )
+        if path:
+            self.compare_with(QPixmap(path))
+
+    def compare_with(self, picture: QPixmap) -> None:
+        """Show a picture beside the view, both at its proportions; a null one ends that."""
+
+        self._picture.set_picture(picture)
+        self._picture.setVisible(not picture.isNull())
+        self._compare_button.setText("Compare with picture..." if picture.isNull() else "Close picture")
+        self._fit_view()
+
+    def _fit_view(self) -> None:
+        host, picture = self._view_host, self._picture.picture
+        margin = 0
+        if not picture.isNull():
+            margin = max(0, (host.height() - round(host.width() * picture.height() / picture.width())) // 2)
+        if host.layout().contentsMargins().top() != margin:
+            host.layout().setContentsMargins(0, margin, 0, margin)
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if watched is self._view_host and event.type() == QEvent.Type.Resize:
+            self._fit_view()
+        return super().eventFilter(watched, event)
+
+    def _version_chosen(self, index: int) -> None:
+        if not self._suppress:
+            _settings().setValue("version", "artistic" if index else "scientific")
+
     def _cinematic_spin_clicked(self) -> None:
         self._set("spin", 0.6)
         self._set("physical", 0)
@@ -1824,15 +1967,26 @@ class BlackHolePanel(QWidget):
                 self._samples.setChecked(samples)
                 self._samples.blockSignals(False)
             self._sync_layout(engine, viewport)
+            if get("entranceHold"):
+                self._release_entrance(engine)
         finally:
             self._suppress = False
+
+    def _release_entrance(self, engine: BlackHoleEngine) -> None:
+        """Start the entrance once the stars are in: reading a catalog for the first time stalls the view."""
+
+        now = time.monotonic()
+        self._entrance_held_since = self._entrance_held_since or now
+        if self._catalog_state != "loading" or now - self._entrance_held_since > self.ENTRANCE_WAIT_SECONDS:
+            engine.set("entranceHold", 0)
 
     def _sync_layout(self, engine: BlackHoleEngine, viewport: BlackHoleViewport) -> None:
         get = engine.get
         state = engine.state()
         metric = int(get("metric"))
         spin = get("spin") if metric == 1 else 0.0
-        physical = bool(get("physical"))
+        artistic = bool(get("artistic"))
+        physical = bool(get("physical")) and not artistic
         fluid = bool(get("fluid"))
         volume = bool(get("volume"))
         flow_view = int(get("flowView"))
@@ -1844,10 +1998,18 @@ class BlackHolePanel(QWidget):
 
         self._scene_group.setEnabled(not active)
         self._spin.setVisible(metric == 1)
-        self._cinematic_spin_row.setVisible(metric == 1)
+        self._cinematic_spin_row.setVisible(metric == 1 and not artistic)
+        pose = {name: get(name) for name in FILM_SHOTS[0][1]}
+        self._film_shot.set_index(next((
+            index for index, (_, shot) in enumerate(FILM_SHOTS, 1) if all(abs(pose[k] - v) < 0.02 for k, v in shot.items())
+        ), 0))
+        for widget in (self._version_note, self._film_shot, self._art_group, self._haze):
+            widget.setVisible(artistic)
+        for widget in (self._physical, self._evolving, self._outer_fade, self._cinematic_effects):
+            widget.setVisible(not artistic)
         self._set_text(self._radii, f"Horizon {engine.kerr_horizon(spin):.3f} rg | ISCO {engine.kerr_isco(spin):.3f} rg")
         self._set_text(self._play, "Pause" if get("play") else "Play")
-        self._cinematic_note.setVisible(not physical)
+        self._cinematic_note.setVisible(not physical and not artistic)
         status = viewport.frame_error or engine.status()
         self._set_text(self._status, status)
         self._status.setVisible(bool(status))
@@ -1875,9 +2037,9 @@ class BlackHolePanel(QWidget):
         self._cinematic_effects.setEnabled(not effects_off)
         self._space_blend.setEnabled(fluid and volume and background == 0)
         self._particle_controls.setVisible(bool(get("particles")))
-        self._effects_note.setVisible(effects_off)
+        self._effects_note.setVisible(effects_off and not artistic)
 
-        self._fluid_group.setVisible(fluid)
+        self._fluid_group.setVisible(fluid and not artistic)
         self._detail_contrast.setVisible(not physical)
         self._gas_detail.setVisible(not physical and volume and flow_view == 0)
         self._thickness.setVisible(volume)
