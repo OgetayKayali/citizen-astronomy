@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -127,6 +128,40 @@ def _read_catalog(path: Path, minimum: float | None, maximum: float) -> list[tup
     return rows
 
 
+PREPARED_NAME = "black_hole_stars.npz"
+_PREPARED_VERSION = 1  # Raise when the textures are built differently.
+
+
+def _prepared_key(files, maximum_magnitude: float) -> str:
+    """Names everything the textures depend on, so a changed catalog is read again."""
+
+    sources = [(label, path.name, path.stat().st_size, path.stat().st_mtime_ns, limit) for label, path, limit in files]
+    return json.dumps([_PREPARED_VERSION, GRID, MARGIN, maximum_magnitude, sources])
+
+
+def _load_prepared(path: Path, key: str) -> StarCatalogTextures | None:
+    try:
+        with np.load(path, allow_pickle=False) as saved:
+            if str(saved["key"]) != key:
+                return None
+            return StarCatalogTextures(
+                saved["cells"], saved["stars"], saved["colors"],
+                int(saved["star_count"]), float(saved["magnitude_limit"]), str(saved["note"]),
+            )
+    except Exception:  # noqa: BLE001 - missing or damaged: build it from the catalogs
+        return None
+
+
+def _save_prepared(path: Path, key: str, textures: StarCatalogTextures) -> None:
+    partial = path.with_name(f"{path.name}.{os.getpid()}.part")
+    try:
+        with partial.open("wb") as stream:
+            np.savez(stream, key=key, **vars(textures))
+        partial.replace(path)
+    except OSError:
+        partial.unlink(missing_ok=True)  # Only a shortcut; the catalogs are still there.
+
+
 @dataclass(frozen=True)
 class CatalogStars:
     stars: np.ndarray  # float32 (count, 4): equatorial unit vector, V magnitude
@@ -170,15 +205,31 @@ def load_star_catalog_textures(
     maximum_magnitude: float = MAXIMUM_MAGNITUDE,
     cache_dir: Path | None = None,
 ) -> StarCatalogTextures | None:
-    """Textures from Sky Atlas's cached catalogs, or None if none are cached."""
+    """Textures from Sky Atlas's cached catalogs, or None if none are cached.
 
+    Parsing the catalogs takes seconds and blocks the interface, so the result is
+    kept beside them for next time.
+    """
+
+    from photometry_app.core.sky_atlas import cached_scientific_star_catalog_files
+
+    files = cached_scientific_star_catalog_files(cache_dir if cache_dir is not None else application_install_path(), maximum_magnitude)
+    if not files:
+        return None
+    prepared, key = files[0][1].with_name(PREPARED_NAME), _prepared_key(files, maximum_magnitude)
+    textures = _load_prepared(prepared, key)
+    if textures is not None:
+        return textures
     rows, limit, note = _cached_catalog_rows(maximum_magnitude, cache_dir)
     if not rows:
         return None
     ra, dec, magnitude = (np.array([row[k] for row in rows]) for k in range(3))
     rgb = np.array([row[3] for row in rows], dtype=np.uint8)
     cells, stars, colors = build_star_textures(ra, dec, magnitude, rgb)
-    return StarCatalogTextures(cells, stars, colors, len(rows), limit, note)
+    textures = StarCatalogTextures(cells, stars, colors, len(rows), limit, note)
+    if all(label in note for label, _, _ in files):  # Not if one could not be read just now.
+        _save_prepared(prepared, key, textures)
+    return textures
 
 
 def load_catalog_stars(

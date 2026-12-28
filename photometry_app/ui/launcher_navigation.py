@@ -1,14 +1,15 @@
 """Persistent launcher navigation and Research Network status."""
 from html import escape
 
-from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QIcon, QPainter, QPixmap
+from PySide6.QtCore import QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QSizePolicy,
 )
 
 from photometry_app.app_metadata import APP_DISPLAY_NAME, APP_VERSION, APP_WINDOW_TITLE_NAME, application_icon_path
+from photometry_app.core.deck_summary import DeckSummary, deck_picture_path
 
 
 _CONTENT_MAX_WIDTH = 2160
@@ -36,6 +37,7 @@ _PATHS = {
     "compass": "M22 12A10 10 0 1 1 2 12A10 10 0 1 1 22 12M16.5 7.5L13.6 13.6L7.5 16.5L10.4 10.4Z",
     "orbit": "M20 12A8 8 0 1 1 4 12A8 8 0 1 1 20 12M5 12C-4 21 5 20 14 15S26 3 16 7",
     "network": "M10 6a2.5 2.5 0 1 1 5 0a2.5 2.5 0 1 1-5 0 M2 18a2.5 2.5 0 1 1 5 0a2.5 2.5 0 1 1-5 0 M17 18a2.5 2.5 0 1 1 5 0a2.5 2.5 0 1 1-5 0 M11 8L6 16M14 8L18 16M7 18H17",
+    "deck": "M3 4H21V20H3Z M7.5 9.5L13 7.5L15 13L9.5 15Z M17.5 16.5H17.6M6 17H6.1M18 8H18.1",
 }
 
 
@@ -61,6 +63,55 @@ def _button(name, text, icon=None):
     return button
 
 
+class CountButton(QPushButton):
+    """A navigation button that can carry a small count."""
+
+    def __init__(self, text):
+        super().__init__(text)
+        self._count = 0
+
+    def set_count(self, count):
+        self._count = max(0, int(count))
+        self._reserve_badge()
+
+    def setText(self, text):
+        super().setText(text)
+        self._reserve_badge()
+
+    def _reserve_badge(self):
+        # Room for the badge goes after the text, inside the button.
+        extra = self._badge_width() + 6 if self._count and self.text() else 0
+        self.setStyleSheet(f"padding-right:{12 + extra}px;" if extra else "")
+        self.update()
+
+    def _badge_text(self):
+        return "99+" if self._count > 99 else str(self._count)
+
+    def _badge_width(self):
+        return max(20, self.fontMetrics().horizontalAdvance(self._badge_text()) + 11) if self._count else 0
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self._count:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        width = self._badge_width()
+        if self.text():
+            box = QRectF(self.width() - 12 - width, self.height() / 2 - 10, width, 20)
+        else:
+            box = QRectF(self.width() / 2 + 3, 12, width, 20)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#ffce71"))
+        painter.drawRoundedRect(box, 10, 10)
+        font = QFont(self.font())
+        font.setPixelSize(12)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor("#2a2008"))
+        painter.drawText(box, Qt.AlignmentFlag.AlignCenter, self._badge_text())
+
+
 class LauncherNavigation(QFrame):
     def __init__(self):
         super().__init__()
@@ -82,6 +133,12 @@ class LauncherNavigation(QFrame):
         self.home = _button("modeLauncherHome", "Home", "home")
         self.research = _button("modeLauncherResearch", "Research Network", "network")
         self.research.setToolTip("Browse campaigns and manage research. Ctrl+Shift+R opens a separate window.")
+        self.deck = CountButton("Observation Deck")
+        self.deck.setObjectName("modeLauncherDeck")
+        self.deck.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.deck.setIcon(launcher_icon("deck", "#b2bed1"))
+        self.deck.setIconSize(QSize(19, 19))
+        self.deck.setToolTip("See everything you have imaged, on a map of the sky")
         self.assistant = _button("modeLauncherAssistant", "AI Assistant", "assistant")
         self.assistant.setCheckable(True)
         self.assistant.setToolTip("Ask how to use CAst (Ctrl+Shift+A)")
@@ -93,6 +150,7 @@ class LauncherNavigation(QFrame):
             button.setAutoExclusive(True)
             row.addWidget(button)
         self.home.setChecked(True)
+        row.addWidget(self.deck)
         row.addWidget(self.assistant)
         row.addWidget(self.tutorials)
         row.addStretch()
@@ -111,19 +169,32 @@ class LauncherNavigation(QFrame):
     def fit(self, width, margin):
         self.layout().setContentsMargins(margin, 0, max(0, margin-12), 0)
         available = width - margin - max(0, margin - 12)
-        self.title.setVisible(available >= 960)
-        self.logo.setVisible(available >= 710)
-        for button, label, minimum in (
-            (self.settings, "Settings", 660),
-            (self.tutorials, "Tutorials", 600),
-            (self.home, "Home", 530),
-            (self.research, "Research Network", 480),
-            (self.assistant, "AI Assistant", 360),
-        ):
-            button.setText(label if available >= minimum else "")
+        labels = {
+            self.settings: "Settings", self.tutorials: "Tutorials", self.home: "Home", self.research: "Research Network",
+            self.assistant: "AI Assistant", self.deck: "Observation Deck",
+        }
+        self.title.show()
+        self.logo.show()
+        for button, label in labels.items():
+            button.setText(label)
             button.setAccessibleName(label)
             if not button.toolTip():
                 button.setToolTip(label)
+        # Give up the least important words first. Every button keeps its icon and tooltip.
+        for step in (self.title, self.settings, self.logo, self.tutorials, self.home, self.assistant, self.deck, self.research):
+            if self._needed_width() <= available:
+                break
+            if step in labels:
+                step.setText("")
+            else:
+                step.hide()
+        self.layout().invalidate()
+        self.layout().activate()
+
+    def _needed_width(self):
+        shown = [w for w in (self.logo, self.title, self.home, self.research, self.deck, self.assistant, self.tutorials, self.settings)
+                 if not w.isHidden()]
+        return sum(w.sizeHint().width() for w in shown) + self.layout().spacing() * len(shown)
 
 
 LAUNCHER_ASSISTANT_STYLE = """
@@ -210,15 +281,16 @@ class ResearchActivity(QFrame):
         self.view.setVisible(self._active)
         self.open_network.setVisible(not self._active)
         self.campaign.setVisible(not self._active or width >= 590)
-        spacing = 16 if width >= 700 else 5
+        spacing = 16 if width >= 600 else 5
         self.layout().setSpacing(spacing)
         if not self._active:
             # Keep the flexible label as a spacer when the full explanation won't fit.
             occupied = sum(w.sizeHint().width() + spacing for w in
                            (self.icon, self.heading, self.state, self.open_network) if not w.isHidden())
-            text = ("Choose a campaign to start contributing." if self._signed_in else
-                    "Help search telescope images for asteroids with your computer.")
-            self.campaign.setText(text if width >= occupied + 32 + self.campaign.fontMetrics().horizontalAdvance(text) else "")
+            texts = (("Choose a campaign to start contributing.", "Choose a campaign.") if self._signed_in else
+                     ("Help search telescope images for asteroids with your computer.", "Help search for asteroids."))
+            room = width - occupied - 32
+            self.campaign.setText(next((t for t in texts if self.campaign.fontMetrics().horizontalAdvance(t) <= room), ""))
 
     def sync(self, worker=None, *, signed_in=False):
         self._signed_in = signed_in
@@ -255,3 +327,94 @@ class ResearchActivity(QFrame):
         self.percent.setText(f"{run.percent}%")
         self.pause.setText(worker.pause.text())
         self.pause.setEnabled(worker.pause.isEnabled())
+
+
+class DeckActivity(QFrame):
+    """The Observation Deck at a glance, beside the Research Network."""
+
+    open_requested = Signal(str)  # "overview", "briefing", or "add"
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("deckActivity")
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(54)
+        self._texts = ("",)
+        self._target = "add"
+        row = QHBoxLayout(self)
+        row.setContentsMargins(7, 0, 12, 0)
+        row.setSpacing(13)
+        self.picture = QLabel()
+        self.picture.setFixedSize(40, 40)
+        self.picture.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.heading = QLabel("Observation Deck")
+        self.heading.setObjectName("activityHeading")
+        self.detail = QLabel()
+        self.detail.setTextFormat(Qt.TextFormat.PlainText)
+        self.detail.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.review = _button("deckReview", "")
+        self.review.setToolTip("Open the Briefing")
+        self.review.clicked.connect(lambda: self.open_requested.emit("briefing"))
+        self.open_deck = _button("openDeck", "")
+        self.open_deck.clicked.connect(lambda: self.open_requested.emit(self._target))
+        for control in (self.picture, self.heading, self.detail, self.review, self.open_deck):
+            row.addWidget(control, 1 if control is self.detail else 0)
+        self.setStyleSheet("""
+            #deckActivity {background:#12243a; border:1px solid #35506f; border-radius:9px;}
+            QLabel {font-size:14px; color:#d9e5ef; background:transparent; border:0; padding:0;}
+            #activityHeading {font-weight:600; font-size:15px;}
+            QPushButton {font-size:14px; font-weight:600; color:#e6f0fb; background:#1b3150; border:1px solid #3a5473;
+                         border-radius:6px; padding:6px 12px;}
+            QPushButton:hover, QPushButton:focus {background:#26456c; border-color:#80ded8;}
+            #deckReview {color:#ffce71; background:transparent; border-color:transparent; padding:6px 8px;}
+            #deckReview:hover, #deckReview:focus {background:#2b2a1e; border-color:#7d6a37;}
+        """)
+        self.sync(None, has_library=False)
+
+    def sync(self, summary: DeckSummary | None, *, has_library: bool) -> None:
+        shown = summary is not None and summary.objects > 0
+        waiting = summary.waiting if shown else 0
+        self._target = "overview" if shown or has_library and summary is None else "add"
+        self.open_deck.setText("Add Folder" if self._target == "add" else "Open  →")
+        self.open_deck.setAccessibleName("Add a folder to Observation Deck" if self._target == "add" else "Open Observation Deck")
+        if shown:
+            hours = summary.exposure_seconds / 3600.0
+            amount = f"{hours:,.0f} h" if hours >= 1000 else f"{hours:,.1f} h"
+            things = f"{summary.objects:,} object{'s' if summary.objects != 1 else ''}"
+            self._texts = (f"{amount} on {things}", amount)
+        elif self._target == "overview":
+            self._texts = ("See everything you have imaged.",)
+        else:
+            self._texts = ("Add a folder to see all you have imaged.", "Add your images.")
+        self.review.setText(f"{waiting:,} to review")
+        self.review.setProperty("waiting", waiting)
+        picture = QPixmap(str(deck_picture_path())) if shown and summary.picture_key else QPixmap()
+        self.picture.setPixmap(_rounded(picture, 40) if not picture.isNull() else launcher_icon("deck", "#80ded8").pixmap(22, 22))
+        self._fit(self.width())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit(event.size().width())
+
+    def _fit(self, width):
+        self.picture.setVisible(width >= 400)
+        self.review.setVisible(bool(self.review.property("waiting")) and width >= 470)
+        spacing = self.layout().spacing()
+        used = sum(w.sizeHint().width() + spacing for w in (self.heading, self.review, self.open_deck) if not w.isHidden())
+        room = width - used - (40 + spacing if width >= 400 else 0) - 24
+        self.detail.setText(next((t for t in self._texts if self.detail.fontMetrics().horizontalAdvance(t) <= room), ""))
+
+
+def _rounded(picture: QPixmap, side: int) -> QPixmap:
+    scaled = picture.scaled(side * 2, side * 2, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+    result = QPixmap(side * 2, side * 2)
+    result.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(result)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(0, 0, side * 2, side * 2), 12, 12)
+    painter.setClipPath(path)
+    painter.drawPixmap(-(scaled.width() - side * 2) // 2, -(scaled.height() - side * 2) // 2, scaled)
+    painter.end()
+    result.setDevicePixelRatio(2.0)
+    return result

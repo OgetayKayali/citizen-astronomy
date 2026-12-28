@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 import re
 from datetime import datetime, timezone
+from threading import Lock
 
 import numpy as np
 from astropy.io import fits
@@ -76,6 +79,10 @@ _NORMALIZED_XISF_16BIT_SCALE = 65535.0
 
 def is_supported_image_path(path: Path) -> bool:
     return path.suffix.lower() in SUPPORTED_IMAGE_SUFFIXES
+
+
+def is_standard_image_path(path: Path) -> bool:
+    return path.suffix.lower() in _STANDARD_IMAGE_SUFFIXES
 
 
 def is_raw_camera_image_path(path: Path) -> bool:
@@ -209,8 +216,41 @@ def write_fits_copy(source_path: Path, destination: Path) -> Path:
     return destination
 
 
+class _LargePictures:
+    """Allows up to a billion pixels while a picture from the user's disk is open.
+
+    Pillow refuses large pictures as a guard against hostile downloads, which also stops a drizzled mosaic. It checks
+    again while decoding, so the higher limit stays until the last open picture is closed.
+    """
+
+    def __init__(self) -> None:
+        self._lock, self._open, self._usual = Lock(), 0, Image.MAX_IMAGE_PIXELS
+
+    def __enter__(self) -> None:
+        with self._lock:
+            if self._open == 0:
+                self._usual, Image.MAX_IMAGE_PIXELS = Image.MAX_IMAGE_PIXELS, 1_000_000_000
+            self._open += 1
+
+    def __exit__(self, *_error: object) -> None:
+        with self._lock:
+            self._open -= 1
+            if self._open == 0:
+                Image.MAX_IMAGE_PIXELS = self._usual
+
+
+_large_pictures = _LargePictures()
+
+
+@contextmanager
+def open_standard_image(path: Path) -> Iterator[Image.Image]:
+    """Open a TIFF, PNG or JPEG from the user's disk, however large."""
+    with _large_pictures, Image.open(path) as image:
+        yield image
+
+
 def _read_standard_image_header_and_shape(path: Path) -> tuple[Header, int | None, int | None]:
-    with Image.open(path) as image:
+    with open_standard_image(path) as image:
         width, height = image.size
         bands = tuple(image.getbands())
     header = Header()
@@ -226,7 +266,7 @@ def _read_standard_image_header_and_shape(path: Path) -> tuple[Header, int | Non
 
 
 def _read_standard_image(path: Path) -> np.ndarray:
-    with Image.open(path) as image:
+    with open_standard_image(path) as image:
         return np.asarray(image.copy())
 
 

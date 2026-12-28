@@ -300,6 +300,130 @@ class TransientFinderTest(unittest.TestCase):
         self.assertEqual([len(group.detections) for group in groups], [2, 2])
         self.assertLess(groups[0].center()[0], .001)
 
+    def test_fk5_equinox_wcs_does_not_crash_gaia_offset_warning(self) -> None:
+        header = self._wcs_header(datetime(2026, 4, 27, 3, 0, tzinfo=UTC))
+        header["EQUINOX"] = 2000.0
+        wcs = WCS(header)
+        xs = np.linspace(10.0, 54.0, 16)
+        ys = np.linspace(12.0, 52.0, 16)
+        # Converting FK5(equinox=2000) -> ICRS retains an extra equinox attribute on SkyCoord.
+        sky = wcs.pixel_to_world(xs, ys).icrs
+        matched = SkyCoord(sky.ra.deg + 3.0 / 3600.0, sky.dec.deg, unit="deg", frame="icrs")
+        offset = _gaia_offset_warning(
+            sky,
+            matched,
+            np.arange(len(xs)),
+            sky.separation(matched).arcsec,
+            np.full(len(xs), 30.0),
+        )
+        self.assertIsNotNone(offset)
+        assert offset is not None
+        self.assertGreater(offset, 2.0)
+
+    def test_detect_peaks_prefers_egain_over_gain(self) -> None:
+        from photometry_app.core.transient_photometry import detect_peaks
+
+        data = self._image_with_sources([(32.0, 32.0, 500.0)], seed=77)
+        header = fits.Header()
+        header["EGAIN"] = 0.8
+        header["GAIN"] = 139.0
+        profile, _ = detect_peaks(data, header=header, fallback_fwhm=3.0, threshold=5.0, margin=4, limit=100)
+        self.assertAlmostEqual(profile.gain or 0.0, 0.8, places=6)
+
+        header_only_egain = fits.Header()
+        header_only_egain["EGAIN"] = 0.8
+        profile_only_egain, _ = detect_peaks(data, header=header_only_egain, fallback_fwhm=3.0, threshold=5.0, margin=4, limit=100)
+        self.assertAlmostEqual(profile_only_egain.gain or 0.0, 0.8, places=6)
+
+    def test_transient_finder_rejects_rotated_embedded_wcs_via_sanity_and_resolves(self) -> None:
+        from photometry_app.core.wcs import celestial_wcs
+
+        width, height = 220, 220
+        true_header = fits.Header()
+        true_header["DATE-OBS"] = datetime(2026, 4, 27, 6, 0, tzinfo=UTC).isoformat()
+        true_header["EXPTIME"] = 60.0
+        true_header["FILTER"] = "R"
+        true_header["CTYPE1"] = "RA---TAN"
+        true_header["CTYPE2"] = "DEC--TAN"
+        true_header["CRVAL1"] = 118.57
+        true_header["CRVAL2"] = 22.17
+        true_header["CRPIX1"] = 110.0
+        true_header["CRPIX2"] = 110.0
+        true_header["CDELT1"] = -1.0 / 3600.0
+        true_header["CDELT2"] = 1.0 / 3600.0
+        true_header["CROTA1"] = 0.0
+        true_header["CROTA2"] = 0.0
+        true_wcs = celestial_wcs(true_header)
+
+        bad_header = true_header.copy()
+        # Rotate embedded WCS by 8 deg so stars are severely misregistered against Gaia.
+        bad_header["CROTA1"] = 8.0
+        bad_header["CROTA2"] = 8.0
+
+        rng = np.random.default_rng(20261226)
+        star_xy = [
+            (x, y)
+            for x in range(55, 175, 28)
+            for y in range(55, 175, 28)
+        ]
+        gaia_stars: list[CatalogStar] = []
+        for idx, (sx, sy) in enumerate(star_xy):
+            world = true_wcs.pixel_to_world(sx, sy)
+            gaia_stars.append(
+                CatalogStar("gaia-dr3", f"s-{idx}", f"Star {idx}", float(world.ra.deg), float(world.dec.deg), 12.0 + idx * 0.05, False)
+            )
+
+        class SanityCatalogService:
+            def query_gaia_stars_limited(self, solved_field, maximum_magnitude, **_kwargs):
+                return list(gaia_stars)
+
+        class SizedFakeAstrometryClient:
+            def __init__(self, solved_header: fits.Header) -> None:
+                self.solved_header = solved_header
+                self.calls: list[Path] = []
+
+            def solve_file(self, fits_path: Path, cache_dir: Path, timeout_seconds: int = 300, hints: object = None, **_kwargs) -> PlateSolveResult:
+                self.calls.append(fits_path)
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                solved_path = cache_dir / f"{fits_path.stem}_solved.fits"
+                fits.PrimaryHDU(data=np.zeros((height, width), dtype=np.float32), header=self.solved_header).writeto(solved_path, overwrite=True)
+                return PlateSolveResult(
+                    source_path=fits_path,
+                    status=WcsStatus.SOLVED,
+                    solved_field=extract_solved_field(self.solved_header, width, height, solved_path),
+                    reasons=[],
+                )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root_path = Path(temp_dir)
+            yy, xx = np.indices((height, width))
+            for frame_idx in range(2):
+                image = rng.normal(150.0, 2.0, size=(height, width)).astype(np.float32)
+                for sx, sy in star_xy:
+                    image += 1200.0 * np.exp(-((xx - sx) ** 2 + (yy - sy) ** 2) / (2.0 * 1.4 ** 2))
+                if frame_idx == 1:
+                    image += 1500.0 * np.exp(-((xx - 110.0) ** 2 + (yy - 110.0) ** 2) / (2.0 * 1.4 ** 2))
+                frame_header = bad_header.copy()
+                frame_header["DATE-OBS"] = (datetime(2026, 4, 27, 6, 0, tzinfo=UTC) + timedelta(minutes=frame_idx)).isoformat()
+                fits.PrimaryHDU(data=image, header=frame_header).writeto(root_path / f"rot_{frame_idx + 1}.fits")
+
+            settings = self._settings(root_path)
+            settings.astrometry_api_key = "fake-key"
+            fake_client = SizedFakeAstrometryClient(true_header)
+            result = search_transients_in_folder(
+                root_path,
+                settings,
+                catalog_service=SanityCatalogService(),
+                astrometry_client_factory=lambda _api_key: fake_client,
+                min_frame_count=2,
+                detection_sigma=8.0,
+            )
+
+            self.assertEqual(result.solved_frame_count, 2)
+            self.assertEqual(len(fake_client.calls), 2, msg=result.report_text)
+            self.assertTrue(all(frame.wcs_path != frame.source_path for frame in result.frame_results))
+            self.assertEqual(len(result.candidates), 1, msg=result.report_text)
+
     def _settings(self, root_path: Path) -> AppSettings:
         settings = AppSettings.from_root(root_path)
         settings.cache_dir = root_path / "cache"

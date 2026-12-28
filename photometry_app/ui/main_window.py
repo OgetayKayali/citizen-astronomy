@@ -183,6 +183,7 @@ from photometry_app.core.pipeline import (
 )
 from photometry_app.core.plotting import *
 from photometry_app.core.scanner import *
+from photometry_app.core.target_markers import TARGET_FIELD_MARKER_NONE
 from photometry_app.core.service_mirrors import (
     resolve_external_service_url,
     simbad_web_host,
@@ -270,6 +271,7 @@ from photometry_app.ui.dialogs import *
 from photometry_app.ui.flow_layout import WrappingToolbarLayout
 from photometry_app.ui.gl_runtime import configure_pyopengl, gl_debug_errors_enabled
 from photometry_app.assistant.app_tools import app_tools
+from photometry_app.assistant.deck_science_tools import deck_science_tools
 from photometry_app.assistant.deck_tools import deck_tools
 from photometry_app.assistant.guide_tools import guide_tools
 from photometry_app.assistant.guides import GuideLibrary
@@ -401,6 +403,7 @@ from photometry_app.ui.sky_view_star_renderer import (
 from photometry_app.ui.transient_label_dialog import TRANSIENT_QUICK_LABEL_OPTIONS, TransientQuickLabelDialog
 from photometry_app.ui.transient_curve import TransientCurvePanel
 from photometry_app.ui.transient_difference import TransientDifferencePanel
+from photometry_app.ui.transient_review_controls import FrameBar, MarkerPanel
 from photometry_app.ui.workers import *
 from photometry_app.ui.processing_views import MeasurementViewFilter, SourceIndex, file_result_rows, filtered_curves, measurement_order_key, source_statistics
 from photometry_app.ui.scan_comps_dialog import ScanCompsDialog, ScanCompsDialogResult
@@ -883,6 +886,8 @@ _MODE_TOOLBAR_BUTTON_RADIUS_PX = 4
 _IMAGE_FRAME_SELECTOR_CLOSED_WIDTH = 156
 _TRANSIENT_BLINK_INTERVAL_OPTIONS_MS = (100, 180, 350, 500, 700)
 _TRANSIENT_BLINK_INTERVAL_MS = 350
+_TRANSIENT_TOOL_HEIGHT = 32
+_TRANSIENT_EMPTY_MESSAGE = "Open a folder with repeated images of the same field."
 _SKY_EXPLORER_STROKE_COLOR_COLUMN = 0
 _SKY_EXPLORER_FILL_COLOR_COLUMN = 1
 _SKY_EXPLORER_TEXT_COLUMN = 2
@@ -6841,6 +6846,10 @@ class _SkyAtlasViewWidget(QOpenGLWidget):
             self._field_width_deg,
             animate=True,
         )
+
+    def zoom_to_position(self, ra_deg: float, dec_deg: float, field_width_deg: float) -> None:
+        """Glide to a place on the sky and make the view this wide."""
+        self._set_camera_target(ra_deg, dec_deg, field_width_deg, animate=True)
 
     def _opening_sky_center(self) -> tuple[float, float]:
         center = self._default_center_ra_deg, self._default_center_dec_deg
@@ -32251,6 +32260,7 @@ class MainWindow(QMainWindow):
         self._mode_launcher.navigation.tutorials.clicked.connect(self._open_launcher_tutorials)
         self._mode_launcher.settings_requested.connect(self._open_settings)
         self._mode_launcher.view_run_requested.connect(self._view_research_run)
+        self._mode_launcher.deck_requested.connect(self._open_deck_from_launcher)
 
         self._central_shell = QStackedWidget()
         self._window_state_before_sky_view: Qt.WindowState | None = None
@@ -38545,18 +38555,16 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout()
         layout.setContentsMargins(0, 0, 0, 0)
 
-        self._transient_frame_input = QLineEdit()
-        self._transient_frame_input.setReadOnly(True)
-        self._transient_frame_input.setPlaceholderText("Current reviewed frame")
-        self._transient_frame_input.setToolTip("Shows the currently displayed source frame for the selected transient candidate.")
-        self._transient_frame_time = QLabel()
-        self._transient_frame_time.hide()
         self._transient_search_button = QPushButton("Open")
         self._transient_search_button.setToolTip("Open a folder containing repeated sky images for Transient Finder.")
         self._transient_search_button.clicked.connect(self._handle_transient_primary_action)
         self._transient_cancel_button = QPushButton("Cancel")
         self._transient_cancel_button.clicked.connect(self._cancel_transient_search)
         self._transient_cancel_button.hide()
+        self._transient_folder_button = QPushButton()
+        self._transient_folder_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon))
+        self._transient_folder_button.clicked.connect(self._browse_for_transient_folder)
+        self._transient_folder_button.hide()
         self._transient_min_frames_spin = QSpinBox()
         self._transient_min_frames_spin.setRange(2, 99)
         self._transient_min_frames_spin.setValue(2)
@@ -38634,6 +38642,27 @@ class MainWindow(QMainWindow):
         self._transient_joint_fit_checkbox.toggled.connect(self._sync_transient_reference_control)
         self._transient_covariance_fit_checkbox.toggled.connect(self._sync_transient_reference_control)
         self._transient_field_calibration_checkbox.toggled.connect(self._sync_transient_reference_control)
+        host_options = QWidget()
+        host_layout = QVBoxLayout(host_options)
+        host_layout.setContentsMargins(12, 10, 12, 12)
+        host_layout.setSpacing(6)
+        self._transient_host_hint = QLabel()
+        host_layout.addWidget(self._transient_host_hint)
+        # Each option needs the one above it.
+        for depth, checkbox in enumerate((
+            self._transient_joint_fit_checkbox,
+            self._transient_covariance_fit_checkbox,
+            self._transient_field_calibration_checkbox,
+            self._transient_field_photometry_checkbox,
+        )):
+            option_row = QHBoxLayout()
+            option_row.setContentsMargins(20 * depth, 0, 0, 0)
+            option_row.addWidget(checkbox)
+            option_row.addStretch(1)
+            host_layout.addLayout(option_row)
+        self._transient_host_button = self._create_differential_section_menu_button("Host fit")
+        self._transient_host_button.setToolTip("Separate a changing source from the steady light of its host galaxy.")
+        self._transient_host_menu = self._create_differential_section_menu(self._transient_host_button, host_options)
         self._sync_transient_reference_control()
         self._transient_status_label = QLabel("Select an image folder, then click Search to check WCS and find variable point sources.")
         self._transient_status_label.setWordWrap(True)
@@ -38677,18 +38706,22 @@ class MainWindow(QMainWindow):
         self._transient_save_label_button.setToolTip("Save the selected label as a local training example.")
         self._transient_save_label_button.clicked.connect(self._save_transient_training_label)
         self._transient_save_label_button.setEnabled(False)
-        self._transient_quick_label_button = QPushButton("Label")
-        self._transient_quick_label_button.setToolTip("Open a fast cutout-review window for labeling transient candidates one after another.")
-        self._transient_quick_label_button.clicked.connect(self._open_transient_quick_label_dialog)
-        self._transient_quick_label_button.setEnabled(False)
-        self._transient_train_model_button = QPushButton("Train Model")
-        self._transient_train_model_button.setToolTip("Train a local model from saved transient candidate labels and re-score this table.")
-        self._transient_train_model_button.clicked.connect(self._train_transient_candidate_model)
+        self._transient_labels_button = QPushButton("Labels  ▾")
+        self._transient_labels_button.setToolTip("Classify candidates and train a local model to score them.")
+        self._transient_labels_menu = QMenu(self._transient_labels_button)
+        self._transient_labels_menu.setToolTipsVisible(True)
+        self._transient_review_labels_action = self._transient_labels_menu.addAction("Review labels…")
+        self._transient_review_labels_action.setToolTip("Classify candidates one after another from their cutouts.")
+        self._transient_review_labels_action.triggered.connect(self._open_transient_quick_label_dialog)
+        self._transient_review_labels_action.setEnabled(False)
+        self._transient_train_model_action = self._transient_labels_menu.addAction("Train model")
+        self._transient_train_model_action.setToolTip("Train a local model from your saved labels and score this table again.")
+        self._transient_train_model_action.triggered.connect(self._train_transient_candidate_model)
+        self._transient_labels_button.setMenu(self._transient_labels_menu)
         self._transient_training_status_label = QLabel(self._candidate_training_store.training_summary(TRAINING_MODE_TRANSIENT))
         self._transient_training_status_label.setWordWrap(True)
         self._transient_training_label_combo.hide()
         self._transient_save_label_button.hide()
-        self._transient_quick_label_button.setText("Review labels")
         self._transient_training_status_label.hide()
         self._transient_steps_output = QPlainTextEdit()
         self._transient_steps_output.setReadOnly(True)
@@ -38711,12 +38744,16 @@ class MainWindow(QMainWindow):
         self._transient_image_invert_checkbox.toggled.connect(self._handle_transient_image_display_controls_changed)
         self._transient_image_reset_display_button = QPushButton("Reset")
         self._transient_image_reset_display_button.clicked.connect(self._reset_transient_image_display_controls)
-        self._transient_center_candidate_button = QPushButton("Center Candidate")
-        self._transient_center_candidate_button.setCheckable(True)
-        self._transient_center_candidate_button.setToolTip(
-            "When enabled, automatically center the image on the currently selected transient candidate."
+        self._transient_auto_center_checkbox = QCheckBox("Center each candidate when selected")
+        self._transient_auto_center_checkbox.setToolTip(
+            "Move the image to a candidate when you select its row. Changing frames never moves the view."
         )
-        self._transient_center_candidate_button.toggled.connect(self._handle_transient_center_candidate_toggled)
+        self._transient_auto_center_checkbox.toggled.connect(self._handle_transient_auto_center_toggled)
+        self._transient_center_button = QPushButton("Center")
+        self._transient_center_button.setToolTip("Center the selected candidate at the current zoom.")
+        self._transient_center_button.clicked.connect(self._center_selected_transient_candidate)
+        self._transient_fit_button = QPushButton("Fit")
+        self._transient_fit_button.setToolTip("Show the whole image.")
         self._transient_blink_button = QPushButton("Blink")
         self._transient_blink_button.setCheckable(True)
         self._transient_blink_button.toggled.connect(self._handle_transient_blink_toggled)
@@ -38727,7 +38764,11 @@ class MainWindow(QMainWindow):
         transient_interval_index = self._transient_blink_interval_combo.findData(_TRANSIENT_BLINK_INTERVAL_MS)
         self._transient_blink_interval_combo.setCurrentIndex(0 if transient_interval_index < 0 else transient_interval_index)
         self._transient_blink_interval_combo.currentIndexChanged.connect(self._handle_transient_blink_interval_changed)
-        self._transient_export_blink_button = QPushButton("Export Blink")
+        self._transient_blink_button.setToolTip(
+            "Play the checked frames. Pan and zoom freely while they play. With the image selected, press Space."
+        )
+        self._transient_export_blink_button = QPushButton("Export blink…")
+        self._transient_export_blink_button.setToolTip("Save the checked frames as a GIF or MP4 using the current view.")
         self._transient_export_blink_button.clicked.connect(self._export_transient_blink_animation)
         self._transient_display_section_label = self._create_differential_section_menu_button("Display")
         self._transient_display_controls_group = self._create_display_menu_content(
@@ -38735,17 +38776,43 @@ class MainWindow(QMainWindow):
             self._transient_adjust_levels_button,
             self._transient_image_invert_checkbox,
             trailing_widgets=(self._transient_image_reset_display_button,),
+            extra_rows=(self._transient_auto_center_checkbox,),
         )
         self._transient_display_section_menu = self._create_differential_section_menu(
             self._transient_display_section_label,
             self._transient_display_controls_group,
         )
-        self._transient_info_panel_toggle_button = QPushButton()
-        self._transient_info_panel_toggle_button.clicked.connect(self._toggle_transient_info_panel)
-        self._update_transient_info_panel_toggle_button()
+        self._transient_display_section_label.setText("Display  ▾")
+        self._transient_marker_button = self._create_differential_section_menu_button("Marker")
+        self._transient_marker_button.setText("Marker  ▾")
+        self._transient_marker_button.setToolTip("Choose how the selected candidate is marked on the image.")
+        self._transient_marker_panel = MarkerPanel()
+        self._transient_marker_panel.changed.connect(self._handle_transient_marker_changed)
+        self._transient_marker_menu = self._create_differential_section_menu(
+            self._transient_marker_button, self._transient_marker_panel
+        )
         self._transient_info_panel_visible = True
+        self._transient_info_panel_toggle_button = QPushButton("Info")
+        self._transient_info_panel_toggle_button.setCheckable(True)
+        self._transient_info_panel_toggle_button.setChecked(True)
+        self._transient_info_panel_toggle_button.setToolTip("Show measurements over the image.")
+        self._transient_info_panel_toggle_button.toggled.connect(self._handle_transient_info_panel_toggled)
         self._transient_image_view = AnnotatedImageView(self)
-        self._transient_image_view.set_message("Open a transient folder to preview candidate source frames.")
+        self._transient_image_view.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._transient_image_view.set_message(_TRANSIENT_EMPTY_MESSAGE)
+        self._transient_fit_button.clicked.connect(self._transient_image_view.reset_view)
+        self._transient_folder_frame_paths: list[Path] = []
+        self._transient_frame_bar = FrameBar(self._transient_blink_button, self._transient_blink_interval_combo)
+        self._transient_frame_bar.frame_selected.connect(self._review_transient_frame)
+        self._transient_frame_bar.blink_frames_changed.connect(self._sync_transient_image_controls)
+        for key, handler in (
+            (Qt.Key.Key_Left, self._transient_frame_bar.previous.click),
+            (Qt.Key.Key_Right, self._transient_frame_bar.next.click),
+            (Qt.Key.Key_Space, self._transient_blink_button.click),
+        ):
+            shortcut = QShortcut(QKeySequence(key), self._transient_image_view)
+            shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+            shortcut.activated.connect(handler)
 
         # Move the subtraction controls together onto a second line when space is tight.
         header = QFormLayout()
@@ -38760,36 +38827,26 @@ class MainWindow(QMainWindow):
         search_row.setSpacing(8)
         search_row.addWidget(self._transient_search_button)
         search_row.addWidget(self._transient_cancel_button)
+        search_row.addWidget(self._transient_folder_button)
         search_row.addWidget(QLabel("Min Frames"))
         search_row.addWidget(self._transient_min_frames_spin)
         search_row.addWidget(QLabel("Threshold"))
         search_row.addWidget(self._transient_detection_sigma_spin)
         search_row.addWidget(QLabel("ROI"))
         search_row.addWidget(self._transient_roi_margin_spin)
-        workflow_row = QHBoxLayout()
+        workflow_group = QWidget()
+        # Match the Search button so both halves share a center line.
+        workflow_group.setMinimumHeight(_MODE_TOOLBAR_BUTTON_HEIGHT)
+        workflow_row = QHBoxLayout(workflow_group)
+        workflow_row.setContentsMargins(0, 0, 0, 0)
         workflow_row.setSpacing(8)
         workflow_row.addWidget(QLabel("PSF"))
         workflow_row.addWidget(self._transient_psf_combo)
         workflow_row.addWidget(QLabel("Reference"))
         workflow_row.addWidget(self._transient_reference_combo)
-        fit_controls = QVBoxLayout()
-        fit_controls.setSpacing(2)
-        fit_controls.addWidget(self._transient_joint_fit_checkbox)
-        fit_controls.addWidget(self._transient_covariance_fit_checkbox)
-        field_controls = QHBoxLayout()
-        field_controls.setSpacing(8)
-        field_controls.addWidget(self._transient_field_calibration_checkbox)
-        field_controls.addWidget(self._transient_field_photometry_checkbox)
-        fit_controls.addLayout(field_controls)
-        workflow_row.addLayout(fit_controls)
-        self._transient_frame_input.setMinimumWidth(self.fontMetrics().horizontalAdvance("Reviewed frame name") + 12)
-        current_frame = QVBoxLayout()
-        current_frame.setSpacing(2)
-        current_frame.addWidget(self._transient_frame_input)
-        current_frame.addWidget(self._transient_frame_time)
-        workflow_row.addLayout(current_frame, 1)
-        workflow_row.addWidget(self._transient_train_model_button)
-        header.addRow(search_group, workflow_row)
+        workflow_row.addWidget(self._transient_host_button)
+        workflow_row.addStretch(1)
+        header.addRow(search_group, workflow_group)
 
         self._transient_results_group = QWidget()
         self._transient_results_group.setObjectName("transientResultsCard")
@@ -38813,7 +38870,7 @@ class MainWindow(QMainWindow):
         summary_row.addWidget(self._transient_count_label)
         summary_row.addWidget(self._transient_visibility)
         summary_row.addStretch(1)
-        summary_row.addWidget(self._transient_quick_label_button)
+        summary_row.addWidget(self._transient_labels_button)
         summary_row.addWidget(self._transient_csv_button)
         results_layout.addLayout(summary_row)
         results_layout.addWidget(self._transient_results_table)
@@ -38868,14 +38925,16 @@ class MainWindow(QMainWindow):
         view_controls_layout.setSpacing(6)
         self._transient_image_controls_layout = view_controls_layout
         view_controls_layout.addWidget(self._transient_display_section_label)
+        view_controls_layout.addWidget(self._transient_marker_button)
+        view_controls_layout.addSpacing(10)
+        view_controls_layout.addWidget(self._transient_center_button)
+        view_controls_layout.addWidget(self._transient_fit_button)
         view_controls_layout.addStretch(1)
-        view_controls_layout.addWidget(self._transient_center_candidate_button)
-        view_controls_layout.addWidget(self._transient_blink_interval_combo)
-        view_controls_layout.addWidget(self._transient_blink_button)
-        view_controls_layout.addWidget(self._transient_export_blink_button)
         view_controls_layout.addWidget(self._transient_info_panel_toggle_button)
+        view_controls_layout.addWidget(self._transient_export_blink_button)
         image_layout.addLayout(view_controls_layout)
         image_layout.addWidget(self._transient_image_view, stretch=1)
+        image_layout.addWidget(self._transient_frame_bar)
 
         self._transient_left_panel_restore_handle = QPushButton("▶  Candidate Transients")
         self._transient_left_panel_restore_handle.setFlat(True)
@@ -43315,7 +43374,7 @@ class MainWindow(QMainWindow):
 
             previous = self._window_state_before_sky_view
             if previous is not None and previous & Qt.WindowState.WindowMaximized:
-                host_window.showMaximized()
+                self._maximize_after_sky_view(host_window)
             else:
                 host_window.showNormal()
 
@@ -43323,11 +43382,21 @@ class MainWindow(QMainWindow):
 
         host_window.showFullScreen()
 
+    @staticmethod
+    def _maximize_after_sky_view(window: QMainWindow) -> None:
+        # Windows can drop the maximized state on a direct transition from full screen.
+        if sys.platform == "win32" and window.isFullScreen():
+            window.showNormal()
+        window.showMaximized()
+
     def _restore_window_after_sky_view(self) -> None:
         previous = self._window_state_before_sky_view
         self._window_state_before_sky_view = None
         if previous is not None and self.isFullScreen():
-            self.setWindowState(previous)
+            if sys.platform == "win32" and previous == Qt.WindowState.WindowMaximized:
+                self._maximize_after_sky_view(self)
+            else:
+                self.setWindowState(previous)
 
     def _format_sky_view_object_details(self, sky_object: SkyAtlasObject) -> str:
         if not math.isfinite(sky_object.ra_deg):
@@ -44263,6 +44332,10 @@ class MainWindow(QMainWindow):
             layout.setSpacing(0)
         layout.addWidget(panel)
         self._astro_tools_panel_widget = panel
+        panel.ask_requested.connect(self._ask_assistant)
+        deck = panel.observation_map_tool
+        deck.science.open_candidate_requested.connect(self._open_deck_candidate)
+        deck.overview.show_in_atlas_requested.connect(self._show_deck_object_in_atlas)
         QTimer.singleShot(0, panel.load_cached_library)
         return panel
 
@@ -53444,6 +53517,7 @@ class MainWindow(QMainWindow):
                     *app_tools(bridge),
                     *image_tools(bridge.catalog_cache_dir),
                     *deck_tools(bridge),
+                    *deck_science_tools(bridge),
                 )
             ),
             state_provider=self._assistant_state_text,
@@ -53482,6 +53556,63 @@ class MainWindow(QMainWindow):
         if self._assistant_panel is not None:
             self._assistant_panel.refresh_setup_state()
             self._assistant_panel.focus_input()
+
+    def _ask_assistant(self, text: str) -> None:
+        self._toggle_assistant_dock(True)
+        if self._assistant_panel is not None and not self._assistant_panel.send_message(text):
+            # Not set up yet, or still answering: keep the question so it is not lost.
+            self._assistant_panel.draft_question(text)
+
+    def _open_deck_from_launcher(self, target: str) -> None:
+        """Open Observation Deck from Home: its overview, its Briefing, or straight to choosing a folder."""
+        self._handle_mode_launcher_selection(AppMode.ASTRO_TOOLS)
+        panel = self._ensure_astro_tools_panel()
+        if panel is None:
+            return
+        panel.show_page("briefing" if target == "briefing" else "overview")
+        if target == "add":
+            QTimer.singleShot(0, panel.browse_for_folder)
+
+    def _show_deck_object_in_atlas(self, item: object) -> None:
+        """Open Sky Atlas centered on an Observation Deck object, close enough to see its frame."""
+        frame = item.frames[0]
+        found = next(
+            (entry for entry in self._query_sky_view_search(item.name) if entry.ra_deg is not None and math.isfinite(entry.ra_deg)
+             and item.name.replace(" ", "").casefold() in {name.replace(" ", "").casefold() for name in (entry.name, *entry.aliases)}),
+            None,
+        )
+        target = found or SkyAtlasObject(
+            name=item.name, object_type="Deep Sky Object", ra_deg=float(item.ra_deg), dec_deg=float(item.dec_deg),
+            magnitude=None, catalog="Observation Deck", description=item.common_name,
+        )
+        width = max(3.0, 4.0 * max(frame.width_deg, frame.height_deg))
+        self._handle_app_mode_changed(AppMode.SKY_VIEW)
+
+        def show() -> None:
+            self._go_to_sky_view_search_result(target, track=False)
+            self._sky_view_canvas.zoom_to_position(target.ra_deg, target.dec_deg, width)
+
+        QTimer.singleShot(0, show)
+
+    def _open_deck_candidate(self, result: object, candidate_id: str) -> None:
+        """Show a finished Observation Deck search in Transient Finder without running it again."""
+        if self._transient_search_worker is not None and self._transient_search_worker.isRunning():
+            self.statusBar().showMessage("Transient Finder is already searching.", 5000)
+            return
+        self._handle_app_mode_changed(AppMode.TRANSIENT_FINDER)
+        self._reset_transient_review()
+        self._current_transient_root_path = result.root_path
+        candidate = next((item for item in result.candidates if item.candidate_id == candidate_id), None)
+        if candidate is not None and candidate.blink_paths:
+            brightest = max(candidate.measurements, key=lambda item: item.flux, default=None)
+            path = brightest.source_path if brightest is not None else candidate.blink_paths[0]
+            self._set_current_transient_image_path(path, reset_view=True, focus_candidate=False)
+        self._handle_transient_search_completed(result)
+        self._select_transient_candidate_by_id(candidate_id)
+        self._append_transient_workflow_note(
+            "Opened from the Observation Deck. The images come from several folders. A new search here covers only "
+            f"{result.root_path}."
+        )
 
     def _open_assistant_settings(self) -> None:
         self._open_settings(focus_assistant=True)
@@ -60988,7 +61119,9 @@ class MainWindow(QMainWindow):
         self._transient_details_output.clear()
         self._transient_steps_output.clear()
         self._append_transient_workflow_note(f"Opened transient image folder: {root_path}")
-        first_image = self._first_supported_transient_image_path(root_path)
+        self._transient_folder_frame_paths = discover_image_paths(root_path) if root_path.is_dir() else []
+        self._sync_transient_frame_bar()
+        first_image = next(iter(self._transient_folder_frame_paths), None) or self._first_supported_transient_image_path(root_path)
         self._set_current_transient_image_path(first_image, reset_view=True, focus_candidate=False)
         self._transient_status_label.setText(f"Selected transient image folder: {root_path}.")
         self.statusBar().showMessage("Transient image folder opened.", 3000)
@@ -61015,10 +61148,10 @@ class MainWindow(QMainWindow):
         self._transient_results_table.setSortingEnabled(False)
         self._transient_results_table.setRowCount(0)
         self._transient_results_table.setSortingEnabled(True)
-        if hasattr(self, "_transient_quick_label_button"):
-            self._transient_quick_label_button.setEnabled(False)
+        self._transient_review_labels_action.setEnabled(False)
         self._transient_steps_output.clear()
         self._transient_details_output.clear()
+        self._sync_transient_frame_bar()
         psf = self._transient_psf_combo.currentData()
         use_subtraction = psf != "off"
         reference_count = self._transient_reference_combo.currentData() if use_subtraction else 0
@@ -61070,7 +61203,7 @@ class MainWindow(QMainWindow):
         self._transient_visibility.blockSignals(False)
         self._transient_visibility.setEnabled(False)
         self._transient_csv_button.setEnabled(False)
-        self._transient_quick_label_button.setEnabled(False)
+        self._transient_review_labels_action.setEnabled(False)
 
     def _cancel_transient_search(self) -> None:
         if self._transient_search_worker is not None:
@@ -61083,7 +61216,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Image unavailable: {path}", 5000)
             return
         self._transient_blink_button.setChecked(False)
-        self._set_current_transient_image_path(path, reset_view=False, focus_candidate=True)
+        self._set_current_transient_image_path(path, reset_view=False, focus_candidate=False)
 
     def _sync_transient_row_visibility(self) -> list[int]:
         # Sorting moves the items, but hidden sections belong to row numbers.
@@ -61140,13 +61273,19 @@ class MainWindow(QMainWindow):
         stars = self._transient_field_calibration_checkbox
         stars.setEnabled(covariance.isEnabled() and covariance.isChecked())
         self._transient_field_photometry_checkbox.setEnabled(stars.isEnabled() and stars.isChecked())
+        self._transient_host_button.setText(f"Host fit: {'On' if covariance.isEnabled() else 'Off'}  ▾")
+        self._transient_host_hint.setText(
+            "Search for sources hidden by a bright galaxy." if host.isEnabled() or not psf.isEnabled()
+            else "Set Reference to First 3 or more to use these."
+        )
 
     def _set_transient_search_busy(self, is_busy: bool) -> None:
         self._transient_search_button.setEnabled(not is_busy)
         self._transient_search_button.setVisible(not is_busy)
         self._transient_cancel_button.setVisible(is_busy)
         self._transient_cancel_button.setEnabled(is_busy)
-        self._transient_train_model_button.setEnabled(not is_busy)
+        self._transient_train_model_action.setEnabled(not is_busy)
+        self._transient_folder_button.setEnabled(not is_busy)
         self._transient_min_frames_spin.setEnabled(not is_busy)
         self._transient_detection_sigma_spin.setEnabled(not is_busy)
         self._transient_roi_margin_spin.setEnabled(not is_busy)
@@ -61172,6 +61311,7 @@ class MainWindow(QMainWindow):
             return
         self._current_transient_search_result = result
         self._transient_search_worker = None
+        self._sync_transient_frame_bar()
         self._set_transient_search_busy(False)
         self._update_transient_frame_display(self._current_transient_source_image)
         self._populate_transient_results_table(result.candidates)
@@ -61250,12 +61390,12 @@ class MainWindow(QMainWindow):
         self._transient_results_table.setSortingEnabled(sorting_enabled)
         self._sync_transient_row_visibility()
         self._transient_results_table.resizeRowsToContents()
-        if hasattr(self, "_transient_quick_label_button"):
-            self._transient_quick_label_button.setEnabled(bool(candidates))
+        self._transient_review_labels_action.setEnabled(bool(candidates))
         self._refresh_transient_training_summary()
 
     def _handle_transient_result_selection_changed(self) -> None:
         candidate = self._selected_transient_candidate()
+        self._sync_transient_frame_bar()
         self._transient_curve.show_candidate(candidate, self._current_transient_source_image)
         self._transient_difference.show_candidate(candidate)
         if candidate is None:
@@ -61263,7 +61403,7 @@ class MainWindow(QMainWindow):
             self._sync_transient_image_controls()
             self._sync_transient_training_controls(None)
             return
-        focus_candidate = self._transient_center_candidate_button.isChecked()
+        focus_candidate = self._transient_auto_center_checkbox.isChecked()
         self._start_transient_image_preload(self._transient_candidate_frame_paths(candidate))
         self._transient_details_output.setPlainText(self._format_transient_candidate_details(candidate))
         if candidate.detections:
@@ -61582,6 +61722,12 @@ class MainWindow(QMainWindow):
             self._transient_search_button.setText("Search")
         else:
             self._transient_search_button.setText("Open")
+        self._transient_folder_button.setVisible(self._transient_folder_ready())
+        if self._transient_folder_ready():
+            folder = self._current_transient_root_path
+            self._transient_folder_button.setText(" " + self.fontMetrics().elidedText(
+                folder.name or str(folder), Qt.TextElideMode.ElideMiddle, 170))
+            self._transient_folder_button.setToolTip(f"{folder}\nClick to open another folder.")
         self._sync_transient_primary_button_width()
         self._set_transient_primary_button_attention(True)
 
@@ -61620,21 +61766,52 @@ class MainWindow(QMainWindow):
         return sorted(candidates, key=lambda path: str(path).lower())[0] if candidates else None
 
     def _set_current_transient_image_path(self, image_path: Path | None, *, reset_view: bool, focus_candidate: bool) -> None:
+        previous = self._current_transient_source_image
         self._current_transient_source_image = image_path
         self._update_transient_frame_display(image_path)
         self._refresh_transient_image_view(reset_view=reset_view, focus_candidate=focus_candidate)
+        if not reset_view and not focus_candidate:
+            self._hold_transient_view(previous, image_path)
         self._sync_transient_image_controls()
+
+    def _hold_transient_view(self, previous: Path | None, current: Path | None) -> None:
+        """Keep the sky still when exposures are offset, wherever the user has panned."""
+        candidate = self._selected_transient_candidate()
+        if candidate is None or previous is None or current is None or previous == current:
+            return
+        old = self._transient_overlay_position_for_image(candidate, previous)
+        new = self._transient_overlay_position_for_image(candidate, current)
+        if old is not None and new is not None:
+            self._transient_image_view.shift_view(new[0] - old[0], new[1] - old[1])
+
+    def _sync_transient_frame_bar(self) -> None:
+        candidate = self._selected_transient_candidate()
+        result = self._current_transient_search_result
+        times = {} if result is None else {f.source_path: f.metadata.date_obs for f in result.frame_results}
+        if candidate is not None:
+            paths = self._transient_candidate_frame_paths(candidate)
+        elif result is not None:
+            paths = [f.source_path for f in result.frame_results if f.source_path.exists()]
+        else:
+            paths = self._transient_folder_frame_paths
+        self._transient_frame_bar.set_frames(paths, [
+            f"{self._format_transient_observation_time(times[path])}   {path.name}" if times.get(path) else path.name
+            for path in paths
+        ])
+        self._transient_frame_bar.set_current(self._current_transient_source_image)
 
     def _update_transient_frame_display(self, image_path: Path | None) -> None:
         if hasattr(self, "_transient_curve"):
             self._transient_curve.show_frame(image_path)
-        if not hasattr(self, "_transient_frame_input"):
+        if not hasattr(self, "_transient_frame_bar"):
             return
+        bar = self._transient_frame_bar
+        bar.set_current(image_path)
         if image_path is None:
-            self._transient_frame_input.clear()
-            self._transient_frame_time.clear()
-            self._transient_frame_time.hide()
-            self._transient_frame_input.setToolTip("Shows the currently displayed source frame for the selected transient candidate.")
+            bar.name.clear()
+            bar.name.setToolTip("")
+            bar.time.clear()
+            bar.time.hide()
             return
         label = image_path.name
         frame = self._transient_frame_result_for_image(image_path)
@@ -61642,14 +61819,32 @@ class MainWindow(QMainWindow):
         timestamp = ""
         if frame and frame.metadata.date_obs is not None:
             timestamp = f"{self._format_transient_observation_time(frame.metadata.date_obs)} UTC"
-        self._transient_frame_time.setText(timestamp)
-        self._transient_frame_time.setVisible(bool(timestamp))
+        bar.time.setText(timestamp)
+        bar.time.setVisible(bool(timestamp))
         if frame and result and any(f.is_reference and f.metadata.filter_name == frame.metadata.filter_name
                                     for f in result.frame_results):
             label = f"{'Reference' if frame.is_reference else 'Science'} · {label}"
-        self._transient_frame_input.setText(label)
-        self._transient_frame_input.setCursorPosition(0)
-        self._transient_frame_input.setToolTip("\n".join(s for s in (label, timestamp, str(image_path)) if s))
+        bar.name.setText(label)
+        bar.name.setToolTip("\n".join(s for s in (label, timestamp, str(image_path)) if s))
+
+    def _sync_transient_marker_panel(self) -> None:
+        settings = getattr(self, "_settings", None)
+        if settings is None or not hasattr(self, "_transient_marker_panel"):
+            return
+        self._transient_marker_panel.set_values(
+            settings.transient_marker_style, settings.transient_marker_color,
+            settings.transient_marker_line_width, settings.transient_marker_show_labels,
+        )
+
+    def _handle_transient_marker_changed(self) -> None:
+        panel = self._transient_marker_panel
+        settings = self._ensure_settings()
+        settings.transient_marker_style = panel.style
+        settings.transient_marker_color = panel.color
+        settings.transient_marker_line_width = panel.width_spin.value()
+        settings.transient_marker_show_labels = panel.labels.isChecked()
+        self._save_settings_snapshot()
+        self._refresh_transient_image_view(reset_view=False, focus_candidate=False)
 
     def _sync_transient_image_display_controls(self) -> None:
         if not hasattr(self, "_transient_image_stretch_combo"):
@@ -61669,6 +61864,7 @@ class MainWindow(QMainWindow):
         self._transient_image_invert_checkbox.setChecked(inverted)
         self._transient_image_stretch_combo.blockSignals(False)
         self._transient_image_invert_checkbox.blockSignals(False)
+        self._sync_transient_marker_panel()
 
     def _sync_transient_image_controls(self) -> None:
         if not hasattr(self, "_transient_image_view"):
@@ -61676,22 +61872,28 @@ class MainWindow(QMainWindow):
         current_image = getattr(self, "_current_transient_source_image", None)
         has_image = current_image is not None and current_image.exists()
         candidate = self._selected_transient_candidate()
-        frame_count = len(self._transient_candidate_frame_paths(candidate)) if candidate is not None else 0
+        can_blink = candidate is not None and len(self._transient_frame_bar.checked_paths()) > 1
         self._transient_image_stretch_combo.setEnabled(has_image)
         self._transient_display_section_label.setEnabled(has_image)
         self._transient_adjust_levels_button.setEnabled(has_image)
         self._transient_image_invert_checkbox.setEnabled(has_image)
         self._transient_image_reset_display_button.setEnabled(has_image)
         self._transient_info_panel_toggle_button.setEnabled(has_image)
-        self._transient_center_candidate_button.setEnabled(candidate is not None and has_image)
-        self._transient_blink_button.setEnabled(candidate is not None and frame_count > 1)
-        self._transient_blink_interval_combo.setEnabled(candidate is not None and frame_count > 1)
-        self._transient_export_blink_button.setEnabled(candidate is not None and frame_count > 1)
-        if frame_count <= 1 and self._transient_blink_button.isChecked():
-            self._transient_blink_button.blockSignals(True)
-            self._transient_blink_button.setChecked(False)
-            self._transient_blink_button.blockSignals(False)
-            self._transient_blink_timer.stop()
+        self._transient_marker_button.setEnabled(has_image)
+        self._transient_fit_button.setEnabled(has_image)
+        self._transient_center_button.setEnabled(candidate is not None and has_image)
+        self._transient_blink_button.setEnabled(can_blink)
+        self._transient_blink_interval_combo.setEnabled(can_blink)
+        self._transient_export_blink_button.setEnabled(can_blink)
+        if not can_blink and self._transient_blink_button.isChecked():
+            self._stop_transient_blink()
+
+    def _stop_transient_blink(self) -> None:
+        self._transient_blink_timer.stop()
+        self._image_blink_cache_floor = 0
+        self._transient_blink_button.blockSignals(True)
+        self._transient_blink_button.setChecked(False)
+        self._transient_blink_button.blockSignals(False)
 
     def _transient_roi_margin_fraction(self) -> float:
         if not hasattr(self, "_transient_roi_margin_spin"):
@@ -61750,7 +61952,7 @@ class MainWindow(QMainWindow):
 
     def _refresh_transient_image_view(self, *, reset_view: bool, focus_candidate: bool) -> None:
         if self._current_transient_source_image is None or not self._current_transient_source_image.exists():
-            self._transient_image_view.set_message("Open a transient folder to preview candidate source frames.")
+            self._transient_image_view.set_message(_TRANSIENT_EMPTY_MESSAGE)
             return
         try:
             display = self._cached_annotated_image_display(self._current_transient_source_image)
@@ -61810,33 +62012,13 @@ class MainWindow(QMainWindow):
             sections.append(ImageInfoSection("Current frame", tuple(items)))
         return ImageInfoPanel(candidate.candidate_id, candidate.filter_name, tuple(sections))
 
-    def _toggle_transient_info_panel(self) -> None:
+    def _handle_transient_info_panel_toggled(self, visible: bool) -> None:
+        self._transient_info_panel_visible = visible
+        self._refresh_transient_image_view(reset_view=False, focus_candidate=False)
 
-        self._transient_info_panel_visible = not self._transient_info_panel_visible
-
-        self._update_transient_info_panel_toggle_button()
-
-        if self._current_transient_source_image is not None:
-
-            self._refresh_transient_image_view(
-
-                reset_view=False,
-
-                focus_candidate=self._transient_center_candidate_button.isChecked(),
-
-            )
-
-    def _update_transient_info_panel_toggle_button(self) -> None:
-
-        if not hasattr(self, "_transient_info_panel_toggle_button"):
-
-            return
-
-        self._transient_info_panel_toggle_button.setText(
-
-            "Hide Info" if getattr(self, "_transient_info_panel_visible", True) else "Show Info"
-
-        )
+    def _transient_marker_color(self, color: str) -> str:
+        follow_invert = self._ensure_settings().asteroid_visual_invert_annotation_colors
+        return self._invert_hex_color(color) if follow_invert and self._transient_image_invert_checkbox.isChecked() else color
 
     def _current_transient_image_overlays(self) -> list[ImageOverlay]:
         selected_candidates = self._selected_transient_candidates()
@@ -61844,10 +62026,11 @@ class MainWindow(QMainWindow):
         if not selected_candidates or image_path is None:
             return []
         primary_candidate_id = selected_candidates[0].candidate_id
-        primary_marker_color = self._asteroid_overlay_display_color("#f59e0b") if hasattr(self, "_asteroid_overlay_display_color") else "#f59e0b"
-        primary_accent_color = self._asteroid_overlay_display_color("#fde68a") if hasattr(self, "_asteroid_overlay_display_color") else "#fde68a"
-        secondary_marker_color = self._asteroid_overlay_display_color("#38bdf8") if hasattr(self, "_asteroid_overlay_display_color") else "#38bdf8"
-        secondary_accent_color = self._asteroid_overlay_display_color("#bae6fd") if hasattr(self, "_asteroid_overlay_display_color") else "#bae6fd"
+        settings = self._ensure_settings()
+        primary_style = settings.transient_marker_style
+        # Lines that cross the whole image would tangle when several rows are selected.
+        secondary_style = "brackets" if primary_style in {"target", "pointer"} else primary_style
+        line_width = settings.transient_marker_line_width
         overlays: list[ImageOverlay] = []
         for candidate in selected_candidates:
             overlay_position = self._transient_overlay_position_for_image(candidate, image_path)
@@ -61855,25 +62038,28 @@ class MainWindow(QMainWindow):
                 continue
             x_value, y_value = overlay_position
             is_primary = candidate.candidate_id == primary_candidate_id
-            marker_color = primary_marker_color if is_primary else secondary_marker_color
-            accent_color = primary_accent_color if is_primary else secondary_accent_color
+            width = line_width if is_primary else max(1.0, 0.6 * line_width)
+            color = self._transient_marker_color(settings.transient_marker_color if is_primary else "#38bdf8")
             overlays.append(
                 ImageOverlay(
                     source_id=f"transient:{candidate.candidate_id}",
                     name=candidate.candidate_id,
                     x=x_value,
                     y=y_value,
-                    aperture_radius=10.0,
-                    annulus_inner_radius=10.0,
-                    annulus_outer_radius=10.0,
-                    color=marker_color,
+                    aperture_radius=12.0,
+                    annulus_inner_radius=12.0,
+                    annulus_outer_radius=12.0,
+                    color=color,
                     show_annulus=False,
-                    marker_style="cross",
-                    pen_width=3.0 if is_primary else 2.5,
-                    text_color=accent_color,
-                    accent_color=accent_color,
-                    outline_color="#111827",
-                    outline_width=1.5,
+                    show_marker=primary_style != TARGET_FIELD_MARKER_NONE,
+                    show_label=settings.transient_marker_show_labels,
+                    marker_style=primary_style if is_primary else secondary_style,
+                    pen_width=width,
+                    text_color=self._transient_marker_color("#ffffff"),
+                    text_size=11.2,
+                    show_center_dot=False,
+                    outline_color=self._asteroid_overlay_outline_color(color),
+                    outline_width=width + 0.8,
                 )
             )
         return overlays
@@ -61918,8 +62104,9 @@ class MainWindow(QMainWindow):
         if frame_result is None or frame_result.wcs_path is None:
             return None
         try:
-            wcs = WCS(read_header(frame_result.wcs_path))
-            x_value, y_value = wcs.world_to_pixel_values(float(candidate.ra_deg), float(candidate.dec_deg))
+            wcs = celestial_wcs(read_header(frame_result.wcs_path))
+            sky = SkyCoord(float(candidate.ra_deg) * u.deg, float(candidate.dec_deg) * u.deg, frame="icrs")
+            x_value, y_value = wcs.world_to_pixel(sky)
             if candidate.difference:
                 x_value += frame_result.registration_dx_px
                 y_value += frame_result.registration_dy_px
@@ -61957,7 +62144,7 @@ class MainWindow(QMainWindow):
         self._transient_image_view.focus_on(*focus_coordinates)
         self.statusBar().showMessage("Centered the selected transient candidate in the image view.", 3000)
 
-    def _handle_transient_center_candidate_toggled(self, checked: bool) -> None:
+    def _handle_transient_auto_center_toggled(self, checked: bool) -> None:
         if checked:
             focus_coordinates = self._selected_transient_focus_coordinates()
             if focus_coordinates is not None:
@@ -62023,7 +62210,7 @@ class MainWindow(QMainWindow):
         if checked:
             self._prepare_transient_blink_playback()
             return
-        self._transient_blink_timer.stop()
+        self._stop_transient_blink()
         self._transient_blink_frame_advance_in_progress = False
         if self._selected_transient_candidate() is not None:
             self._append_transient_workflow_note("Blink playback stopped.")
@@ -62036,22 +62223,19 @@ class MainWindow(QMainWindow):
 
     def _prepare_transient_blink_playback(self) -> None:
         candidate = self._selected_transient_candidate()
-        paths = self._transient_candidate_frame_paths(candidate)
+        paths = self._transient_frame_bar.checked_paths()
         if candidate is None or len(paths) <= 1:
-            self._transient_blink_button.blockSignals(True)
-            self._transient_blink_button.setChecked(False)
-            self._transient_blink_button.blockSignals(False)
-            self.statusBar().showMessage("Select a transient candidate with at least two frames before blinking.", 5000)
+            self._stop_transient_blink()
+            self.statusBar().showMessage("Select a candidate and check at least two frames to blink.", 5000)
             return
         progress_dialog = QProgressDialog("Preparing blink playback...", "", 0, max(1, len(paths)), self)
         progress_dialog.setWindowTitle("Preparing Blink")
-        progress_dialog.setMinimumDuration(0)
+        progress_dialog.setMinimumDuration(400)
         progress_dialog.setAutoClose(False)
         progress_dialog.setAutoReset(False)
         progress_dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
         progress_dialog.setValue(0)
-        progress_dialog.show()
-        QApplication.processEvents()
+        self._image_blink_cache_floor = len(paths)
         try:
             self._append_transient_workflow_note(f"Preparing blink playback for {candidate.candidate_id}.")
             for frame_index, image_path in enumerate(paths, start=1):
@@ -62062,9 +62246,7 @@ class MainWindow(QMainWindow):
                 progress_dialog.setValue(frame_index)
                 QApplication.processEvents()
         except Exception as exc:
-            self._transient_blink_button.blockSignals(True)
-            self._transient_blink_button.setChecked(False)
-            self._transient_blink_button.blockSignals(False)
+            self._stop_transient_blink()
             self._append_transient_workflow_note(f"Blink preload failed: {exc}")
             QMessageBox.warning(self, "Blink preload failed", str(exc))
             return
@@ -62077,15 +62259,13 @@ class MainWindow(QMainWindow):
 
     def _start_transient_blink_playback(self) -> None:
         candidate = self._selected_transient_candidate()
-        paths = self._transient_candidate_frame_paths(candidate)
+        paths = self._transient_frame_bar.checked_paths()
         if candidate is None or len(paths) <= 1:
-            self._transient_blink_button.blockSignals(True)
-            self._transient_blink_button.setChecked(False)
-            self._transient_blink_button.blockSignals(False)
-            self.statusBar().showMessage("Select a candidate with at least two measured frames before blinking.", 5000)
+            self._stop_transient_blink()
+            self.statusBar().showMessage("Select a candidate and check at least two frames to blink.", 5000)
             return
         if self._current_transient_source_image is None or self._current_transient_source_image.resolve() not in {path.resolve() for path in paths}:
-            self._set_current_transient_image_path(paths[0], reset_view=False, focus_candidate=True)
+            self._set_current_transient_image_path(paths[0], reset_view=False, focus_candidate=False)
         self._transient_blink_timer.start()
         self.statusBar().showMessage(f"Blinking {candidate.candidate_id} across {len(paths)} frame(s).", 3000)
         self._append_transient_workflow_note(
@@ -62096,27 +62276,17 @@ class MainWindow(QMainWindow):
         if self._transient_blink_frame_advance_in_progress:
             return
         candidate = self._selected_transient_candidate()
-        paths = self._transient_candidate_frame_paths(candidate)
+        paths = self._transient_frame_bar.checked_paths()
         if candidate is None or len(paths) <= 1:
-            self._transient_blink_timer.stop()
-            self._transient_blink_button.blockSignals(True)
-            self._transient_blink_button.setChecked(False)
-            self._transient_blink_button.blockSignals(False)
+            self._stop_transient_blink()
             return
-        current_index = -1
-        if self._current_transient_source_image is not None:
-            current_resolved = self._current_transient_source_image.resolve()
-            for path_index, path in enumerate(paths):
-                if path.resolve() == current_resolved:
-                    current_index = path_index
-                    break
-        next_path = paths[(current_index + 1) % len(paths)]
+        next_path = self._transient_frame_bar.neighbor(1)
         restart_timer = self._transient_blink_timer.isActive()
         if restart_timer:
             self._transient_blink_timer.stop()
         self._transient_blink_frame_advance_in_progress = True
         try:
-            self._set_current_transient_image_path(next_path, reset_view=False, focus_candidate=True)
+            self._set_current_transient_image_path(next_path, reset_view=False, focus_candidate=False)
         finally:
             self._transient_blink_frame_advance_in_progress = False
             if restart_timer and self._transient_blink_button.isChecked() and len(paths) > 1:
@@ -62132,16 +62302,16 @@ class MainWindow(QMainWindow):
         return Path.cwd() / f"{candidate.candidate_id}_transient_blink.gif"
 
     def _capture_transient_blink_frames(self, candidate: TransientCandidate, progress_dialog: QProgressDialog | None = None) -> list[QImage]:
-        paths = self._transient_candidate_frame_paths(candidate)
+        paths = self._transient_frame_bar.checked_paths()
         if len(paths) <= 1:
-            raise ValueError("Select a transient candidate with at least two detections before exporting blink playback.")
+            raise ValueError("Select a candidate and check at least two frames to export.")
         exported_frames: list[QImage] = []
         original_path = self._current_transient_source_image
         try:
             for frame_index, image_path in enumerate(paths):
                 if progress_dialog is not None and progress_dialog.wasCanceled():
                     raise _TransientBlinkExportCanceled()
-                self._set_current_transient_image_path(image_path, reset_view=False, focus_candidate=True)
+                self._set_current_transient_image_path(image_path, reset_view=False, focus_candidate=False)
                 QApplication.processEvents()
                 if progress_dialog is not None and progress_dialog.wasCanceled():
                     raise _TransientBlinkExportCanceled()
@@ -62157,11 +62327,11 @@ class MainWindow(QMainWindow):
 
     def _export_transient_blink_animation(self) -> None:
         candidate = self._selected_transient_candidate()
-        if candidate is None or len(self._transient_candidate_frame_paths(candidate)) <= 1:
+        if candidate is None or len(self._transient_frame_bar.checked_paths()) <= 1:
             QMessageBox.information(
                 self,
                 "Blink export unavailable",
-                "Select a transient candidate with at least two detections before exporting blink playback.",
+                "Select a candidate and check at least two frames to export.",
             )
             return
         selected_path, _selected_filter = QFileDialog.getSaveFileName(
@@ -62183,7 +62353,7 @@ class MainWindow(QMainWindow):
             "Capturing transient blink frames...",
             "Cancel",
             0,
-            max(1, len(self._transient_candidate_frame_paths(candidate))),
+            max(1, len(self._transient_frame_bar.checked_paths())),
             self,
         )
         progress_dialog.setWindowTitle("Export Blink")
@@ -63727,6 +63897,8 @@ class MainWindow(QMainWindow):
 
             self._sync_asteroid_settings_menu_controls()
 
+            self._sync_transient_marker_panel()
+
             self._sync_hr_plot_filter_controls()
 
             self._sync_hr_settings_menu_controls()
@@ -65239,6 +65411,8 @@ class MainWindow(QMainWindow):
 
         self._current_transient_source_image = None
 
+        self._transient_folder_frame_paths = []
+
         if hasattr(self, "_transient_results_table"):
 
             self._transient_results_table.setSortingEnabled(False)
@@ -65257,11 +65431,13 @@ class MainWindow(QMainWindow):
 
         if hasattr(self, "_transient_image_view"):
 
-            self._transient_image_view.set_message("Open a transient folder to preview candidate source frames.")
+            self._transient_image_view.set_message(_TRANSIENT_EMPTY_MESSAGE)
 
         if hasattr(self, "_update_transient_frame_display"):
 
             self._update_transient_frame_display(None)
+
+            self._sync_transient_frame_bar()
 
     def _purge_distance_map_runtime_state(self) -> None:
 
@@ -82181,6 +82357,12 @@ class MainWindow(QMainWindow):
 
         self._sync_mode_launcher_accent()
 
+        deck_panel = getattr(self, "_astro_tools_panel_widget", None)
+
+        if deck_panel is not None:
+
+            deck_panel.apply_theme()
+
     def _handle_theme_changed(self, theme: str) -> None:
 
         root_path = Path(self._root_path_input.text()).expanduser()
@@ -82252,6 +82434,9 @@ class MainWindow(QMainWindow):
         if self._assistant_panel is not None:
 
             self._assistant_panel.shutdown()
+        if getattr(self, "_astro_tools_panel_widget", None) is not None:
+            self._astro_tools_panel_widget.observation_map_tool.overview.shutdown()
+            self._astro_tools_panel_widget.observation_map_tool.science.shutdown()
 
         if self._research_panel is not None:
             if self._research_panel.isWindow():
@@ -86470,76 +86655,6 @@ class MainWindow(QMainWindow):
 
         hover_bg = accent.lighter(105).name().lower()
 
-        secondary_style = (
-
-            "QPushButton {"
-
-            f"background-color: {card_bg};"
-
-            f"color: {muted_text};"
-
-            f"border: 1px solid {card_border};"
-
-            f"border-radius: {_MODE_TOOLBAR_BUTTON_RADIUS_PX}px;"
-
-            "font-weight: 600;"
-
-            "padding: 4px 10px;"
-
-            "}"
-
-            f"QPushButton:hover {{ background-color: {card_bg_hover}; color: {muted_text}; border: 2px solid {accent_soft}; }}"
-
-            f"QPushButton:pressed {{ background-color: {card_bg_pressed}; color: {muted_text}; border-color: {accent_border}; }}"
-
-            "QPushButton:checked {"
-
-            f"background-color: {accent_name};"
-
-            f"color: {accent_text};"
-
-            f"border: 1px solid {accent_border};"
-
-            "}"
-
-            "QPushButton:disabled {"
-
-            f"background-color: {disabled_bg};"
-
-            f"color: {disabled_text};"
-
-            f"border: 1px solid {disabled_border};"
-
-            "}"
-
-        )
-
-        section_menu_style = (
-
-            "QPushButton {"
-
-            f"background-color: {card_bg};"
-
-            f"color: {muted_text};"
-
-            f"border: 1px solid {card_border};"
-
-            f"border-radius: {_MODE_TOOLBAR_BUTTON_RADIUS_PX}px;"
-
-            "font-weight: 600;"
-
-            "padding: 4px 8px;"
-
-            "}"
-
-            f"QPushButton:hover {{ background-color: {card_bg_hover}; color: {muted_text}; border: 2px solid {accent_soft}; }}"
-
-            f"QPushButton:pressed {{ background-color: {card_bg_pressed}; color: {muted_text}; border-color: {accent_border}; }}"
-
-            f"QPushButton::menu-indicator {{ image: none; width: 0px; }}"
-
-        )
-
         if not getattr(self, "_transient_primary_button_needs_attention", False):
 
             self._transient_search_button.setStyleSheet(
@@ -86583,65 +86698,88 @@ class MainWindow(QMainWindow):
             f"QTableWidget::item:selected {{ background-color: {accent_name}; color: {accent_text}; }}"
             "QTableWidget::item { padding: 3px; }"
         )
-        for button in (self._transient_train_model_button, self._transient_cancel_button):
+        # Buttons that open a menu carry their own arrow, so hide the native one.
+        # Tint toward the text color so edges stay visible on light and dark themes.
+        def tint(amount: float) -> str:
+            base, ink = QColor(card_bg), QColor(muted_text)
+            return QColor(*(round(a + (b - a) * amount) for a, b in zip(base.getRgb()[:3], ink.getRgb()[:3]))).name()
 
-            button.setFixedHeight(_MODE_TOOLBAR_BUTTON_HEIGHT)
-
-            button.setStyleSheet(
-
-                "QPushButton {"
-
-                f"background-color: {card_bg};"
-
-                f"color: {muted_text};"
-
-                f"border: 1px solid {accent_border};"
-
-                f"border-radius: {_MODE_TOOLBAR_BUTTON_RADIUS_PX}px;"
-
-                "font-weight: 600;"
-
-                "padding: 5px 10px;"
-
-                "}"
-
-                f"QPushButton:hover {{ background-color: {card_bg_hover}; color: {muted_text}; border: 2px solid {accent_soft}; }}"
-
-                f"QPushButton:pressed {{ background-color: {card_bg_pressed}; color: {muted_text}; border-color: {accent_border}; }}"
-
-                "QPushButton:disabled {"
-
-                f"background-color: {disabled_bg};"
-
-                f"color: {disabled_text};"
-
-                f"border: 1px solid {disabled_border};"
-
-                "}"
-
-            )
-
-        if hasattr(self, "_transient_display_section_label"):
-
-            self._transient_display_section_label.setFixedHeight(_MODE_TOOLBAR_BUTTON_HEIGHT)
-
-            self._transient_display_section_label.setStyleSheet(section_menu_style)
-
+        tool_bg, tool_hover, tool_border = tint(0.07), tint(0.15), tint(0.22)
+        tool_style = (
+            "QPushButton {"
+            f"background-color: {tool_bg}; color: {muted_text}; border: 1px solid {tool_border};"
+            f"border-radius: {_MODE_TOOLBAR_BUTTON_RADIUS_PX}px; font-weight: 600; padding: 0px 12px;"
+            "}"
+            f"QPushButton:hover {{ background-color: {tool_hover}; border-color: {accent_name}; }}"
+            f"QPushButton:pressed {{ background-color: {card_bg_pressed}; }}"
+            f"QPushButton:focus {{ border-color: {accent_name}; }}"
+            f"QPushButton:checked {{ background-color: {accent_name}; color: {accent_text}; border-color: {accent_border}; }}"
+            f"QPushButton:disabled {{ background-color: transparent; color: {disabled_text}; border-color: {card_border}; }}"
+            "QPushButton::menu-indicator { image: none; width: 0px; }"
+        )
+        for button in (self._transient_cancel_button, self._transient_folder_button, self._transient_host_button):
+            button.setFixedHeight(_MODE_TOOLBAR_BUTTON_HEIGHT if button is self._transient_cancel_button
+                                  else _TRANSIENT_TOOL_HEIGHT)
+            button.setStyleSheet(tool_style)
+        bar = self._transient_frame_bar
         for button in (
-
-            self._transient_center_candidate_button,
-
-            self._transient_blink_button,
-
-            self._transient_export_blink_button,
-
-            self._transient_info_panel_toggle_button,
-
+            self._transient_labels_button, self._transient_csv_button,
+            self._transient_display_section_label, self._transient_marker_button,
+            self._transient_center_button, self._transient_fit_button,
+            self._transient_info_panel_toggle_button, self._transient_export_blink_button,
+            self._transient_curve.faint, self._transient_curve.bright, self._transient_difference.jump,
+            bar.previous, bar.blink_button, bar.next, bar.picker, bar.check_all, bar.clear_checks,
         ):
-
-            button.setFixedHeight(_MODE_TOOLBAR_BUTTON_HEIGHT)
-
-            button.setStyleSheet(secondary_style)
+            button.setFixedHeight(_TRANSIENT_TOOL_HEIGHT)
+            button.setStyleSheet(tool_style)
+        # These widths were fixed for shorter text when the buttons were created.
+        for button, text in (
+            (self._transient_host_button, "Host fit: Off  ▾"),
+            (self._transient_display_section_label, "Display  ▾"),
+            (self._transient_marker_button, "Marker  ▾"),
+        ):
+            button.setFixedWidth(self.fontMetrics().horizontalAdvance(text) + 32)
+        bar.set_icon_colors(muted_text, disabled_text, accent_text)
+        bar.slider.setStyleSheet(
+            f"QSlider::groove:horizontal {{ height: 4px; border-radius: 2px; background: {tool_border}; }}"
+            f"QSlider::sub-page:horizontal {{ border-radius: 2px; background: {accent_name}; }}"
+            f"QSlider::sub-page:horizontal:disabled {{ background: {tool_border}; }}"
+            "QSlider::handle:horizontal {"
+            f"width: 14px; margin: -5px 0px; border-radius: 7px; background: {accent_name};"
+            "}"
+            f"QSlider::handle:horizontal:focus {{ border: 2px solid {muted_text}; width: 10px; border-radius: 7px; }}"
+            f"QSlider::handle:horizontal:disabled {{ background: {tool_border}; }}"
+        )
+        menu_style = (
+            f"QMenu {{ background-color: {card_bg}; color: {muted_text}; border: 1px solid {tool_border}; }}"
+            f"QMenu::item {{ padding: 6px 18px; color: {muted_text}; }}"
+            f"QMenu::item:disabled {{ color: {disabled_text}; }}"
+            f"QMenu::item:selected:enabled {{ background-color: {accent_name}; color: {accent_text}; }}"
+            f"QLabel, QCheckBox {{ color: {muted_text}; background: transparent; }}"
+            f"QCheckBox:disabled {{ color: {disabled_text}; }}"
+            "QCheckBox::indicator, QListWidget::indicator {"
+            f"width: 14px; height: 14px; border: 1px solid {tint(0.5)}; border-radius: 3px; background: {card_bg};"
+            "}"
+            "QCheckBox::indicator:checked, QListWidget::indicator:checked {"
+            f"background: {accent_name}; border-color: {accent_border};"
+            "}"
+            f"QCheckBox::indicator:disabled {{ background: {tool_bg}; border-color: {tool_border}; }}"
+            f"QListWidget {{ background-color: {card_bg}; color: {muted_text}; border: 1px solid {tool_border}; }}"
+            f"QListWidget::item:selected {{ background-color: {tool_hover}; color: {muted_text}; }}"
+        )
+        for menu in (
+            self._transient_display_section_menu, self._transient_marker_menu, self._transient_host_menu,
+            self._transient_labels_menu, bar.menu,
+        ):
+            menu.setStyleSheet(menu_style)
+        self._transient_marker_panel.custom.setFixedHeight(28)
+        self._transient_marker_panel.custom.setStyleSheet(tool_style)
+        self._transient_marker_panel.set_ink(muted_text)
+        self._transient_marker_panel.setStyleSheet(
+            f"QToolButton {{ color: {muted_text}; border: 1px solid transparent; border-radius: 6px; padding: 5px; }}"
+            f"QToolButton:hover {{ background-color: {tool_bg}; }}"
+            f"QToolButton:checked {{ background-color: {tool_bg}; border-color: {accent_name}; }}"
+        )
 
         card_root_style = (
 
@@ -86808,22 +86946,6 @@ class MainWindow(QMainWindow):
         ) + button_padding_px
 
         self._transient_search_button.setFixedWidth(workflow_row_width)
-
-        self._transient_train_model_button.setFixedWidth(metrics.horizontalAdvance("Train Model") + button_padding_px)
-
-        self._transient_display_section_label.setFixedWidth(metrics.horizontalAdvance("Display") + 40)
-
-        self._transient_center_candidate_button.setFixedWidth(metrics.horizontalAdvance("Center Candidate") + button_padding_px)
-
-        self._transient_blink_button.setFixedWidth(metrics.horizontalAdvance("Blink") + button_padding_px)
-
-        self._transient_export_blink_button.setFixedWidth(metrics.horizontalAdvance("Export Blink") + button_padding_px)
-
-        self._transient_info_panel_toggle_button.setFixedWidth(
-
-            max(metrics.horizontalAdvance("Show Info"), metrics.horizontalAdvance("Hide Info")) + button_padding_px
-
-        )
 
     def _apply_astrostack_mode_chrome(self) -> None:
 

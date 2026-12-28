@@ -4,7 +4,7 @@ from PySide6.QtWidgets import (
     QBoxLayout, QGridLayout, QHBoxLayout, QProgressBar, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from photometry_app.ui.research_art import CampaignArt, TransitExample, campaign_kind
+from photometry_app.ui.research_art import CampaignArt, TransitExample, campaign_kind, campaign_groups, campaign_family
 from photometry_app.ui.research_community import (
     _button, _label, clear_rows, compatible, ResearchCard, WIDE_STYLE, WIDE_WIDTH,
 )
@@ -309,7 +309,7 @@ class ResearchOverview(QWidget):
 
     def sync_catalog(self, campaigns, totals):
         for label, value in zip(self.values, (totals.get("credited"), totals.get("earned"),
-                                              sum(c["joined"] for c in campaigns))):
+                                              len(campaign_groups(c for c in campaigns if c["joined"])))):
             label.setText(f"{value:,}" if value is not None else "—")
         self._available = [c for c in campaigns if c["state"] == "open"]
         run = self.worker.run
@@ -366,16 +366,7 @@ class ResearchOverview(QWidget):
     def _campaign_cards(self):
         if not self._columns:
             return
-        # Prefer four distinct subjects before showing a second wave of a survey.
-        first = {}
-        others = []
-        for row in self._available:
-            kind = campaign_kind(row)
-            if kind in first:
-                others.append(row)
-            else:
-                first[kind] = row
-        rows = (list(first.values()) + others)[:4]
+        rows = [group[0] for group in campaign_groups(self._available).values()]
         columns = 2 if len(rows) == 4 and self._columns == 3 else self._columns
         key = self._wide, columns, [(c["id"], c["title"], campaign_kind(c), "members" in c) for c in rows]
         if self._shelf_key == key:
@@ -386,8 +377,10 @@ class ResearchOverview(QWidget):
         for col in range(4):
             self.cards.setColumnStretch(col, int(col < min(columns, len(rows))))
         for i, row in enumerate(rows):
-            title = row["title"]
-            card = ResearchCard(lambda checked=False, campaign=row: self._view_campaign(campaign))
+            family = campaign_family(row)
+            title = family or row["title"]
+            card = ResearchCard(lambda checked=False, campaign=row, name=family:
+                                self.browse.emit(name) if name else self._view_campaign(campaign))
             card.setAccessibleName("View campaign " + title)
             card.setToolTip("View campaign " + title)
             line = QHBoxLayout()

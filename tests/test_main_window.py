@@ -2611,23 +2611,165 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         narrow = header.minimumSize().width() + 10
         self.assertLess(narrow, wide)
         self.assertGreater(header.heightForWidth(narrow), header.heightForWidth(wide))
+        search = window._transient_search_button
+        host = window._transient_host_button
         for width in (narrow, wide):
             header.setGeometry(QRectF(0, 0, width, header.heightForWidth(width)).toRect())
-            host = window._transient_joint_fit_checkbox.geometry()
-            covariance = window._transient_covariance_fit_checkbox.geometry()
-            stars = window._transient_field_calibration_checkbox.geometry()
-            scale = window._transient_field_photometry_checkbox.geometry()
-            self.assertGreater(covariance.top(), host.bottom())
-            self.assertGreater(stars.top(), covariance.bottom())
-            self.assertLess(stars.bottom(), header.heightForWidth(width))
-            self.assertLess(stars.right(), scale.left())
-            self.assertEqual(stars.center().y(), scale.center().y())
-            self.assertGreaterEqual(scale.width(), window._transient_field_photometry_checkbox.minimumSizeHint().width())
-            self.assertLess(scale.right(), window._transient_frame_input.geometry().left())
-            self.assertGreater(covariance.left(), window._transient_reference_combo.geometry().right())
-            self.assertLess(covariance.right(), window._transient_frame_input.geometry().left())
+            for widget in (search.parentWidget(), host.parentWidget()):
+                widget.layout().activate()
+            self.assertLessEqual(host.mapTo(window._transient_finder_panel, host.rect().bottomRight()).x(), width)
+            self.assertGreaterEqual(host.width(), host.fontMetrics().horizontalAdvance(host.text()))
+            self.assertGreater(host.geometry().left(), window._transient_reference_combo.geometry().right())
+        # On one line both halves of the header share a center line.
+        centers = [w.mapTo(window._transient_finder_panel, w.rect().center()).y() for w in (search, host)]
+        self.assertLessEqual(abs(centers[0] - centers[1]), 1)
+        self.assertTrue(host.text().startswith("Host fit: On"))
+        window._transient_reference_combo.setCurrentIndex(0)
+        self.assertTrue(host.text().startswith("Host fit: Off"))
+        self.assertIn("First 3", window._transient_host_hint.text())
         table_header = window._transient_results_table.horizontalHeader()
         self.assertGreaterEqual(table_header.sectionSize(1), table_header.sectionSizeHint(1))
+
+    def _load_offset_transient_frames(self, offsets=((0, 0), (7, -4), (-3, 9))):
+        """Three frames whose pointing moved by the given pixel offsets."""
+        root = Path(self._config_dir.name)
+        candidate = self._build_transient_training_candidate("T001", root, snr=22, flux_ratio=4)
+        paths, detections = [], []
+        for i, (dx, dy) in enumerate(offsets):
+            path = root / f"epoch{i}.fits"
+            fits.writeto(path, np.random.default_rng(i).normal(100, 3, (200, 200)).astype("f4"))
+            paths.append(path)
+            detections.append(replace(candidate.detections[0], source_path=path, x=100. + dx, y=90. + dy))
+        series = tuple(TransientMeasurement(p, None, 10. * i, 2., 7.5) for i, p in enumerate(paths))
+        candidate = replace(candidate, detections=tuple(detections), measurements=series, blink_paths=tuple(paths))
+        window = self.window
+        window._transient_image_view.resize(400, 400)
+        preload = patch.object(window, "_start_transient_image_preload")
+        preload.start()
+        self.addCleanup(preload.stop)
+        window._populate_transient_results_table((candidate,))
+        window._transient_results_table.selectRow(0)
+        return paths, detections
+
+    def test_transient_blink_keeps_the_users_view_and_an_active_drag(self):
+        window = self.window
+        paths, detections = self._load_offset_transient_frames()
+        view = window._transient_image_view
+        view.focus_on(120, 80, minimum_zoom_scale=4.)
+        window._transient_auto_center_checkbox.setChecked(True)  # Selection only, never playback.
+        view.focus_on(120, 80)
+        window._transient_blink_button.setChecked(True)
+        self.assertTrue(window._transient_blink_timer.isActive())
+        window._transient_blink_timer.stop()
+
+        def candidate_on_screen():
+            detection = detections[paths.index(window._current_transient_source_image)]
+            point = view.image_to_widget(detection.x, detection.y)
+            return point.x(), point.y()
+
+        def advance():
+            before = window._current_transient_source_image
+            window._advance_transient_blink_frame()
+            window._transient_blink_timer.stop()
+            self.assertNotEqual(window._current_transient_source_image, before)
+
+        start, zoom = candidate_on_screen(), view._zoom_scale
+        for _ in range(6):
+            advance()
+            np.testing.assert_allclose(candidate_on_screen(), start, atol=1e-6)
+        self.assertEqual(view._zoom_scale, zoom)
+
+        # Drag across a frame change. The candidate follows the pointer exactly.
+        def mouse(kind, x, y, buttons):
+            position = QPointF(x, y)
+            button = Qt.MouseButton.NoButton if kind == QEvent.Type.MouseMove else Qt.MouseButton.LeftButton
+            QApplication.sendEvent(view, QMouseEvent(kind, position, position, button, buttons,
+                                                     Qt.KeyboardModifier.NoModifier))
+        held = Qt.MouseButton.LeftButton
+        mouse(QEvent.Type.MouseButtonPress, 200, 200, held)
+        mouse(QEvent.Type.MouseMove, 212, 206, held)
+        advance()
+        mouse(QEvent.Type.MouseMove, 230, 215, held)
+        mouse(QEvent.Type.MouseButtonRelease, 230, 215, Qt.MouseButton.NoButton)
+        np.testing.assert_allclose(candidate_on_screen(), (start[0] + 30, start[1] + 15), atol=1e-6)
+
+        view.zoom_in()
+        zoom, moved = view._zoom_scale, candidate_on_screen()
+        advance()
+        self.assertEqual(view._zoom_scale, zoom)
+        np.testing.assert_allclose(candidate_on_screen(), moved, atol=1e-6)
+
+    def test_transient_frames_can_be_stepped_and_chosen_for_blink(self):
+        window = self.window
+        paths, _detections = self._load_offset_transient_frames()
+        bar = window._transient_frame_bar
+        view = window._transient_image_view
+        self.assertEqual(list(bar.paths), paths)
+        window._review_transient_frame(paths[0])
+        view.setFocus()
+        for shortcut, expected in ((bar.next, 1), (bar.next, 2), (bar.next, 0), (bar.previous, 2)):
+            shortcut.click()
+            self.assertEqual(window._current_transient_source_image, paths[expected])
+            self.assertEqual(window._transient_curve.plot.current, expected)
+            self.assertEqual(bar.slider.value(), expected)
+            self.assertIn(f"Frame {expected + 1} of 3", bar.picker.text())
+        bar.slider.setValue(1)
+        self.assertEqual(window._current_transient_source_image, paths[1])
+        # Leave frame 2 out. It stays viewable but does not blink.
+        bar.list.item(1).setCheckState(Qt.CheckState.Unchecked)
+        window._transient_blink_button.setChecked(True)
+        seen = set()
+        for _ in range(4):
+            window._advance_transient_blink_frame()
+            seen.add(window._current_transient_source_image)
+        self.assertEqual(seen, {paths[0], paths[2]})
+        # Choosing a frame by hand stops playback.
+        bar.slider.setValue(1)
+        self.assertFalse(window._transient_blink_button.isChecked())
+        self.assertFalse(window._transient_blink_timer.isActive())
+        self.assertEqual(window._current_transient_source_image, paths[1])
+        window._transient_blink_button.setChecked(True)
+        bar.clear_checks.click()
+        self.assertFalse(window._transient_blink_button.isEnabled())
+        self.assertFalse(window._transient_blink_timer.isActive())
+        bar.check_all.click()
+        self.assertTrue(window._transient_blink_button.isEnabled())
+
+    def test_transient_folder_frames_can_be_viewed_before_a_search(self):
+        root = Path(self._config_dir.name) / "field"
+        root.mkdir()
+        for i in range(3):
+            fits.writeto(root / f"f{i}.fits", np.full((40, 40), float(i), dtype="f4"))
+        window = self.window
+        window._set_transient_folder_path(root)
+        window._transient_frame_bar.next.click()
+        self.assertEqual(window._current_transient_source_image, root / "f1.fits")
+        self.assertFalse(window._transient_blink_button.isEnabled())
+        self.assertFalse(window._transient_folder_button.isHidden())
+        self.assertIn("field", window._transient_folder_button.text())
+
+    def test_transient_marker_uses_saved_style_and_keeps_extra_selections_simple(self):
+        window = self.window
+        paths, _detections = self._load_offset_transient_frames()
+        panel = window._transient_marker_panel
+        overlay, = window._current_transient_image_overlays()
+        self.assertEqual(overlay.marker_style, "target")
+        next(b for b in panel._shapes.buttons() if b.property("markerStyle") == "circle").click()
+        panel._pick_color("#22d3ee")
+        panel.width_spin.setValue(3.)
+        panel.labels.setChecked(False)
+        overlay, = window._current_transient_image_overlays()
+        self.assertEqual((overlay.marker_style, overlay.color, overlay.pen_width, overlay.show_label),
+                         ("circle", "#22d3ee", 3., False))
+        settings = window._ensure_settings()
+        self.assertEqual((settings.transient_marker_style, settings.transient_marker_color), ("circle", "#22d3ee"))
+        next(b for b in panel._shapes.buttons() if b.property("markerStyle") == "none").click()
+        self.assertFalse(window._current_transient_image_overlays()[0].show_marker)
+        next(b for b in panel._shapes.buttons() if b.property("markerStyle") == "pointer").click()
+        first = window._selected_transient_candidate()
+        window._populate_transient_results_table((first, replace(first, candidate_id="T002")))
+        window._transient_results_table.selectAll()
+        self.assertEqual(sorted(o.marker_style for o in window._current_transient_image_overlays()), ["brackets", "pointer"])
 
     def test_transient_difference_review_links_to_matched_exposure(self):
         root = Path(self._config_dir.name)
@@ -2693,10 +2835,10 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
             self.assertIn("Reference   2026-05-01", details)
             self.assertIn("Global PSF", details)
             self.assertIn("Science   2026-05-03", details)
-            self.assertTrue(window._transient_frame_input.text().startswith("Reference"))
+            self.assertTrue(window._transient_frame_bar.name.text().startswith("Reference"))
             panel.jump.click()
-            self.assertTrue(window._transient_frame_input.text().startswith("Science"))
-            self.assertEqual(window._transient_frame_time.text(), "2026-05-03 00:00:00 UTC")
+            self.assertTrue(window._transient_frame_bar.name.text().startswith("Science"))
+            self.assertEqual(window._transient_frame_bar.time.text(), "2026-05-03 00:00:00 UTC")
             self.assertEqual(window._current_transient_source_image, paths[2])
 
     def test_transient_joint_fit_review_distinguishes_frame_and_combined_scores(self):
@@ -2823,8 +2965,8 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         with patch.object(self.window, "_refresh_transient_image_view"), patch.object(self.window, "_sync_transient_image_controls"):
             self.window._set_current_transient_image_path(image_path, reset_view=False, focus_candidate=False)
 
-        self.assertEqual(self.window._transient_frame_input.text(), image_path.name)
-        self.assertTrue(self.window._transient_frame_time.isHidden())
+        self.assertEqual(self.window._transient_frame_bar.name.text(), image_path.name)
+        self.assertTrue(self.window._transient_frame_bar.time.isHidden())
 
     def test_transient_results_table_supports_extended_selection_and_select_all(self) -> None:
 
@@ -2859,7 +3001,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         )
 
         self.window._populate_transient_results_table(candidates)
-        self.assertFalse(self.window._transient_center_candidate_button.isChecked())
+        self.assertFalse(self.window._transient_auto_center_checkbox.isChecked())
 
         with (
             patch.object(self.window, "_start_transient_image_preload"),
@@ -2883,7 +3025,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
         )
 
         self.window._populate_transient_results_table(candidates)
-        self.window._transient_center_candidate_button.setChecked(True)
+        self.window._transient_auto_center_checkbox.setChecked(True)
 
         with (
             patch.object(self.window, "_start_transient_image_preload"),
@@ -3065,7 +3207,7 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         self.window._populate_transient_results_table(candidates)
 
-        self.assertTrue(self.window._transient_quick_label_button.isEnabled())
+        self.assertTrue(self.window._transient_review_labels_action.isEnabled())
 
         for row_index, label in enumerate(("real", "artifact")):
             with patch.object(self.window, "_start_transient_image_preload"), patch.object(self.window, "_set_current_transient_image_path"), patch.object(self.window, "_sync_transient_image_controls"):
@@ -49057,6 +49199,8 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
 
         ):
 
+            self.window._sync_transient_frame_bar()
+
             self.window._export_transient_blink_animation()
 
         capture_frames.assert_called_once_with(candidate, unittest.mock.ANY)
@@ -56879,6 +57023,10 @@ class MainWindowLightCurveSegmentTest(unittest.TestCase):
                 "add_folder_to_observation_deck",
                 "exclude_from_observation_deck",
                 "include_in_observation_deck",
+                "query_observation_deck",
+                "plan_deck_search",
+                "run_deck_search",
+                "get_deck_search_report",
             },
         )
 

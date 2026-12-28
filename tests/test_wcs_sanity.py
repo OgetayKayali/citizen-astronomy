@@ -912,6 +912,32 @@ class WcsSanityTest(unittest.TestCase):
         self.assertTrue(good_result.passed, msg=str(good_result.reasons))
         self.assertFalse(bad_result.passed, msg=str(bad_result.reasons))
 
+    def test_evaluate_wcs_sanity_rejects_implausible_one_deg_per_pixel_header(self) -> None:
+        header = Header()
+        header["CTYPE1"] = "RA---TAN"
+        header["CTYPE2"] = "DEC--TAN"
+        header["CRPIX1"] = 1092.0
+        header["CRPIX2"] = 736.0
+        header["CRVAL1"] = 118.575
+        header["CRVAL2"] = 22.171
+        header["CDELT1"] = 1.0
+        header["CDELT2"] = 1.0
+        solved_field = SolvedField(118.575, 22.171, 1316.875, 2184, 1472, Path("broken_scale.fit"))
+        detected = [
+            _DetectedSource(x=400.0 + index * 60.0, y=350.0 + (index % 4) * 150.0, peak=5000.0, snr=40.0, fwhm_px=4.0)
+            for index in range(20)
+        ]
+        with patch("photometry_app.core.wcs_sanity._detect_image_sources", return_value=detected):
+            result = evaluate_wcs_sanity(
+                Path("broken_scale.fit"),
+                header,
+                solved_field,
+                options=WcsSanityOptions(),
+                cache_dir=Path("."),
+            )
+        self.assertFalse(result.passed, msg=str(result.reasons))
+        self.assertEqual(result.status, "invalid")
+
 
 if __name__ == "__main__":
     unittest.main()

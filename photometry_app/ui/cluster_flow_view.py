@@ -5,6 +5,9 @@ thread, baking, cache replay, the volume renderer and MP4 export are the lab's
 own C++ code, built as ``photometry_app/native/cast_cluster_flow.dll`` from
 ``native/cluster_flow``. This module supplies the Qt panel and OpenGL window
 that replace the lab's ImGui panel and GLFW window. Tooltips are the lab's text.
+
+The Artistic version is CAst's own second way to draw the same frames
+(``native/cluster_flow/art_renderer.hpp``); the Scientific one is the lab's picture.
 """
 
 from __future__ import annotations
@@ -15,7 +18,7 @@ from collections import deque
 from functools import lru_cache
 from pathlib import Path
 
-from PySide6.QtCore import QElapsedTimer, QPointF, QStandardPaths, Qt, Signal
+from PySide6.QtCore import QElapsedTimer, QPointF, QSettings, QStandardPaths, Qt, Signal
 from PySide6.QtGui import QGuiApplication, QSurfaceFormat
 from PySide6.QtOpenGL import QOpenGLWindow
 from PySide6.QtWidgets import (
@@ -40,11 +43,27 @@ GRAVITY_MESHES = (16, 32, 64, 128)
 DISPLAY_FIELDS = ("Gas density", "Gas speed", "Temperature", "Compression / shocks")
 ACCURACY = ("Fast / more diffusive", "Balanced", "Accurate", "Fine timesteps", "Custom")
 MODELS = ("Cluster flow", "Cosmological volume")
+VERSIONS = ("Scientific", "Artistic")
+# The Artistic version's settings; 1 is the designed look.
+ART_SLIDERS = (
+    ("art.exposure", "Brightness", 0.2, 3.0, "Overall brightness of the picture."),
+    ("art.glow", "Glow", 0.0, 3.0, "Light that spreads around the densest matter."),
+)
+MATTER = ("Dark matter", "Gas")
+WEB_DEPTH = 0.32  # The slab of the cube shown at first.
+STREAM_SPAN = 9.0  # Billions of years.
+FULL_DETAIL_NOTE = (
+    "Records this same universe with 2 million particles, then plays it. Takes a few minutes and about 2 GB."
+)
 MOVIE_SIZES = ("1280 x 720", "1920 x 1080", "3840 x 2160")
 
 
 def library_path() -> Path:
     return Path(__file__).resolve().parents[1] / "native" / LIBRARY_NAME
+
+
+def _settings() -> QSettings:
+    return QSettings("Citizen Astronomy", "ClusterFlow")
 
 
 def default_export_directory() -> Path:
@@ -78,6 +97,7 @@ def load_library() -> ctypes.CDLL | None:
         "cf_set_ffmpeg": ([text], None),
         "cf_help": ([text, buffer, ctypes.c_int], ctypes.c_int),
         "cf_verify_worker": ([], ctypes.c_int),
+        "cf_web_match": ([ctypes.c_int], number),
         "cf_create": ([], handle),
         "cf_destroy": ([handle], None),
         "cf_frame": ([handle, ctypes.c_int, ctypes.c_int, ctypes.c_uint], ctypes.c_int),
@@ -86,6 +106,7 @@ def load_library() -> ctypes.CDLL | None:
         "cf_text": ([handle, text, buffer, ctypes.c_int], ctypes.c_int),
         "cf_action": ([handle, text], ctypes.c_int),
         "cf_bake": ([handle, text], ctypes.c_int),
+        "cf_full_detail": ([handle, text], ctypes.c_int),
         "cf_open_cache": ([handle, text], ctypes.c_int),
         "cf_export_mp4": ([handle, text], ctypes.c_int),
         "cf_save_image": ([handle, text], ctypes.c_int),
@@ -168,6 +189,10 @@ class ClusterFlowEngine:
     def bake(self, path: str | Path) -> None:
         self._lib.cf_bake(self._handle, _native_path(path))
 
+    def full_detail(self, path: str | Path) -> bool:
+        """Record the same universe with two million dark matter particles."""
+        return bool(self._lib.cf_full_detail(self._handle, _native_path(path)))
+
     def open_cache(self, path: str | Path) -> None:
         self._lib.cf_open_cache(self._handle, _native_path(path))
 
@@ -211,6 +236,7 @@ class ClusterFlowViewport(QOpenGLWindow):
         fmt.setSwapInterval(1)
         self.setFormat(fmt)
         self.engine: ClusterFlowEngine | None = None
+        self.artistic = True  # The version it opens with.
         self.frame_error = ""
         self._clock = QElapsedTimer()
         self._last_mouse: QPointF | None = None
@@ -223,7 +249,13 @@ class ClusterFlowViewport(QOpenGLWindow):
             self.failed.emit(library_error())
             return
         try:
-            self.engine = ClusterFlowEngine(lib)
+            engine = ClusterFlowEngine(lib)
+            try:
+                engine.set("artistic", self.artistic)
+            except KeyError:
+                engine.destroy()
+                raise RuntimeError("The Cluster Flow engine is older than this version of CAst. Reinstall CAst to update it.") from None
+            self.engine = engine
         except Exception as exc:
             self.failed.emit(str(exc).strip() or "OpenGL 3.3 is required for the Cluster Flow view.")
             return
@@ -388,6 +420,7 @@ class ClusterFlowPanel(QWidget):
             self._show_failure(library_error())
             return
         viewport = ClusterFlowViewport()
+        viewport.artistic = _settings().value("version", "artistic") != "scientific"
         viewport.failed.connect(self._show_failure)
         viewport.frameRendered.connect(self._refresh)
         viewport.toggleControls.connect(self._toggle_controls)
@@ -427,24 +460,24 @@ class ClusterFlowPanel(QWidget):
 
     # Construction ----------------------------------------------------------
 
-    def _slider(self, layout, key: str, label: str, low: float, high: float, fmt: str = "%.2f", *, log=False, integer=False, help_key="") -> LabSlider:
+    def _slider(self, layout, key: str, label: str, low: float, high: float, fmt: str = "%.2f", *, log=False, integer=False, help_key="", tooltip="") -> LabSlider:
         kind = _IntSlider if integer else LabSlider
-        slider = kind(label, low, high, fmt, log=log, tooltip=lab_help(help_key or label), parent=self._controls)
+        slider = kind(label, low, high, fmt, log=log, tooltip=tooltip or lab_help(help_key or label), parent=self._controls)
         slider.edited.connect(lambda value, k=key: self._set(k, value))
         layout.addWidget(slider)
         self._sliders.append((key, slider))
         return slider
 
-    def _check(self, layout, key: str, label: str) -> QCheckBox:
+    def _check(self, layout, key: str, label: str, *, tooltip="") -> QCheckBox:
         box = QCheckBox(label, self._controls)
-        box.setToolTip(lab_help(label))
+        box.setToolTip(tooltip or lab_help(label))
         box.toggled.connect(lambda checked, k=key: self._set(k, 1.0 if checked else 0.0))
         layout.addWidget(box)
         self._checks.append((key, box))
         return box
 
-    def _choice(self, layout, key: str, label: str, items, values=None, help_key="") -> LabCombo:
-        combo = LabCombo(label, items, tooltip=lab_help(help_key or label), parent=self._controls)
+    def _choice(self, layout, key: str, label: str, items, values=None, help_key="", tooltip="") -> LabCombo:
+        combo = LabCombo(label, items, tooltip=tooltip or lab_help(help_key or label), parent=self._controls)
         values = tuple(values) if values is not None else tuple(range(len(items)))
         combo.edited.connect(lambda index, k=key, v=values: self._set(k, v[index]))
         layout.addWidget(combo)
@@ -486,10 +519,44 @@ class ClusterFlowPanel(QWidget):
         title.setObjectName("blackHoleTitle")
         root.addWidget(title)
         root.addWidget(_note("FILAMENTS, GAS & FEEDBACK", parent))
+        self._version = self._choice(
+            root, "artistic", "Version", VERSIONS,
+            tooltip="Both show the same simulation. Scientific colors one field of the gas. Artistic shows the "
+            "dark matter of a cosmological volume, or its gas in violet colors with a glow.",
+        )
+        self._version.edited.connect(self._version_chosen)
+        self._version_note = _note("", parent)
+        root.addWidget(self._version_note)
         self._run = self._button("Pause", lambda: self._act("playPause"))
         self._restart = self._button("Restart", lambda: self._act("restart"))
         self._transport = _row(self._run, self._restart)
         root.addWidget(self._transport)
+        self._web, web = self._group(root)
+        self._age = self._slider(
+            web, "web.age", "Age of the universe", 0.5, 13.8, "%.1f billion years",
+            tooltip="Drag to any moment that has been computed so far.",
+        )
+        self._web_note = _note("", parent, dim=False)
+        web.addWidget(self._web_note)
+        self._streams, st = self._group(root)
+        self._check(
+            st, "streams", "Matter streams",
+            tooltip="Draw the path that each gas tracer took through the simulation to where it is now.",
+        )
+        self._stream_settings, ss = self._group(st)
+        self._slider(
+            ss, "streams.span", "Trail length", 0.5, 13.0, "%.1f billion years",
+            tooltip="How far back in time each trail reaches. Color shows how tightly gas is packed where the trail ends.",
+        )
+        self._slider(ss, "streams.light", "Stream brightness", 0.0, 3.0, tooltip="Brightness of the trails.")
+        self._streams_note = _note("Loading the recorded paths...", parent)
+        ss.addWidget(self._streams_note)
+        self._full_box, web = self._group(root)
+        self._full = self._button("Full detail...", self._full_detail)
+        self._full.setToolTip(FULL_DETAIL_NOTE)
+        web.addWidget(_row(self._full))
+        self._full_note = _note(FULL_DETAIL_NOTE, parent)
+        web.addWidget(self._full_note)
         self._header = QLabel(parent)
         self._header.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         root.addWidget(self._header)
@@ -504,7 +571,7 @@ class ClusterFlowPanel(QWidget):
         )
         self._timing = _note("", parent)
         root.addWidget(self._timing)
-        self._preparing = _note("Preparing the filament network...", parent, dim=False)
+        self._preparing = _note("Preparing the simulation...", parent, dim=False)
         root.addWidget(self._preparing)
         self._status = _note("", parent, dim=False)
         root.addWidget(self._status)
@@ -530,13 +597,27 @@ class ClusterFlowPanel(QWidget):
                 parent,
             )
         )
-        self._choice(v, "mode", "Display field", DISPLAY_FIELDS, help_key="##view")
-        self._slider(v, "exposure", "Exposure", 0.3, 6.0)
-        self._check(v, "showTracers", "Flow tracers")
-        self._tracer_brightness = self._slider(v, "tracerOpacity", "Tracer brightness", 0.005, 0.2, "%.3f")
-        self._slider(v, "slice", "Slice thickness", 0.025, 1.0)
-        self._slice_position = self._slider(v, "slicePosition", "Slice position", -1.0, 1.0)
-        self._slider(v, "samples", "Ray samples", 96, 512, "%d", integer=True, help_key="##samples")
+        self._scientific_view, field = self._group(v)
+        self._choice(field, "mode", "Display field", DISPLAY_FIELDS, help_key="##view")
+        self._slider(field, "exposure", "Exposure", 0.3, 6.0)
+        self._check(field, "showTracers", "Flow tracers")
+        self._tracer_brightness = self._slider(field, "tracerOpacity", "Tracer brightness", 0.005, 0.2, "%.3f")
+        self._artistic_view, art = self._group(v)
+        self._matter = self._choice(
+            art, "matter", "Show", MATTER,
+            tooltip="Dark matter makes up most of the mass and shapes the web. The gas follows it.",
+        )
+        self._web_depth = self._slider(
+            art, "web.depth", "Depth shown", 0.05, 1.0,
+            tooltip="How thick a slab of the cube to show, facing the camera. 1 shows all of it, where filaments overlap.",
+        )
+        for key, label, low, high, tooltip in ART_SLIDERS:
+            self._slider(art, key, label, low, high, tooltip=tooltip)
+        art.addWidget(_row(self._button("Reset look", self._reset_look)))
+        self._gas_view, gas = self._group(v)
+        self._slider(gas, "slice", "Slice thickness", 0.025, 1.0)
+        self._slice_position = self._slider(gas, "slicePosition", "Slice position", -1.0, 1.0)
+        self._slider(gas, "samples", "Ray samples", 96, 512, "%d", integer=True, help_key="##samples")
         v.addWidget(_row(self._button("Save image...", self._save_image), self._button("Reset camera", lambda: self._act("resetCamera"))))
         explore = self._section(v, "Explore volume", False, sub=True).body_layout
         explore.addWidget(
@@ -723,6 +804,16 @@ class ClusterFlowPanel(QWidget):
 
     # Actions ---------------------------------------------------------------
 
+    def _version_chosen(self, index: int) -> None:
+        _settings().setValue("version", "artistic" if index else "scientific")
+
+    def _reset_look(self) -> None:
+        for key, *_ in ART_SLIDERS:
+            self._set(key, 1.0)
+        self._set("web.depth", WEB_DEPTH)
+        self._set("streams.light", 1.0)
+        self._set("streams.span", STREAM_SPAN)
+
     def _dialog_path(self, name: str) -> str:
         return str(default_export_directory() / name)
 
@@ -744,6 +835,20 @@ class ClusterFlowPanel(QWidget):
         )
         if path:
             engine.bake(path)
+
+    def _full_detail(self) -> None:
+        engine = self._engine()
+        if engine is None:
+            return
+        if engine.get("replay"):
+            engine.action("returnLive")
+            return
+        default_export_directory().mkdir(parents=True, exist_ok=True)
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Record in full detail", self._dialog_path("cosmic-web-full.cflow"), "Cosmic Flow cache (*.cflow)"
+        )
+        if path:
+            engine.full_detail(path)
 
     def _open_cache(self) -> None:
         engine = self._engine()
@@ -798,7 +903,11 @@ class ClusterFlowPanel(QWidget):
         playing, running = bool(get("playing")), bool(get("run"))
 
         self._transport.setEnabled(not exporting and not baking)
+        web = bool(get("web.shown"))
+        finished = web and bool(get("web.finished"))
         run_text = ("Pause replay" if playing else "Play replay") if replay else ("Pause" if running else "Resume")
+        if finished and not replay:
+            run_text = "Pause" if get("web.playing") else "Play"
         if self._run.text() != run_text:
             self._run.setText(run_text)
             self._run.setToolTip(lab_help(run_text))
@@ -806,7 +915,14 @@ class ClusterFlowPanel(QWidget):
         if self._restart.text() != restart_text:
             self._restart.setText(restart_text)
             self._restart.setToolTip(lab_help(restart_text))
-        if get("shown.cosmology"):
+        self._refresh_web(get, web=web, finished=finished, replay=replay, baking=baking, exporting=exporting)
+        if web:
+            scale = get("web.scale")
+            header = (
+                f"{int(get('web.particles')):,} dark matter particles\n"
+                f"Redshift {max(0.0, 1 / scale - 1 if scale else 0):.2f} | Cube {get('shown.boxMpc'):.0f} cMpc"
+            )
+        elif get("shown.cosmology"):
             scale = get("shown.scaleFactor")
             header = (
                 f"Elapsed {get('shown.time'):.2f} Gyr | z {1 / scale - 1 if scale else 0:.2f}\n"
@@ -817,6 +933,17 @@ class ClusterFlowPanel(QWidget):
             header = f"Time {get('shown.time'):.2f}  |  {int(get('shown.grid'))} cubed\nBox side {side:.2f} | Volume {side ** 3:.2f}"
         self._set_text(self._header, header)
 
+        artistic = bool(get("artistic"))
+        self._version.setEnabled(not exporting)
+        self._version_note.setVisible(artistic)
+        self._version_note.setText(
+            "Simulated dark matter. Color shows how tightly it is packed." if web else "Simulated gas, in chosen colors."
+        )
+        self._matter.setVisible(bool(get("shown.cosmology")))
+        self._web_depth.setVisible(web)
+        self._gas_view.setVisible(not web)
+        self._scientific_view.setVisible(not artistic)
+        self._artistic_view.setVisible(artistic)
         self._view_section.body.setEnabled(not exporting)
         locked = exporting or baking or replay
         self._physics_section.body.setEnabled(not locked)
@@ -882,7 +1009,8 @@ class ClusterFlowPanel(QWidget):
             self._set_label(self._duration, "Evolution duration (Gyr)" if cosmology else "Evolution duration")
             cache_grid = min(get("bake.grid"), get("scene.grid"))
             cache_tracers = min(get("bake.tracers"), get("scene.tracers"))
-            size = (cache_grid**3 * 8 + cache_tracers * 18.0 + 20) * get("bake.frames")
+            pm_cells_cached = get("scene.mesh") ** 3 if cosmology else 0  # Dark matter, one particle per mesh cell.
+            size = (cache_grid**3 * 8 + cache_tracers * 18.0 + pm_cells_cached * 6 + 24) * get("bake.frames")
             self._estimate.setText(
                 f"Estimated cache: {size / 1e9:.2f} GB. Cache quality affects replay detail, not the simulation grid."
             )
@@ -895,12 +1023,38 @@ class ClusterFlowPanel(QWidget):
             self._timeline.set_range(0, max(frames - 1, 0))
             self._movie.setVisible(exporting)
             if exporting:
-                self._movie_progress.setValue(int(1000 * get("movieFrame") / max(1, frames)))
+                self._movie_progress.setValue(int(1000 * get("movieFrame") / max(1, get("movieTotal"))))
 
         self._timing.setText(f"Step {get('shown.stepMs'):.1f} ms | Render {viewport.fps:.0f} fps")
         self._preparing.setVisible(not get("uploaded"))
         self._set_text(self._status, engine.text("status") or viewport.frame_error)
         self._sync_values(engine)
+
+    def _refresh_web(self, get, *, web: bool, finished: bool, replay: bool, baking: bool, exporting: bool) -> None:
+        self._web.setVisible(web)
+        self._full_box.setVisible(web)
+        streams = bool(get("artistic")) and bool(get("streams.available"))
+        self._streams.setVisible(streams)
+        self._streams.setEnabled(not exporting)
+        self._stream_settings.setVisible(streams and bool(get("streams")))
+        self._streams_note.setVisible(replay and not get("streams.ready"))
+        if not web:
+            return
+        last = get("web.lastAge")
+        self._age.set_range(get("web.firstAge"), last if replay else max(last, get("web.todayAge")))
+        self._age.setEnabled(not exporting)
+        if baking:
+            note = f"Recording: {int(get('bake.completed'))} of {int(get('bake.total'))} moments."
+        elif replay:
+            note = ""
+        elif finished:
+            note = "The web has formed. Press Play or drag the age to watch it again."
+        else:
+            note = "The web is forming..." if get("run") else "Paused."
+        self._set_text(self._web_note, note)
+        self._full.setText("Return to live" if replay else "Full detail...")
+        self._full.setEnabled(not baking and not exporting)
+        self._full_note.setVisible(not replay and not baking)
 
     def _sync_values(self, engine: ClusterFlowEngine) -> None:
         get = engine.get

@@ -18,6 +18,7 @@ from photometry_app.core.observation_deck import (
     ObservationDeckLibrary,
     build_deck_stats,
     classify_image_kind,
+    count_deck_images,
     path_is_inside,
     path_key,
 )
@@ -174,7 +175,7 @@ def deck_tools(bridge: DeckBridge, *, sleep: Callable[[float], None] = time.slee
                 summary = "The files stay where they are. They are only skipped in totals, nights, and targets."
                 if reason:
                     summary = f"{reason} {summary}"
-                details.append("You can include them again from the Library tree (right-click > Include in Statistics).")
+                details.append("You can count them again from the deck's ••• menu (Count Excluded Images Again).")
             else:
                 title = f"Count {count} in Observation Deck statistics again"
                 summary = "These images go back into totals, nights, and targets."
@@ -218,8 +219,8 @@ def deck_tools(bridge: DeckBridge, *, sleep: Callable[[float], None] = time.slee
                 "groups record the same exposure (same DATE-OBS, exposure, filter, camera, and size) but differ in "
                 "bytes, for example the same sub saved twice in another format. Each group lists a suggested file to "
                 "keep (the one nearest the top of the folder tree) and the copies. Leave out 'folder' to check the "
-                "Observation Deck library. Files are never changed; to stop copies inflating the deck, offer "
-                "exclude_from_observation_deck."
+                "Observation Deck library. Files are never changed. The deck already counts each exposure once when "
+                "its images carry an exact time; offer exclude_from_observation_deck only for copies without one."
             ),
             access=ToolAccess.READ,
             run=find_duplicates,
@@ -292,12 +293,20 @@ def deck_summary(library: ObservationDeckLibrary, *, max_targets: int = 30, max_
     stats = build_deck_stats(library.counted(), scope_label="All targets")
     kinds = Counter(KIND_LABELS[image.kind] for image in library.images)
     excluded = library.excluded_images
+    count = count_deck_images(library.counted())
     summary: dict[str, object] = {
         "master_folders": [str(root) for root in library.root_paths],
         "images": len(library.images),
         "unreadable": library.unreadable_files,
         "by_type": dict(kinds.most_common()),
         "counted_subframes": stats.subframe_count,
+        "not_counted": {
+            "copies_of_a_counted_exposure": len(count.copies),
+            "jpeg_png_tiff_pictures": len(count.pictures),
+            "processed_images_and_stacks": len(count.processed),
+            "calibration_frames": len(count.calibration),
+            "no_exposure_time_or_date": len(count.incomplete),
+        },
         "total_exposure_hours": round(stats.total_exposure_hours, 2),
         "nights": stats.night_count,
         "first_night": stats.first_date.isoformat() if stats.first_date else None,
@@ -354,6 +363,6 @@ def duplicate_summary(
         notes.append(f"{len(report.unreadable)} file(s) could not be read and were not compared.")
     if not report.groups:
         notes.append("No duplicates were found.")
-    notes.append("Frames at different processing stages, such as a raw light and its calibrated version, are not counted as copies.")
+    notes.append("Frames at different processing stages, such as a raw light and its calibrated version, are not reported as copies.")
     result["notes"] = notes
     return result

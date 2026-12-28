@@ -7,11 +7,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from PySide6.QtCore import QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QEnterEvent, QImage, QPainter, QPixmap
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
+from photometry_app.core.deck_summary import DeckSummary, save_deck_summary
 from photometry_app.app_metadata import APP_WINDOW_TITLE_NAME, APP_VERSION
 from photometry_app.core.models import AppMode
 from photometry_app.core.settings import AppSettings
@@ -113,11 +114,13 @@ class ModeLauncherWidgetTest(unittest.TestCase):
         launcher.show()
         self._app.processEvents()
         bar = launcher.activity
-        self.assertEqual(bar.width(), launcher._content_column.width())
+        self.assertEqual(launcher._status_row.width(), launcher._content_column.width())
+        self.assertLess(bar.geometry().right(), launcher.deck_activity.geometry().left())
         launcher.resize(900, 650)
         self._app.processEvents()
         self.assertEqual(launcher.width(), 900)
-        self.assertEqual(bar.width(), launcher._content_column.width())
+        self.assertEqual(launcher._status_row.width(), launcher._content_column.width())
+        self.assertLess(bar.geometry().right(), launcher.deck_activity.geometry().left())
         self.assertTrue(bar.heading.isVisible())
         self.assertTrue(bar.open_network.isVisible())
         self.assertIn("Sign in", bar.open_network.text())
@@ -136,6 +139,81 @@ class ModeLauncherWidgetTest(unittest.TestCase):
         launcher.view_run_requested.connect(lambda: requests.append("worker"))
         bar.open_network.click()
         self.assertEqual(requests, ["network"])
+
+    def _with_summary(self, summary, *, library: bool = True) -> ModeLauncherWidget:
+        temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(temp.cleanup)
+        deck = Path(temp.name) / "deck.json"
+        environment = patch.dict(os.environ, {"CITIZEN_PHOTOMETRY_OBSERVATION_DECK_PATH": str(deck)})
+        environment.start()
+        self.addCleanup(environment.stop)
+        if library:
+            deck.write_text("{}", encoding="utf-8")
+        if summary is not None:
+            save_deck_summary(summary)
+        launcher = ModeLauncherWidget()
+        self.addCleanup(launcher.close)
+        launcher.resize(1440, 960)
+        launcher.show()
+        self._app.processEvents()
+        return launcher
+
+    def test_top_bar_order_puts_the_deck_after_the_research_network(self) -> None:
+        launcher = self._with_summary(None, library=False)
+        bar = launcher.navigation
+        ordered = sorted((bar.home, bar.research, bar.deck, bar.assistant, bar.tutorials), key=lambda button: button.x())
+        self.assertEqual([button.text() for button in ordered], ["Home", "Research Network", "Observation Deck", "AI Assistant", "Tutorials"])
+        self.assertLess(launcher.activity.x(), launcher.deck_activity.x())
+
+    def test_deck_strip_shows_the_archive_and_opens_the_right_page(self) -> None:
+        launcher = self._with_summary(DeckSummary(191.2 * 3600, 10, 2))
+        opened = []
+        launcher.deck_requested.connect(opened.append)
+        strip = launcher.deck_activity
+        self.assertEqual(strip.detail.text(), "191.2 h on 10 objects")
+        self.assertEqual(strip.review.text(), "2 to review")
+        self.assertEqual(launcher.navigation.deck._count, 2)
+        for button in (strip.open_deck, strip.review, launcher.navigation.deck):
+            button.click()
+        self.assertEqual(opened, ["overview", "briefing", "overview"])
+
+    def test_deck_strip_invites_a_first_folder(self) -> None:
+        for summary in (None, DeckSummary()):
+            with self.subTest(summary=summary):
+                launcher = self._with_summary(summary, library=False)
+                opened = []
+                launcher.deck_requested.connect(opened.append)
+                self.assertIn("Add a folder", launcher.deck_activity.detail.text())
+                self.assertFalse(launcher.deck_activity.review.isVisible())
+                self.assertEqual(launcher.navigation.deck._count, 0)
+                launcher.deck_activity.open_deck.click()
+                self.assertEqual(opened, ["add"])
+
+    def test_an_older_library_without_a_summary_can_be_opened(self) -> None:
+        launcher = self._with_summary(None)
+        opened = []
+        launcher.deck_requested.connect(opened.append)
+        launcher.deck_activity.open_deck.click()
+        self.assertEqual(opened, ["overview"])
+
+    def test_top_bar_and_strips_fit_at_every_width(self) -> None:
+        launcher = self._with_summary(DeckSummary(1234 * 3600, 118, 120))
+        bar = launcher.navigation
+        for width in (2560, 1920, 1440, 1300, 1200, 1100, 1024, 960, 900, 820, 760, 700, 640, 560, 480):
+            launcher.resize(width, 900)
+            self._app.processEvents()
+            with self.subTest(width=width):
+                shown = [w for w in (bar.logo, bar.title, bar.home, bar.research, bar.deck, bar.assistant, bar.tutorials, bar.settings) if w.isVisible()]
+                for left, right in zip(shown, shown[1:]):
+                    self.assertLessEqual(left.geometry().right(), right.geometry().left() + 1)
+                self.assertLessEqual(shown[-1].geometry().right(), bar.width())
+                for button in shown[2:] if bar.logo.isVisible() else shown:
+                    if hasattr(button, "minimumSizeHint") and getattr(button, "text", None) and button.text():
+                        self.assertGreaterEqual(button.width(), button.minimumSizeHint().width() - 1, button.text())
+                strip = launcher.deck_activity
+                if strip.isVisible():
+                    self.assertLessEqual(strip.open_deck.geometry().right(), strip.width())
+                    self.assertGreaterEqual(strip.heading.width(), strip.heading.sizeHint().width() - 1)
 
     def test_launcher_places_section_headings_with_their_cards(self) -> None:
         launcher = ModeLauncherWidget()
@@ -310,7 +388,10 @@ class ModeLauncherWidgetTest(unittest.TestCase):
                 break
             time.sleep(.01)
         self.assertTrue(all(not c._master.isNull() for c in cards))
-        QTest.mouseMove(launcher.navigation.home)
+        # A card can be off the desktop or under another window. Exercise its
+        # actual enter/leave handlers without taking over the user's pointer.
+        for card in cards:
+            QApplication.sendEvent(card, QEvent(QEvent.Type.Leave))
         QTest.qWait(200)  # Let the resize refinement timer settle before comparing pixels.
         for card in cards:
             with self.subTest(mode=card.entry.mode):
@@ -321,11 +402,13 @@ class ModeLauncherWidgetTest(unittest.TestCase):
                 footer = card._footer_rect().toAlignedRect()
                 before = card.grab(footer).toImage()
                 poster = card._ensure_cover().toImage()
-                QTest.mouseMove(card, card.rect().center())
+                center = QPointF(card.rect().center())
+                QApplication.sendEvent(card, QEnterEvent(
+                    center, card.mapTo(launcher, center), card.mapToGlobal(center)))
                 QTest.qWait(100)
                 self.assertNotEqual(card.grab(footer).toImage(), before)
                 self.assertEqual(card._ensure_cover().toImage(), poster)
-        QTest.mouseMove(launcher.navigation.home)
+                QApplication.sendEvent(card, QEvent(QEvent.Type.Leave))
         QTest.qWait(250)
         self.assertTrue(all(c._hover_progress == 0 for c in cards))
         launcher.hide()

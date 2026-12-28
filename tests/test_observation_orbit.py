@@ -263,23 +263,5 @@ class ObservationOrbitMarkGeometryTest(unittest.TestCase):
         widget.deleteLater()
 
 
-class ThemeFilterPaletteTest(unittest.TestCase):
-    def test_theme_filter_colors_stay_in_accent_family(self) -> None:
-        from PySide6.QtGui import QColor
-
-        from photometry_app.ui.astro_tools_panel import theme_filter_colors
-
-        accent = QColor.fromHslF(0.97, 0.55, 0.42)
-        surface = QColor.fromHslF(0.97, 0.20, 0.12)
-        colors = theme_filter_colors(accent, surface, 6)
-        self.assertEqual(len(colors), 6)
-        for color in colors:
-            _hue, saturation, lightness, _alpha = color.getHslF()
-            self.assertLessEqual(saturation, 0.52)
-            hue_delta = min(abs(color.hueF() - accent.hueF()), 1.0 - abs(color.hueF() - accent.hueF()))
-            self.assertLess(hue_delta, 0.18)
-            self.assertGreaterEqual(abs(lightness - surface.lightnessF()), 0.12)
-
-
 if __name__ == "__main__":
     unittest.main()

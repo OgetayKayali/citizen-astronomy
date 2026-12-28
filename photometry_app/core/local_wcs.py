@@ -252,6 +252,7 @@ def recover_wcs_racing_available_solvers(
     local_solver: Callable[..., PlateSolveResult] | None = None,
     astrometry_client_cls: type[AstrometryNetClient] | None = None,
     astrometry_client_factory: Callable[[str], object] | None = None,
+    catalog_service: CatalogService | None = None,
 ) -> PlateSolveResult:
     """Run local Gaia matching and astrometry.net together; first success wins."""
 
@@ -278,12 +279,17 @@ def recover_wcs_racing_available_solvers(
             progress_callback(text)
 
     def run_local_solver() -> PlateSolveResult:
+        kwargs: dict[str, object] = {
+            "progress_callback": emit,
+            "cancel_event": cancel_event,
+        }
+        if catalog_service is not None:
+            kwargs["catalog_service"] = catalog_service
         return _call_solver_with_supported_kwargs(
             local_solve,
             source_path,
             cache_dir,
-            progress_callback=emit,
-            cancel_event=cancel_event,
+            **kwargs,
         )
 
     def run_astrometry_solver() -> PlateSolveResult:

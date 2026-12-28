@@ -28,6 +28,8 @@ class WcsSolveCancelled(RuntimeError):
 _ASTROMETRY_REQUEST_MAX_ATTEMPTS = 3
 _ASTROMETRY_REQUEST_RETRY_DELAYS_SECONDS = (1.0, 2.0)
 _DIRECT_ASTROMETRY_UPLOAD_SUFFIXES = {".fit", ".fits", ".jpg", ".jpeg", ".png"}
+_MIN_VALID_WCS_PIXEL_SCALE_ARCSEC = 0.005
+_MAX_VALID_WCS_PIXEL_SCALE_ARCSEC = 600.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,9 +65,46 @@ def validate_wcs(header: Header, source_path: Path | None = None) -> tuple[bool,
         return False, reasons
 
     try:
+        crval1 = float(normalized_header["CRVAL1"])
+        crval2 = float(normalized_header["CRVAL2"])
+        crpix1 = float(normalized_header["CRPIX1"])
+        crpix2 = float(normalized_header["CRPIX2"])
+    except (TypeError, ValueError):
+        reasons.append("CRVAL/CRPIX WCS keywords are not numeric.")
+        return False, reasons
+
+    if not all(np.isfinite(value) for value in (crval1, crval2, crpix1, crpix2)) or not (-90.0 <= crval2 <= 90.0):
+        reasons.append("CRVAL/CRPIX WCS keywords contain invalid or out-of-range values.")
+        return False, reasons
+
+    if not _has_wcs_scale_transform(normalized_header):
+        reasons.append(
+            "Missing WCS scale/transform keywords (CD, PC, or CDELT); header only contains projection/center metadata."
+        )
+        return False, reasons
+
+    try:
         wcs = celestial_wcs(normalized_header)
         if wcs.pixel_n_dim < 2 or wcs.world_n_dim < 2:
             reasons.append("WCS is not two-dimensional.")
+            return False, reasons
+        scales_deg = np.asarray(proj_plane_pixel_scales(wcs), dtype=float)
+        if scales_deg.size < 2 or not np.all(np.isfinite(scales_deg)) or np.any(scales_deg <= 0):
+            reasons.append("WCS pixel scale is non-finite or degenerate.")
+            return False, reasons
+        matrix = np.asarray(wcs.pixel_scale_matrix, dtype=float)
+        determinant = float(matrix[0, 0] * matrix[1, 1] - matrix[0, 1] * matrix[1, 0])
+        if not np.isfinite(determinant) or abs(determinant) <= 1.0e-18:
+            reasons.append("WCS linear transform matrix is singular or degenerate.")
+            return False, reasons
+        scales_arcsec = scales_deg * 3600.0
+        min_scale_arcsec = float(np.min(scales_arcsec))
+        max_scale_arcsec = float(np.max(scales_arcsec))
+        if min_scale_arcsec < _MIN_VALID_WCS_PIXEL_SCALE_ARCSEC or max_scale_arcsec > _MAX_VALID_WCS_PIXEL_SCALE_ARCSEC:
+            reasons.append(
+                f"WCS pixel scale ({float(np.mean(scales_arcsec)):.3f} arcsec/px) "
+                "is outside plausible astronomical image bounds."
+            )
             return False, reasons
     except Exception as exc:
         reasons.append(f"Astropy could not parse WCS: {exc}")
@@ -81,12 +120,14 @@ def validate_wcs(header: Header, source_path: Path | None = None) -> tuple[bool,
 
 
 def extract_solved_field(header: Header, width: int | None, height: int | None, wcs_path: Path) -> SolvedField | None:
-    if width is None or height is None:
+    if width is None or height is None or width <= 0 or height <= 0:
         return None
 
     wcs = celestial_wcs(header)
     center = wcs.pixel_to_world(width / 2, height / 2)
     radius = _estimate_radius_deg(wcs, width, height)
+    if not (np.isfinite(center.ra.deg) and np.isfinite(center.dec.deg) and np.isfinite(radius) and radius > 0):
+        return None
     return SolvedField(
         center_ra_deg=float(center.ra.deg),
         center_dec_deg=float(center.dec.deg),
@@ -450,6 +491,22 @@ def scale_wcs_pixel_grid(
         return wcs
 
     scaled = wcs.deepcopy()
+    if (scaled.pixel_n_dim == 2 and not scaled.has_distortion
+            and (scaled.wcs.has_cd() or scaled.wcs.has_pc())):
+        # FITS reference pixels are one-based. The app scales zero-based x,y
+        # positions, so convert origins before applying the two scale factors.
+        factors = np.array([scale_x, scale_y])
+        scaled.wcs.crpix = (scaled.wcs.crpix - 1.0) * factors + 1.0
+        # Pixel axes are the columns even when the sky axes are rotated.
+        if scaled.wcs.has_cd():
+            scaled.wcs.cd = scaled.wcs.cd / factors
+        else:
+            scaled.wcs.pc = scaled.wcs.get_pc() / factors
+        scaled.pixel_shape = (target_width, target_height)
+        scaled.wcs.set()
+        return scaled
+
+    # Preserve existing behavior for other representations and distorted grids.
     scaled.wcs.crpix[0] = float(scaled.wcs.crpix[0]) * scale_x
     scaled.wcs.crpix[1] = float(scaled.wcs.crpix[1]) * scale_y
     if scaled.wcs.has_cd():
@@ -482,6 +539,13 @@ def _normalize_celestial_wcs_header(header: Header) -> Header:
     if "CUNIT2" not in normalized:
         normalized["CUNIT2"] = "deg"
     return normalized
+
+
+def _has_wcs_scale_transform(header: Header) -> bool:
+    has_cd_matrix = any(keyword in header for keyword in ("CD1_1", "CD1_2", "CD2_1", "CD2_2"))
+    has_pc_matrix = any(keyword in header for keyword in ("PC1_1", "PC1_2", "PC2_1", "PC2_2"))
+    has_cdelt_scale = "CDELT1" in header and "CDELT2" in header
+    return has_cd_matrix or has_pc_matrix or has_cdelt_scale
 
 
 def _has_minimum_astrometric_solution(header: Header) -> bool:

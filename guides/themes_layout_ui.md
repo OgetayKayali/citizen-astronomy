@@ -14,7 +14,7 @@ On **Home**, choose a card from one of three groups. Each card includes a short 
 - **Explore & Process** — Sky Atlas, Sky Explorer, HR Diagram, Distance Map, Deep Stack
 - **Interactive Simulations** — Black Hole, Galaxy Merger, Cluster Flow, Binary Light Lab, Aurora & Magnetosphere Lab
 
-Each card opens that mode’s workspace. **Observation Deck** is available from the mode menu but is not shown as a launcher card.
+Each card opens that mode’s workspace. **Observation Deck** has its own place in the top bar and a strip above the cards.
 
 ### Home and top bar
 
@@ -22,6 +22,7 @@ Choose **Mode** → **Choose Mode...** to return to Home from a workspace. On na
 
 - **Home** shows the mode cards. The activity bar above them stays visible as you scroll, even when signed out.
 - [Research Network](research_network.md) opens the beta. Register or sign in, set limits in **Worker**, then use **Campaigns** to join a search.
+- [Observation Deck](observation_deck.md) opens a map of everything you have imaged. Its strip above the cards shows your totals and how many findings or new images are waiting for a look.
 - [AI Assistant](ai_assistant.md) opens a chat beside the current page. Use **Open AI Settings** to choose your provider and model and enter a key if required.
 - **Tutorials** opens the illustrated lessons and example datasets in your browser.
 - **Settings** opens CAst preferences.

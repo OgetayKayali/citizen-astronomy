@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 
 from photometry_app.core.research_gpu import GpuCapability, cached_gpu_capability
 from photometry_app.ui.launcher_navigation import launcher_content_width
-from photometry_app.ui.research_art import CampaignArt
+from photometry_app.ui.research_art import CampaignArt, campaign_groups, campaign_family
 from photometry_app.ui.research_community import (
     _button, _label, _scroll, clear_rows, Community, campaign_card, campaign_headings, compatible,
     personal_summary, ResearchColumns, ROW_WIDTH, WIDE_STYLE, WIDE_WIDTH,
@@ -201,11 +201,13 @@ class _CampaignList(QWidget):
         self.grid.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.columns = 1
         self.full_rows = False
+        self.grouped = False
         self.header = None
 
     def set_cards(self, cards):
         clear_rows(self.grid)
-        self.full_rows = any(card.property("summary") for card in cards)
+        self.grouped = any(card.objectName() == "campaignGroup" for card in cards)
+        self.full_rows = not self.grouped and any(card.property("summary") for card in cards)
         self.header = campaign_headings() if self.full_rows else None
         if self.header:
             self.grid.addWidget(self.header, 0, 0)
@@ -213,7 +215,7 @@ class _CampaignList(QWidget):
         self._arrange(cards)
 
     def _arrange(self, cards):
-        self.columns = 2 if not self.full_rows and self.width() >= _TWO_COLUMN_WIDTH and len(cards) > 1 else 1
+        self.columns = 2 if not self.grouped and not self.full_rows and self.width() >= _TWO_COLUMN_WIDTH and len(cards) > 1 else 1
         self.grid.setColumnStretch(0, 1)
         self.grid.setColumnStretch(1, int(self.columns == 2))
         for index, card in enumerate(cards):
@@ -224,7 +226,7 @@ class _CampaignList(QWidget):
         super().resizeEvent(event)
         if self.header:
             self.header.setVisible(self.width() >= ROW_WIDTH + 38)
-        wide = not self.full_rows and event.size().width() >= _TWO_COLUMN_WIDTH and self.grid.count() > 1
+        wide = not self.grouped and not self.full_rows and event.size().width() >= _TWO_COLUMN_WIDTH and self.grid.count() > 1
         if wide != (self.columns == 2):
             # Reflow the existing widgets, retaining focus and expanded details.
             cards = [self.grid.takeAt(0).widget() for _ in range(self.grid.count())]
@@ -495,6 +497,7 @@ class ResearchNetworkPanel(QDialog):
         instructions.addWidget(self.policy_hint)
         layout.addLayout(instructions)
         self.results = _CampaignList()
+        self._expanded_families = set()
         self.list_area = _scroll(self.results)
         layout.addWidget(self.list_area, 1)
         self.dock = SessionDock(self.worker, self.show_worker)
@@ -1392,11 +1395,18 @@ class ResearchNetworkPanel(QDialog):
         if item.get("analysis"):
             label = {"provisional": "Waiting for another volunteer to check the same images",
                      "reproduced": "Two volunteers found matching results",
-                     "disputed": "The two results differ and need review",
+                     "disputed": "The results differ and need review",
                      "single": "One computer completed this search",
                      "held": "Some checks need a closer look", "queued": "Waiting for the server to check this report",
                      "failed": "The server could not finish checking this report"}.get(item["analysis"], "Waiting")
-            layout.addWidget(_label(label, "joined" if item["analysis"] == "reproduced" else "subtle"))
+            stage = item.get("review_stage")
+            label = {
+                "third_check": "The first two results differed. A third independent check was requested.",
+                "three_returned": "Three reports are in. The differences need further investigation.",
+                "outside_pair": "The other two reports matched. Your result differed.",
+            }.get(stage, label)
+            matched = item["analysis"] == "reproduced" and stage != "outside_pair"
+            layout.addWidget(_label(label, "joined" if matched else "subtle"))
         card.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         return card
 
@@ -1413,6 +1423,31 @@ class ResearchNetworkPanel(QDialog):
                              detail=detail, gpu=self._gpu.available,
                              gpu_note=self._gpu.summary if self._gpu.available else self._gpu.reason)
 
+    def _family_card(self, name, surveys, expanded):
+        card = QFrame()
+        card.setObjectName("campaignGroup")
+        box = QHBoxLayout(card)
+        art = CampaignArt(surveys[0])
+        art.setFixedSize(94, 64)
+        box.addWidget(art)
+        details = QVBoxLayout()
+        details.addWidget(_label(name, "campaignTitle"))
+        count = sum(s["state"] == "open" for s in surveys)
+        joined = sum(s["joined"] for s in surveys)
+        details.addWidget(_label(f"{len(surveys)} surveys  ·  {count} open  ·  {joined} joined"
+                                 if len(surveys) > 1 else surveys[0]["title"]))
+        box.addLayout(details, 1)
+        def toggle():
+            if expanded:
+                self._expanded_families.discard(name)
+            else:
+                self._expanded_families.add(name)
+            self._render()
+        button = _button("Hide surveys  −" if expanded else "View surveys  +", toggle, "link")
+        button.setAccessibleName(button.text() + " for " + name)
+        box.addWidget(button)
+        return card
+
     def _render(self) -> None:
         if self.overview is not None:
             self.overview.sync_catalog(self._campaigns, self._snapshot.get("totals") or {})
@@ -1420,15 +1455,25 @@ class ResearchNetworkPanel(QDialog):
         cards = []
         self.campaign_hint.setVisible(not self.run.active)
         self.policy_hint.setVisible(not self.run.active)
-        count = sum(c["joined"] for c in self._campaigns)
+        count = len(campaign_groups(c for c in self._campaigns if c["joined"]))
         self.joined_only.setText(f"Joined ({count})")
         query = self.search.text().strip().casefold()
+        matching = []
         for campaign in self._campaigns:
-            if (self.joined_only.isChecked() and not campaign["joined"]) or query not in campaign["title"].casefold():
+            family = campaign_family(campaign) or ""
+            if (self.joined_only.isChecked() and not campaign["joined"]) or (
+                    query not in campaign["title"].casefold() and query not in family.casefold()):
                 continue
             if self.compatible_only.isChecked() and not compatible(campaign, gpu=self._gpu.available):
                 continue
-            cards.append(self._card(campaign))
+            matching.append(campaign)
+        for name, surveys in campaign_groups(matching).items():
+            if campaign_family(surveys[0]) and not query and len(self._campaigns) > 1:
+                expanded = name in self._expanded_families
+                cards.append(self._family_card(name, surveys, expanded))
+                if not expanded:
+                    continue
+            cards.extend(self._card(survey) for survey in surveys)
         if not cards and self._loaded:
             if query or self.compatible_only.isChecked():
                 empty = "No matching campaigns. Try a different name or filter."

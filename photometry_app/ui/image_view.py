@@ -1439,6 +1439,16 @@ class AnnotatedImageView(QWidget):
 
 
 
+    def shift_view(self, dx: float, dy: float) -> None:
+        """Move the view by image pixels without interrupting a drag."""
+        offset = QPointF(float(dx), float(dy))
+        # Keep the unclamped center so a loop over offset frames returns exactly to its start.
+        self._view_center = (self._view_center if self._view_center is not None else self._default_view_center()) + offset
+        if self._pan_center_start is not None:
+            self._pan_center_start = self._pan_center_start + offset
+        self.update()
+        self.viewportChanged.emit()
+
     def capture_view_image(self) -> QImage:
 
         width = max(1, self.width())
@@ -2986,7 +2996,8 @@ class AnnotatedImageView(QWidget):
 
             return
 
-        if self._info_panel_rect().contains(event.position()):
+        # A pan that started on the image continues across the info panel.
+        if self._pan_anchor is None and self._info_panel_rect().contains(event.position()):
 
             self._set_hover_image_point(None)
 
@@ -3028,7 +3039,7 @@ class AnnotatedImageView(QWidget):
 
             return
 
-        if self._pan_anchor is None or self._pan_center_start is None or image_point is None:
+        if self._pan_anchor is None or self._pan_center_start is None:
 
             return
 
@@ -4271,6 +4282,11 @@ class AnnotatedImageView(QWidget):
     def _overlay_label_edge_distance(self, overlay: ImageOverlay, angle_degrees: float) -> float:
 
         major_radius = max(0.0, float(overlay.aperture_radius))
+
+        if overlay.marker_style in {"target", "brackets"}:
+            # Square markers reach farther along the diagonal than a circle.
+            direction_x, direction_y = self._overlay_label_candidate_direction(angle_degrees)
+            return major_radius / max(abs(direction_x), abs(direction_y))
 
         if overlay.marker_style != "ellipse" or overlay.ellipse_minor_radius is None:
 

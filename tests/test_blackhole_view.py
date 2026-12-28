@@ -127,6 +127,35 @@ class BlackHoleCatalogStarsTest(unittest.TestCase):
             j, i = divmod(rest, grid)
             self.assertEqual((face_index + 1, face_index * grid + i, j), (face, column, row))
 
+    def test_prepared_stars_are_reused_until_the_catalog_changes(self) -> None:
+        import json
+        import tempfile
+        from unittest import mock
+
+        from photometry_app.core import blackhole_stars as bs
+        from photometry_app.core.sky_atlas_catalog_storage import sky_atlas_catalog_root
+
+        def catalog(count: int) -> str:
+            stars = [{"ra_deg": 3.0 * k, "dec_deg": 0.5 * k, "magnitude": 5.0, "color": "#ffeedd"} for k in range(count)]
+            return json.dumps({"objects": stars})
+
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertIsNone(bs.load_star_catalog_textures(9.5, Path(folder)))
+            root = sky_atlas_catalog_root(Path(folder))
+            root.mkdir(parents=True, exist_ok=True)
+            source = root / "hipparcos_vmag_le_9p5.json"
+            source.write_text(catalog(5), encoding="utf-8")
+            first = bs.load_star_catalog_textures(9.5, Path(folder))
+            with mock.patch.object(bs, "_read_catalog", side_effect=AssertionError("read again")):
+                again = bs.load_star_catalog_textures(9.5, Path(folder))
+            for name, value in vars(first).items():
+                np.testing.assert_array_equal(value, getattr(again, name))
+            source.write_text(catalog(8), encoding="utf-8")
+            self.assertEqual(bs.load_star_catalog_textures(9.5, Path(folder)).star_count, 8)
+            (root / bs.PREPARED_NAME).write_bytes(b"damaged")
+            self.assertEqual(bs.load_star_catalog_textures(9.5, Path(folder)).star_count, 8)
+            self.assertEqual([p.name for p in root.glob("*.part")], [])
+
     def test_every_nearby_direction_lists_the_star_brightest_first(self) -> None:
         count = 400
         ra = self.rng.uniform(0.0, 360.0, count)
@@ -334,6 +363,217 @@ class BlackHoleLookTest(unittest.TestCase):
             self.shown(**before)
             self.assertEqual(self.engine.get("fastActive"), 1)
 
+    CAMERA = ("distance", "inclination", "yaw", "fov", "pan", "tilt", "roll")
+
+    def play(self, seconds: float, step: float = 0.05, **inputs: float) -> list[tuple[float, ...]]:
+        """Run the view at a fixed frame time; the camera after each frame."""
+
+        given = _Input()
+        for name, value in inputs.items():
+            setattr(given, name, value)
+        path = []
+        for _ in range(round(seconds / step)):
+            self.assertTrue(self.engine.frame(given, step, self.WIDTH, self.HEIGHT, 0), self.engine.last_error())
+            path.append(tuple(self.engine.get(name) for name in self.CAMERA))
+        return path
+
+    def wait_for_gas(self) -> None:
+        self.shown()  # Until a frame is drawn, the gas of the scene before counts.
+        deadline = time.monotonic() + 60
+        while not self.engine.state().flowReady and time.monotonic() < deadline:
+            self.shown()
+        self.assertTrue(self.engine.state().flowReady)
+
+    def enter(self) -> tuple[float, ...]:
+        """Start the entrance into the opening shot with the gas ready; returns that shot."""
+
+        self.render()
+        self.engine.reset_scene()
+        self.wait_for_gas()
+        target = tuple(self.engine.get(name) for name in self.CAMERA)
+        self.engine.set("entrance", 1)
+        return target
+
+    def test_entrance_lights_the_disk_and_lands_on_the_opening_shot(self) -> None:
+        target = self.enter()
+        self.assertGreater(self.engine.get("distance"), 3 * target[0])
+        self.assertEqual(self.shown().max(), 0)  # Starts in the dark.
+        self.play(3)
+        before = self.shown()
+        path = self.play(14)
+        self.assertGreater(self.shown().mean(), 1.5 * before.mean())  # The disk has lit.
+        self.assertEqual((self.engine.get("entrance"), self.engine.get("entranceLight")), (1, 0))
+        for index, name in enumerate(self.CAMERA):
+            if name != "yaw":
+                self.assertAlmostEqual(path[-1][index], target[index], places=4, msg=name)
+        distances = [pose[0] for pose in path]
+        self.assertEqual(distances, sorted(distances, reverse=True))
+        # Landed, it drifts slowly around the hole, but not while paused.
+        self.assertAlmostEqual(self.play(2)[-1][2] - path[-1][2], 1.2, places=2)
+        self.engine.set("play", 0)
+        paused = self.play(1)
+        self.assertEqual(paused[0], paused[-1])
+
+    def test_scene_after_the_entrance_is_the_one_without_it(self) -> None:
+        still = dict(play=0, cameraSmoothing=0)  # The gas stays at its first moment.
+        self.enter()
+        self.engine.reset_scene()
+        self.wait_for_gas()
+        plain = {fast: self.shown(2, fastPaths=fast, **still) for fast in (1, 0)}
+        for fast in (1, 0):
+            with self.subTest(fast=fast):
+                self.enter()
+                self.shown(fastPaths=fast, **still)
+                self.play(17, step=0.1)
+                self.assertEqual(self.engine.get("entranceLight"), 0)
+                np.testing.assert_array_equal(self.shown(2, yaw=0), plain[fast])
+
+    def test_camera_input_takes_over_without_a_jump(self) -> None:
+        takes = (dict(mouse=1, dragLeft=1, mouseDx=1.0), dict(mouse=1, wheel=0.1), dict(keyboard=1, keyW=1))
+        for take in takes:
+            with self.subTest(take=take):
+                self.enter()
+                path = self.play(6)
+                step = abs(path[-1][0] - path[-2][0])
+                taken = self.play(0.05, **take)[-1]
+                self.assertEqual(self.engine.get("entrance"), 0)
+                self.assertEqual(self.engine.get("entranceLight"), 1)  # The disk goes on burning.
+                self.assertLess(abs(taken[0] - path[-1][0]), 8 * step + 2)
+                self.play(10)
+                self.assertEqual(self.engine.get("entranceLight"), 0)
+                settled = self.play(1)
+                self.assertEqual(settled[0], settled[-1])
+        self.enter()
+        self.play(1)
+        self.engine.set("exposure", 1.2)  # Other settings leave the flight alone.
+        self.assertEqual(self.engine.get("entrance"), 1)
+        self.engine.set("distance", 50)
+        self.assertEqual((self.engine.get("entrance"), self.engine.get("distance")), (0, 50))
+
+    def test_original_renderer_shows_no_disk_before_it_lights(self) -> None:
+        still = dict(play=0, cameraSmoothing=0, fastPaths=0, background=1, bloom=0, streak=0, scale=1)
+        self.enter()
+        self.shown(**still)
+        self.play(1.9)  # Bright enough to see, not yet lit.
+        waiting = self.shown()
+        pose = {name: self.engine.get(name) for name in self.CAMERA}
+        self.engine.reset_scene()
+        without = self.shown(2, disk=0, **still, **pose)
+        self.assertGreater(waiting.max(), 30)
+        self.assertGreater(np.corrcoef(waiting.ravel(), without.ravel())[0, 1], 0.97)
+
+    def test_held_entrance_waits_in_the_dark(self) -> None:
+        self.enter()
+        self.engine.set("entranceHold", 1)
+        path = self.play(3)
+        self.assertEqual(path[0], path[-1])
+        self.assertEqual(self.shown().max(), 0)
+        self.engine.set("entranceHold", 0)
+        self.play(3)
+        self.assertGreater(self.shown().max(), 50)
+        self.engine.set("entrance", 1)
+        self.engine.set("entranceHold", 1)
+        self.play(0.05, mouse=1, wheel=1)  # Nobody is left in the dark.
+        self.assertEqual(self.engine.get("entranceHold"), 0)
+
+    def test_reset_skips_the_entrance(self) -> None:
+        target = self.enter()
+        self.play(1)
+        self.play(0.05, keyboard=1, pressR=1)
+        self.assertEqual((self.engine.get("entrance"), self.engine.get("entranceLight")), (0, 0))
+        self.assertEqual(tuple(self.engine.get(name) for name in self.CAMERA), target)
+
+    def artistic(self, **settings: float) -> None:
+        """The Artistic version's opening scene, held still; back to Scientific after the test."""
+
+        self.engine.set("artistic", 1)
+        self.addCleanup(self.engine.set, "artistic", 0)
+        self.engine.reset_scene()
+        self.shown(play=0, cameraSmoothing=0, scale=1, stars=0, skyBrightness=0, **settings)
+
+    def test_artistic_version_needs_no_gas_and_matches_in_both_renderers(self) -> None:
+        views = (dict(), dict(inclination=30), dict(distance=20, fov=55), dict(metric=0), dict(yaw=130, inclination=95))
+        for view in views:
+            with self.subTest(view=view):
+                self.artistic(**view)
+                state = self.engine.state()
+                self.assertEqual((state.flowReady, state.preparing), (1, 0))
+                original = self.shown(fastPaths=0)
+                moving = self.shown(fastPaths=1)
+                resting = self.shown(2)
+                self.assertEqual(self.engine.get("fastActive"), 1)
+                self.assertGreater(original.max(), 150)
+                for frame in (moving, resting):
+                    # The original renderer filters the fibers less, so it shows more of them.
+                    self.assertLess(np.abs(frame - original).mean(), 2.5)
+                    # No tile may lose a crossing of the thin layer.
+                    self.assertLess(((frame < 12) & (original > 60)).sum(), 12)
+
+    def test_artistic_disk_can_leave_a_dark_gap_around_the_ring(self) -> None:
+        self.artistic(film=0, artInner=9.26, haze=0, inclination=20, distance=70, pan=0, roll=0, bloom=0, streak=0)
+        frame = self.shown(2)
+        pixel = math.tan(math.radians(18)) / (self.HEIGHT / 2) * 70  # rg, near the middle and without lensing
+        rows = frame[:, self.WIDTH // 2 - 2 : self.WIDTH // 2 + 2].mean(axis=1)
+        distance = np.abs(np.arange(self.HEIGHT) + 0.5 - self.HEIGHT / 2) * pixel
+        self.assertLess(rows[distance < 4].max(), 5)  # The shadow
+        self.assertLess(rows[(distance > 7) & (distance < 8.5)].mean(), 12)  # The gap
+        self.assertGreater(rows[(distance > 11) & (distance < 14)].mean(), 90)  # The disk
+
+    def test_artistic_disk_moves_and_its_controls_work(self) -> None:
+        self.artistic(bloom=0, streak=0)
+        first = self.shown(2)
+        self.engine.set("play", 1)
+        self.play(3)
+        self.engine.set("play", 0)
+        self.assertGreater(np.abs(self.shown(2) - first).mean(), 0.5)
+        plain = self.shown(2, artFibers=0)
+        self.assertGreater(self.fineness(self.shown(2, artFibers=2)), 1.1 * self.fineness(plain))
+        self.assertGreater(self.shown(2, artHeat=1.2).mean(), self.shown(2, artHeat=0.6).mean())
+        self.assertNotEqual(self.shown(2, artInner=6).mean(), self.shown(2, artInner=12).mean())
+
+    def test_artistic_fibers_sharpen_from_above_and_close(self) -> None:
+        self.artistic(film=0)  # Without grain and overexposure, which would hide it.
+        # The opening view is sharpened too, but too finely to measure at this size.
+        self.assertGreater(np.abs(self.shown(2, artSharpness=1) - self.shown(2, artSharpness=0)).mean(), 0.2)
+        for view in (dict(inclination=62, distance=42), dict(inclination=84.5, distance=14, fov=60)):
+            with self.subTest(view=view):
+                soft = self.shown(2, artSharpness=0, bloom=0, streak=0, **view)
+                sharp = self.shown(2, artSharpness=1)
+                self.assertGreater(self.fineness(sharp), 1.15 * self.fineness(soft))
+                self.assertLess(abs(sharp.mean() / soft.mean() - 1), 0.12)
+
+    def test_film_look_blows_out_the_disk_and_fogs_the_shadow(self) -> None:
+        # At the film's published camera, where its frames were measured.
+        shot = dict(distance=74.1, inclination=86.56, fov=22.45, pan=0, roll=0, grain=0)
+        self.artistic(film=0, **shot)
+        clean = self.shown(2)
+        film = self.shown(2, film=1)
+        middle = (slice(int(self.HEIGHT * 0.42), int(self.HEIGHT * 0.47)), slice(int(self.WIDTH * 0.48), int(self.WIDTH * 0.52)))
+        corner = (slice(0, 20), slice(0, 20))
+        self.assertLess(clean[middle].mean(), 40)
+        self.assertTrue(60 < film[middle].mean() < 150, film[middle].mean())  # Haze
+        self.assertGreater((film > 220).mean(), 2 * (clean > 220).mean())  # Overexposed
+        self.assertLess(film[corner].mean(), 35)  # The sky stays dark
+        fogless = self.shown(2, haze=0)
+        self.assertLess(fogless[middle].mean(), film[middle].mean())
+
+    def test_each_version_keeps_its_own_scene(self) -> None:
+        self.render(distance=33, exposure=1.7)
+        self.engine.set("artistic", 1)
+        self.addCleanup(self.engine.set, "artistic", 0)
+        self.engine.reset_scene()
+        self.assertNotEqual(self.engine.get("distance"), 33)
+        self.assertEqual(self.engine.get("particles"), 0)
+        self.engine.set("distance", 61)
+        self.engine.set("scale", 0.5)
+        self.engine.set("artistic", 0)
+        self.assertEqual((self.engine.get("distance"), round(self.engine.get("exposure"), 3)), (33, 1.7))
+        self.assertEqual(self.engine.get("scale"), 0.5)  # How it is drawn belongs to both.
+        self.engine.set("artistic", 1)
+        self.assertEqual(self.engine.get("distance"), 61)
+        self.engine.reset_scene()
+        self.assertEqual(self.engine.get("artistic"), 1)
+
     def test_opening_shot_is_close_tilted_and_starry(self) -> None:
         self.engine.reset_scene()
         self.assertLess(self.engine.get("distance"), 40)
@@ -392,6 +632,8 @@ class BlackHoleFullScreenTest(unittest.TestCase):
         from photometry_app.ui import blackhole_view as bv
 
         self.app = QApplication.instance() or QApplication([])
+        self.settings = mock.Mock()
+        self.settings.value.side_effect = lambda name, default, *kind: default
         hidden = Qt.WidgetAttribute.WA_DontShowOnScreen
 
         def show_unseen(window) -> None:
@@ -401,6 +643,7 @@ class BlackHoleFullScreenTest(unittest.TestCase):
         for target, name, value in (
             (bv._FullScreenWindow, "showFullScreen", show_unseen),
             (bv, "_FullScreenHint", mock.Mock()),
+            (bv, "_settings", lambda: self.settings),
             (bv.BlackHolePanel, "_ensure_viewport", lambda panel: None),
         ):
             patcher = mock.patch.object(target, name, value)
@@ -437,6 +680,66 @@ class BlackHoleFullScreenTest(unittest.TestCase):
         self.panel.toggle_full_screen()
         self.assert_back_in_window()
         self.assertTrue(self.panel._scroll.isVisible())
+
+    def test_entrance_choice_is_remembered(self) -> None:
+        self.settings.value.assert_any_call("entranceOnOpen", True, bool)
+        self.assertTrue(self.panel._entrance_on_open.isChecked())
+        self.panel._entrance_on_open.click()
+        self.settings.setValue.assert_called_once_with("entranceOnOpen", False)
+
+    def test_entrance_waits_for_the_star_catalog_but_not_forever(self) -> None:
+        from unittest import mock
+
+        engine = mock.Mock()
+        self.panel._catalog_state = "loading"
+        self.panel._release_entrance(engine)
+        engine.set.assert_not_called()
+        self.panel._entrance_held_since -= self.panel.ENTRANCE_WAIT_SECONDS + 1
+        self.panel._release_entrance(engine)
+        engine.set.assert_called_once_with("entranceHold", 0)
+        engine.reset_mock()
+        self.panel._entrance_held_since = 0.0
+        self.panel._catalog_state = "missing"
+        self.panel._release_entrance(engine)
+        engine.set.assert_called_once_with("entranceHold", 0)
+
+    def test_film_shots_set_every_part_of_the_camera(self) -> None:
+        from photometry_app.ui.blackhole_view import FILM_SHOTS
+
+        names = {"distance", "inclination", "yaw", "fov", "pan", "tilt", "roll"}
+        for title, shot in FILM_SHOTS:
+            self.assertEqual(set(shot), names, title)
+        from unittest import mock
+
+        engine = self.panel._viewport.engine = mock.Mock(alive=True)
+        self.panel._film_shot.combo.setCurrentIndex(1)
+        self.assertEqual({call.args for call in engine.set.call_args_list}, set(FILM_SHOTS[0][1].items()))
+
+    def test_picture_is_shown_beside_the_view_at_the_same_size(self) -> None:
+        from PySide6.QtGui import QPixmap
+
+        self.window.resize(1400, 900)
+        self.app.processEvents()
+        picture = QPixmap(1600, 900)
+        self.panel.compare_with(picture)
+        self.app.processEvents()
+        pane, host = self.panel._picture, self.panel._view_host
+        self.assertTrue(pane.isVisible())
+        self.assertLessEqual(abs(pane.width() - host.width()), 1)
+        view = host.height() - 2 * host.layout().contentsMargins().top()
+        self.assertAlmostEqual(host.width() / view, 1600 / 900, delta=0.02)
+        self.assertEqual(self.panel._compare_button.text(), "Close picture")
+        self.panel.compare_with(QPixmap())
+        self.assertFalse(pane.isVisible())
+        self.assertEqual(host.layout().contentsMargins().top(), 0)
+
+    def test_version_choice_is_remembered(self) -> None:
+        combo = self.panel._combos["artistic"].combo
+        self.assertEqual([combo.itemText(k) for k in range(2)], ["Scientific", "Artistic"])
+        combo.setCurrentIndex(1)
+        self.settings.setValue.assert_called_with("version", "artistic")
+        combo.setCurrentIndex(0)
+        self.settings.setValue.assert_called_with("version", "scientific")
 
     def test_controls_hidden_before_full_screen_stay_hidden(self) -> None:
         self.panel._toggle_controls()

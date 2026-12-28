@@ -12,11 +12,15 @@ set(VENDOR ${CMAKE_CURRENT_SOURCE_DIR}/vendor)
 add_library(cast_cluster_flow SHARED
     cast_cluster_flow.cpp
     ${VENDOR}/src/cosmic/flow.cpp
-    ${VENDOR}/src/cosmic/cosmology.cpp
-    ${VENDOR}/src/cosmic/recording.cpp
+    cast/cosmology.cpp
+    cast/recording.cpp
+    cast/dark_matter.cpp
     ${VENDOR}/apps/viewer/gl_loader.cpp
     ${VENDOR}/apps/viewer/frame_export.cpp)
+# cast/ holds CAst's versions of the lab's cosmology.cpp and recording files. It comes first,
+# so that its cosmic/recording.hpp is the one the lab's code includes.
 target_include_directories(cast_cluster_flow PRIVATE
+    cast
     ${VENDOR}/src
     ${VENDOR}/apps/cosmic
     ${VENDOR}/apps/viewer

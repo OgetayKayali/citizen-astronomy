@@ -108,18 +108,78 @@ function Invoke-ProcessExpectFailure {
     }
 }
 
+function Get-PackageFileHashes([string]$Path) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $files = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    $archive = [IO.Compression.ZipFile]::OpenRead([IO.Path]::GetFullPath($Path))
+    try {
+        foreach ($entry in $archive.Entries) {
+            if ($entry.FullName.EndsWith('/')) { continue }
+            $stream = $entry.Open()
+            try {
+                # Dictionary.Add also rejects repeated paths.
+                $files.Add($entry.FullName, (Get-FileHash -Algorithm SHA256 -InputStream $stream).Hash)
+            } finally {
+                $stream.Dispose()
+            }
+        }
+    } finally {
+        $archive.Dispose()
+    }
+    if ($files.Count -eq 0) { throw "Empty package: $Path" }
+    return $files
+}
+
+function Assert-MatchingPackageFiles([string]$Original, [string]$Rebuilt) {
+    # Native Velopack may reorder entries and recompress originally stored files.
+    $expected = Get-PackageFileHashes $Original
+    $actual = Get-PackageFileHashes $Rebuilt
+    if ($expected.Count -ne $actual.Count) { throw "Package entry counts differ." }
+    foreach ($key in $expected.Keys) {
+        if (!$actual.ContainsKey($key) -or $actual[$key] -ne $expected[$key]) {
+            throw "Reconstructed package differs at $key."
+        }
+    }
+}
+
 function Invoke-AboutSmoke {
     param(
         [Parameter(Mandatory = $true)][string]$Executable,
         [Parameter(Mandatory = $true)][string]$ExpectedVersion
     )
 
-    $output = @(& $Executable "--about-dialog-smoke" 2>&1)
-    if ($LASTEXITCODE -ne 0) {
-        throw "About smoke failed with exit code $LASTEXITCODE.`n$($output -join [Environment]::NewLine)"
+    # The Velopack launcher can prefix stdout with timestamped diagnostics.
+    $installed = Join-Path (Split-Path -Parent $Executable) ("current\" + [IO.Path]::GetFileName($Executable))
+    if ($Executable -eq $managedExe -and (Test-Path -LiteralPath $installed -PathType Leaf)) {
+        $Executable = $installed
+    }
+    # Windowed PyInstaller executables can leave PowerShell's LASTEXITCODE unset.
+    $info = [Diagnostics.ProcessStartInfo]::new($Executable, "--about-dialog-smoke")
+    $info.WorkingDirectory = Split-Path -Parent $Executable
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $child = [Diagnostics.Process]::Start($info)
+    try {
+        $stdout = $child.StandardOutput.ReadToEndAsync()
+        $stderr = $child.StandardError.ReadToEndAsync()
+        if (!$child.WaitForExit(90000)) {
+            $child.Kill()
+            throw "Timed out waiting for About smoke."
+        }
+        $output = $stdout.GetAwaiter().GetResult()
+        if ($child.ExitCode -ne 0) {
+            throw "About smoke failed with exit code $($child.ExitCode). $($stderr.GetAwaiter().GetResult())"
+        }
+    } finally {
+        $child.Dispose()
     }
     try {
-        $result = ($output -join [Environment]::NewLine) | ConvertFrom-Json
+        $json = ($output -join [Environment]::NewLine)
+        $start = $json.IndexOf('{')
+        $end = $json.LastIndexOf('}')
+        $result = $json.Substring($start, $end - $start + 1) | ConvertFrom-Json -ErrorAction Stop
     } catch {
         throw "About smoke did not return valid JSON.`n$($output -join [Environment]::NewLine)"
     }
@@ -271,8 +331,9 @@ try {
     }
     $expectedHash = (Get-FileHash -LiteralPath $NextFullPackage -Algorithm SHA256).Hash
     $reconstructedHash = (Get-FileHash -LiteralPath $reconstructedPackage -Algorithm SHA256).Hash
-    if (-not $expectedHash.Equals($reconstructedHash, [StringComparison]::OrdinalIgnoreCase)) {
-        throw "The delta-reconstructed package does not match the published full package."
+    $identicalContainer = $expectedHash.Equals($reconstructedHash, [StringComparison]::OrdinalIgnoreCase)
+    if (-not $identicalContainer) {
+        Assert-MatchingPackageFiles $NextFullPackage $reconstructedPackage
     }
 
     Invoke-ProcessChecked -Path $updateExe -Arguments @(
@@ -302,8 +363,12 @@ try {
     if ($null -eq $uninstallRegistration) {
         throw "The Velopack per-user uninstall registration is missing."
     }
-    if ([string]$uninstallRegistration.DisplayVersion -ne $NextVersion) {
-        throw "Uninstall DisplayVersion '$($uninstallRegistration.DisplayVersion)' does not match '$NextVersion'."
+    # Velopack 1.2.0 writes major.minor.patch. About above verifies the exact beta.
+    $registryVersion = ($NextVersion -split '[-+]', 2)[0]
+    if ([string]$uninstallRegistration.DisplayVersion -ne $registryVersion -or
+        $uninstallRegistration.InstallLocation.TrimEnd('\') -ne $velopackRoot.TrimEnd('\') -or
+        $uninstallRegistration.UninstallString -notlike "*$updateExe*--uninstall*") {
+        throw "Unexpected uninstall path, command or version for $NextVersion."
     }
 
     $result = [ordered]@{
@@ -319,7 +384,8 @@ try {
         legacy_process_closed             = $true
         bootstrap_migration_succeeded     = $true
         delta_reconstructed               = $true
-        delta_matches_full_sha256          = $true
+        delta_matches_full_sha256          = $identicalContainer
+        delta_matches_full_files_sha256    = $true
         corrupt_delta_rejected             = $true
         working_version_preserved_on_error = $true
         delta_applied                      = $true

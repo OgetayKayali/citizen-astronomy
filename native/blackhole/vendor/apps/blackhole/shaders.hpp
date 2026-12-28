@@ -111,8 +111,15 @@ vec3 panoramaLod(vec2 p,float lod) {
 }
 // Filtered along the pixel's own footprint on the sky, so lensed regions stay sharp
 // across the direction they are stretched in.
+uniform float skySoftness; // Texels; above 1 smooths the star grain that lensing would draw into scratches.
 vec3 panoramaGrad(vec2 p,vec2 dx,vec2 dy) {
     dx.x-=round(dx.x);dy.x-=round(dy.x); // The seam at the panorama's edge.
+    if(skySoftness>1.0) {
+        vec2 size=vec2(1,.5)*skyWidth;
+        float lod=log2(max(max(length(dx*size),length(dy*size)),skySoftness));
+        float soft=skyDetail>0.0?textureLod(skyDetailTexture,p,lod+log2(skyDetailWidth/skyWidth)).r:.5;
+        return finishPanorama(textureLod(milkyWayTexture,p,lod).rgb,soft);
+    }
     float detail=skyDetail>0.0?textureGrad(skyDetailTexture,p,dx,dy).r:.5;
     return finishPanorama(textureGrad(milkyWayTexture,p,dx,dy).rgb,detail);
 }
@@ -234,7 +241,10 @@ float cinematicGain(float r) {
 // Shrink the gas layer as well as its surface brightness near the outer edge.
 // A small numerical floor keeps integration well-conditioned; density and light
 // vanish exactly at the boundary, so it cannot form a visible vertical wall.
+uniform int artistic; // CAst: the painted disk, see art_shaders.hpp.
+float roundTrip=1.0; // Keep this much of light that went around the hole; fades the thinnest images.
 float diskHeightTaper(float r) {
+    if(artistic!=0) return 1.0;
     return max(.04,sqrt(outerEnvelope(r,innerRadius,outerRadius)));
 }
 // CAst: flaring glints, like Iridium satellite flares. Each particle is about
@@ -511,7 +521,9 @@ bool marginSlope(vec2 pixel,out float margin,out vec2 slope) {
 // thinner, so one sample per pixel breaks it into dots. Pixels within ringReach
 // of the exact critical curve average samples spread across the ring instead,
 // more of them the closer they are, because these rays are slow to trace.
-uniform float ringReach,ringSamples;
+uniform float ringReach,ringSamples,ringLeast;
+// The painted disk is drawn up to its second image; the third, 20 times thinner again,
+// would only be dots inside the ring, so light fades out toward the critical curve.
 )GLSL";
 // Covers only the tiles the ring crosses; the rest collapse to nothing.
 inline const std::string ringVertex = "#version 330 core\nout vec2 uv;\nvec4 color;\n" + ringCode + R"GLSL(
@@ -537,19 +549,22 @@ void main() {
 )GLSL";
 inline const std::string ringFragment = fragmentHeader + ringCode + R"GLSL(
 flat in float ringIndex;
+float side=1.0;
 bool nearPhotonRing(vec2 pixel,out vec2 across,out float offset) {
     float margin;
     if(!marginSlope(pixel,margin,across)) return false;
     float slope=length(across);
-    across/=max(slope,1e-12);offset=abs(margin)/max(slope,1e-12);
+    across/=max(slope,1e-12);offset=abs(margin)/max(slope,1e-12);side=margin<0.0?-1.0:1.0;
     return slope>0.0 && offset<ringReach;
 }
 void main() {
     vec2 p=uv*resolution,across;float offset;
     if(!nearPhotonRing(p,across,offset)) discard;
-    float count=max(ceil(ringSamples/max(offset,1.0)),float(samples));
+    float count=max(ceil(ringSamples/max(offset,1.0)),max(ringLeast,float(samples)));
     if(ringIndex>=count) discard;
     float n=(ringIndex+.5)/count-.5,t=fract(ringIndex*.618034+.5)-.5;
+    roundTrip=artistic!=0?smoothstep(.09,.27,abs(offset+n*side)/ringReach):1.0;
+    artPixel=vec2(-2);
     vec3 light=traceRay(p+n*across+t*vec2(-across.y,across.x));
     color=vec4(light,shadowMask(light))/count;
 }
@@ -764,7 +779,19 @@ void main() {
 inline constexpr char postFragment[] = R"GLSL(#version 330 core
 in vec2 uv; out vec4 color;
 uniform sampler2D scene,bloomTexture,streakTexture;
-uniform float exposure,bloom,streak;
+uniform float exposure,bloom,streak,haze,warmGlow,vignette;
+// CAst: the film look: a lens that scatters light widely, film's soft shoulder and grain.
+uniform sampler2D wideTexture,fogTexture; // The wide part of bloomTexture, and its widest.
+// Cubic B-spline: these are a few dozen pixels across the whole frame.
+vec4 smoothly(sampler2D image,vec2 p) {
+    vec2 size=vec2(textureSize(image,0)),at=p*size-.5,f=fract(at);at-=f;
+    vec2 a=(1.0-f)*(1.0-f)*(1.0-f)/6.0,b=(4.0-6.0*f*f+3.0*f*f*f)/6.0,d=f*f*f/6.0,c=1.0-a-b-d;
+    vec2 s0=a+b,s1=c+d,t0=(at-.5+b/s0)/size,t1=(at+1.5+d/s1)/size;
+    return s0.y*(s0.x*texture(image,t0)+s1.x*texture(image,vec2(t1.x,t0.y)))
+        +s1.y*(s0.x*texture(image,vec2(t0.x,t1.y))+s1.x*texture(image,t1));
+}
+uniform float goldLight,gold; // Close to the disk the film's light turns golden.
+uniform float film,lensGlow,lensHaze,lensFog,grain,grainSeed;
 uniform int diagnostic;
 // CAst: filmic curve on the brightest channel, keeping hue. The shoulder reaches
 // white at 24 instead of clipping near 4, so the inner disk keeps its detail.
@@ -790,8 +817,28 @@ void main() {
         // Hold the glow back over the shadow. The blurred mask has no hard edge
         // and covers the sliver of sky inside the disk too.
         float shield=smoothstep(.04,.30,wide.a);
-        v=(v+glow*(1.0-.94*shield))*exposure;
-        v=pow(clamp(toneMap(v),0.0,1.0),vec3(1.0/2.2));
+        glow*=mix(vec3(1),vec3(1.10,.88,.64),warmGlow);
+        // Close to the light the glare keeps its color; far from it, it is cool and pale.
+        vec4 fog=smoothly(fogTexture,uv);vec3 far=smoothly(wideTexture,uv).rgb;far/=1.0+2.5*exposure*max(far.r,far.g);vec3 close=max(wide.rgb-far,vec3(0));
+        float lit=smoothstep(.004,.05,far.r);
+        vec3 lens=lensGlow*close*vec3(1.0,.98,.86)+lensHaze*far*mix(mix(vec3(.60,1.65,2.2),vec3(.95,1.10,1.04),lit),mix(vec3(.55,.55,.95),vec3(.45,.36,.30),lit),gold);
+        lens+=close*vec3(.50,.29,.13)*gold;
+        // Fog in the shadow, never brighter than a dull grey.
+        // The far rim and the pillar stay white-hot; the gas underneath is dimmer.
+        v*=mix(vec3(1),goldLight*(.55+.9*smoothstep(1.2,4.5,v.r))*vec3(1.0,.69,.215),gold);
+        vec3 murk=lensFog*haze*fog.a*fog.rgb*vec3(.60,1.24,1.66)*exposure;
+        lens+=.115*(1.0-exp(-murk/.115))/exposure;
+        glow=mix(glow,lens+streak*texture(streakTexture,uv).rgb*vec3(1.0,.72,.50),film);
+        v=(v+glow*(1.0-(1.0-haze)*shield))*exposure;
+        vec2 corner=uv*2.0-1.0;v*=1.0-vignette*dot(corner,corner)*.5;
+        // Each channel saturates by itself, so rose light burns out to white.
+        // The print's black is a faint teal.
+        vec3 stock=1.0-exp(-v*1.15-vec3(.0004,.0012,.0019)*(1.0-.8*gold));
+        v=pow(clamp(mix(toneMap(v),stock,film),0.0,1.0),vec3(1.0/2.2));
+        // Print film: whites stay a little warm.
+        v*=mix(vec3(1),vec3(.992,.950,.895),film*v.r*v.r);
+        float speck=hash(gl_FragCoord.xy+vec2(grainSeed*37.0,grainSeed*91.0))+hash(gl_FragCoord.yx+vec2(grainSeed*53.0,17.0))-1.0;
+        v+=film*grain*speck*(.35+.65*(1.0-abs(2.0*v-1.0)));
         // Triangular dither of one 8-bit step hides banding; black stays black.
         float noise=hash(gl_FragCoord.xy)+hash(gl_FragCoord.xy+vec2(71.3,19.7))-1.0;
         v+=noise/255.0*smoothstep(vec3(0),vec3(3.0/255.0),v);

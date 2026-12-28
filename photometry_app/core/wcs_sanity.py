@@ -319,10 +319,22 @@ def evaluate_wcs_sanity(
         ),
     )
 
-    pixel_scales = proj_plane_pixel_scales(wcs) * 3600.0
-    mean_scale = float(np.mean(pixel_scales))
-    if not np.isfinite(mean_scale) or mean_scale <= 0:
-        mean_scale = 1.0
+    pixel_scales = np.asarray(proj_plane_pixel_scales(wcs) * 3600.0, dtype=float)
+    mean_scale = float(np.mean(pixel_scales)) if pixel_scales.size else float("nan")
+    if (
+        pixel_scales.size < 2
+        or not np.all(np.isfinite(pixel_scales))
+        or np.any(pixel_scales <= 0)
+        or not np.isfinite(mean_scale)
+        or mean_scale < 0.005
+        or mean_scale > 600.0
+    ):
+        reason = (
+            f"WCS sanity check failed; embedded WCS pixel scale ({mean_scale:.3f}\"/px) "
+            "is non-finite or outside plausible bounds."
+        )
+        _emit(progress_callback, reason)
+        return WcsSanityCheckResult(passed=False, status="invalid", reasons=[reason])
     center_x = width / 2.0
     center_y = height / 2.0
 
@@ -350,6 +362,20 @@ def evaluate_wcs_sanity(
     if not probe_samples:
         if keyword_result is not None and not keyword_result.passed:
             return keyword_result
+        max_probe_radius_px = _WCS_SANITY_PROBE_MAX_RADIUS_DEG * 3600.0 / max(mean_scale, 1.0e-9)
+        usable_detections = [
+            source
+            for source in detected_sources
+            if x_min <= source.x <= x_max and y_min <= source.y <= y_max
+        ]
+        if max_probe_radius_px < 5.0 and len(usable_detections) >= _MIN_DETECTION_SAMPLE:
+            reason = (
+                f"WCS sanity check failed; embedded WCS maps a {_WCS_SANITY_PROBE_MAX_RADIUS_DEG:.2f} deg "
+                f"probe to only {max_probe_radius_px:.2f} px ({mean_scale:.2f}\"/px) despite "
+                f"{len(usable_detections)} detected stars in the frame."
+            )
+            _emit(progress_callback, reason)
+            return WcsSanityCheckResult(passed=False, status="invalid", reasons=[reason])
         reason = (
             "WCS sanity check skipped; the adaptive probe could not find enough "
             "unsaturated, measurable image stars."

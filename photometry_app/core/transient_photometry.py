@@ -114,7 +114,7 @@ def detect_peaks(
     saturation = _positive(header, "SATURATE") or _positive(header, "CELL.SATURATION") or math.inf
     unit = str(header.get("BUNIT", "")).lower().replace(" ", "")
     count_rate = unit.endswith(("/s", "/sec", "s-1", "s**-1", "/second"))
-    gain = None if count_rate else _positive(header, "GAIN")
+    gain = None if count_rate else (_positive(header, "EGAIN") or _positive(header, "GAIN"))
     sigma = max(.65, fwhm / 2.355)
     image -= sky
     filtered = gaussian_filter(image, sigma)

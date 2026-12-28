@@ -3,13 +3,15 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from enum import Enum
 import json
+import math
 import os
 from pathlib import Path
+import re
 
-from photometry_app.core.image_io import is_supported_image_path, read_header
+from photometry_app.core.image_io import is_standard_image_path, is_supported_image_path, read_header
 from photometry_app.core.observation_map import (
     ObservationMapDay,
     ObservationMapResult,
@@ -45,14 +47,6 @@ KIND_LABELS: dict[ImageKind, str] = {
     ImageKind.CALIBRATION_FRAME: "Calibration frame",
     ImageKind.OTHER: "Other image",
 }
-
-# Prefer the earliest processing stage present so WBPP/NINA trees are not double-counted.
-STAT_KIND_PRIORITY: tuple[ImageKind, ...] = (
-    ImageKind.LIGHT_SUBFRAME,
-    ImageKind.CALIBRATED_LIGHT,
-    ImageKind.REGISTERED_LIGHT,
-    ImageKind.NORMALIZED_LIGHT,
-)
 
 _LIGHT_DIR_NAMES = frozenset({"light", "lights", "sub", "subs", "subframe", "subframes", "raw", "raws"})
 _CALIBRATED_DIR_NAMES = frozenset({"calibrated", "calibrated_lights", "cfa", "debayered"})
@@ -102,6 +96,23 @@ _INTEGRATION_STEM_TOKENS = (
 )
 _NORMALIZATION_STEM_TOKENS = ("_nml", "lnml", "xnml", "lnorm", "normalized")
 _MASTER_CALIBRATION_STEM_TOKENS = ("masterdark", "masterflat", "masterbias", "master_dark", "master_flat", "master_bias")
+
+# What processing programs add to the end of a file name, and the kind of image it leaves. Only these are recognized:
+# an unknown ending, such as a note the user typed, does not make a raw image a processed one.
+_PROCESSED_ENDINGS = {
+    **dict.fromkeys(("c", "cc", "cal", "calibrated", "cosmetized", "d", "debayered"), ImageKind.CALIBRATED_LIGHT),
+    **dict.fromkeys(("r", "ra", "ca", "registered", "aligned", "drizzle"), ImageKind.REGISTERED_LIGHT),
+    **dict.fromkeys(("n", "nml", "lnorm", "normalized"), ImageKind.NORMALIZED_LIGHT),
+    **dict.fromkeys(("starless", "stars", "bxt", "nxt", "sxt", "abe", "dbe", "stretched"), ImageKind.OTHER),
+}
+# The endings that mean the same thing in any file name. The short ones could also be a filter, such as _r or _c.
+_CLEAR_ENDINGS = frozenset(ending for ending in _PROCESSED_ENDINGS if len(ending) > 2 and ending not in {"cal", "stars"}) | {"cc"}
+# A copy of an image with the same pixels: an approved copy from PixInsight, or one made by the file manager.
+_COPY_ENDING = re.compile(r"(?:_a(?:_\d{1,2})?|\s*\(\d{1,3}\)|\s*[-_]?\s*copy)+$", re.IGNORECASE)
+_COPY_START = re.compile(r"^copy (?:\(\d{1,3}\) )?of ", re.IGNORECASE)
+_CAPTURE_TIME = re.compile(r"(?<!\d)(?:19|20)\d{2}-?[01]\d-?[0-3]\d[-_T ]?[0-2]\d[-_:]?[0-5]\d[-_:]?[0-5]\d(?!\d)")
+# No camera program records one exposure this long, so the file holds the sum of many.
+_LONGEST_SINGLE_EXPOSURE = 3600.0
 
 _FILTER_ALIASES = {
     "l": "L",
@@ -183,6 +194,18 @@ class DeckImage:
     height: int | None
     has_wcs: bool
     read_error: str | None = None
+    ra_deg: float | None = None
+    dec_deg: float | None = None
+    pixel_scale_arcsec: float | None = None
+    observed_at: datetime | None = None
+    # Direction of increasing columns on a north-up, east-left chart, counterclockwise from right (west).
+    # None when the image has no plate solution, so its orientation on the sky is unknown.
+    rotation_deg: float | None = None
+    # True when increasing rows run clockwise from increasing columns on that chart.
+    rows_clockwise: bool = False
+    is_mosaic: bool = False
+    # False for images saved before the deck recorded sky positions and exposure times.
+    sky_indexed: bool = False
 
     @property
     def kind_label(self) -> str:
@@ -296,12 +319,25 @@ def is_observation_deck_image_path(path: Path) -> bool:
     return is_supported_image_path(path)
 
 
+def is_trash_folder(name: str) -> bool:
+    """Folders where a system keeps deleted files. A whole drive can be a master folder, so these turn up."""
+    return name.casefold() in {"$recycle.bin", "recycler", ".trash", ".trashes", "system volume information"} or name.startswith(".Trash-")
+
+
+def _in_trash(path: Path) -> bool:
+    return any(is_trash_folder(part) for part in path.parts[:-1])
+
+
 def iter_observation_deck_images(root_path: Path) -> list[Path]:
     resolved = root_path.expanduser().resolve()
     if not resolved.is_dir():
         return []
     return sorted(
-        (path for path in resolved.rglob("*") if path.is_file() and is_observation_deck_image_path(path)),
+        (
+            path
+            for path in resolved.rglob("*")
+            if path.is_file() and is_observation_deck_image_path(path) and not any(is_trash_folder(part) for part in path.relative_to(resolved).parts[:-1])
+        ),
         key=lambda item: str(item).casefold(),
     )
 
@@ -313,7 +349,32 @@ def target_name_for_path(path: Path, root: Path) -> str:
     return parts[0]
 
 
+def light_kind(path: Path, frame_type: str | None = None, exposure_seconds: float | None = None) -> ImageKind:
+    """Whether what looks like a light image is one raw exposure, or something made from one or more of them."""
+    captured = FILENAME_METADATA_PATTERN.search(path.stem)
+    endings = (path.stem[captured.end() :] if captured is not None else path.stem).split("_")[1:]
+    known = _PROCESSED_ENDINGS if captured is not None else _CLEAR_ENDINGS
+    kinds = [_PROCESSED_ENDINGS[ending.casefold()] for ending in endings if ending.casefold() in known]
+    if ImageKind.OTHER in kinds:
+        return ImageKind.OTHER
+    if _normalize_token(frame_type).replace(" ", "").startswith("master"):
+        return ImageKind.INTEGRATION
+    if exposure_seconds and exposure_seconds > _LONGEST_SINGLE_EXPOSURE:
+        return ImageKind.INTEGRATION
+    return kinds[-1] if kinds else ImageKind.LIGHT_SUBFRAME
+
+
 def classify_image_kind(path: Path, header: object | None = None, *, root: Path | None = None) -> ImageKind:
+    kind = _kind_from_folders(path, header, root=root)
+    if kind != ImageKind.LIGHT_SUBFRAME:
+        return kind
+    stacked = max((_header_int(header, key) or 0 for key in ("STACKCNT", "NCOMBINE")), default=0)
+    if stacked > 1:
+        return ImageKind.INTEGRATION
+    return light_kind(path, _header_text(header, "IMAGETYP"), header_exposure_seconds(header) if header is not None else None)
+
+
+def _kind_from_folders(path: Path, header: object | None, *, root: Path | None) -> ImageKind:
     dir_names = _relative_dir_names(path, root)
     stem = path.stem.casefold()
     imagetyp = _header_text(header, "IMAGETYP")
@@ -397,7 +458,7 @@ def inspect_deck_image(
             has_wcs = bool(solved)
         except Exception:
             has_wcs = False
-    return DeckImage(
+    image = DeckImage(
         path=path.expanduser().resolve(),
         root_path=root.expanduser().resolve(),
         target_name=target,
@@ -415,6 +476,114 @@ def inspect_deck_image(
         has_wcs=has_wcs,
         read_error=read_error,
     )
+    return replace(image, sky_indexed=True, **_sky_fields(path, header, width, height, exposure))
+
+
+def _sky_fields(path: Path, header: object | None, width: int | None, height: int | None, exposure: float | None) -> dict[str, object]:
+    """Where and when the image was taken, from its header alone."""
+    fields: dict[str, object] = {}
+    if header is None:
+        return fields
+    from photometry_app.core.image_io import is_raw_camera_image_path
+    from photometry_app.core.local_wcs import infer_metadata_wcs_seed
+    from photometry_app.core.osc import has_cfa
+    from photometry_app.core.scanner import exposure_times
+
+    try:
+        fields["is_mosaic"] = bool(has_cfa(header) or is_raw_camera_image_path(path))
+    except Exception:
+        pass
+    try:
+        start, _middle, _source = exposure_times(header, exposure)
+        if start is not None:
+            fields["observed_at"] = start.to_datetime(timezone=UTC)
+    except Exception:
+        pass
+    try:
+        seed = infer_metadata_wcs_seed(header, width, height, source_path=path)
+    except Exception:
+        seed = None
+    if seed is not None:
+        fields["ra_deg"] = seed.center_ra_deg % 360.0
+        fields["dec_deg"] = seed.center_dec_deg
+        fields["pixel_scale_arcsec"] = seed.mean_pixel_scale_arcsec
+    fields.update(_solved_frame_fields(path, header, width, height))
+    return fields
+
+
+def _solved_frame_fields(path: Path, header: object, width: int | None, height: int | None) -> dict[str, object]:
+    """The exact center, scale, and orientation of a plate-solved image. Empty when it is not solved."""
+    from photometry_app.core.pointing import embedded_wcs_pointing
+    from photometry_app.core.wcs import celestial_wcs
+
+    try:
+        solved = embedded_wcs_pointing(header, width, height, source_path=path)  # type: ignore[arg-type]
+        if solved is None or not solved[0] or not solved[3] or not width or not height:
+            return {}
+        scale = solved[3]
+        wcs = celestial_wcs(header)  # type: ignore[arg-type]
+        x, y = (width - 1) / 2.0, (height - 1) / 2.0
+        # One pixel to each side: a longer step would turn with the meridians near a pole.
+        sky_ra, sky_dec = wcs.pixel_to_world_values([x, x - 1, x + 1, x, x], [y, y, y, y - 1, y + 1])
+        ra, dec = float(sky_ra[0]), float(sky_dec[0])
+
+        def step(before: int, after: int) -> tuple[float, float]:
+            east = math.remainder(float(sky_ra[after]) - float(sky_ra[before]), 360.0) * math.cos(math.radians(dec))
+            return -east, float(sky_dec[after]) - float(sky_dec[before])
+
+        columns, rows = step(1, 2), step(3, 4)
+        if not all(math.isfinite(value) for value in (*columns, *rows)):
+            return {}
+        return {
+            "ra_deg": ra % 360.0,
+            "dec_deg": dec,
+            "pixel_scale_arcsec": scale,
+            "rotation_deg": math.degrees(math.atan2(columns[1], columns[0])),
+            "rows_clockwise": columns[0] * rows[1] - columns[1] * rows[0] < 0,
+        }
+    except Exception:
+        return {}
+
+
+def index_deck_images(
+    images: Sequence[DeckImage],
+    *,
+    progress_callback: Callable[[int, int, Path], None] | None = None,
+    check_cancelled: Callable[[], None] | None = None,
+) -> tuple[DeckImage, ...]:
+    """Read sky positions and times for images saved by an older CAst. Returns only the updated images."""
+    pending = [image for image in images if not image.sky_indexed]
+    updated: list[DeckImage] = []
+    for index, image in enumerate(pending, start=1):
+        if check_cancelled is not None:
+            check_cancelled()
+        if progress_callback is not None:
+            progress_callback(index, len(pending), image.path)
+        try:
+            header = read_header(image.path)
+        except Exception:
+            # A file on a disconnected drive is left to be read next time. A broken one will not get better.
+            if image.path.is_file():
+                updated.append(replace(image, sky_indexed=True))
+            continue
+        updated.append(
+            replace(image, sky_indexed=True, **_sky_fields(image.path, header, image.width, image.height, image.exposure_seconds))
+        )
+    return tuple(updated)
+
+
+def update_deck_images(library: ObservationDeckLibrary, updated: Iterable[DeckImage]) -> ObservationDeckLibrary:
+    """Replace images already in the library. Images that have since left it are ignored."""
+    by_key = {path_key(image.path): image for image in updated}
+    if not by_key:
+        return library
+    images = tuple(
+        replace(new, root_path=image.root_path, target_name=image.target_name)
+        if (new := by_key.get(path_key(image.path))) is not None
+        else image
+        for image in library.images
+    )
+    return replace(library, images=images)
 
 
 def normalize_master_roots(root_paths: Sequence[Path], *, touch_filesystem: bool = True) -> tuple[Path, ...]:
@@ -499,7 +668,7 @@ def merge_observation_deck_libraries(
         key = path_key(image.path)
         if key in seen:
             continue
-        owner = _owning_master_root(image.path, roots)
+        owner = owning_master_root(image.path, roots)
         if owner is None:
             continue
         seen.add(key)
@@ -553,7 +722,7 @@ def set_observation_deck_exclusions(
     return replace(library, excluded_keys=frozenset(keys)), len(changed)
 
 
-def _owning_master_root(path: Path, roots: Sequence[Path]) -> Path | None:
+def owning_master_root(path: Path, roots: Sequence[Path]) -> Path | None:
     owners = [root for root in roots if path_is_inside(path, root)]
     if not owners:
         return None
@@ -613,7 +782,7 @@ def load_observation_deck_library(path: Path | None = None) -> ObservationDeckLi
     images: list[DeckImage] = []
     for item in payload.get("images", []):
         image = _deck_image_from_payload(item)
-        if image is not None:
+        if image is not None and not _in_trash(image.path):
             images.append(image)
     excluded = payload.get("excluded")
     known = {path_key(image.path) for image in images}
@@ -647,6 +816,14 @@ def _deck_image_to_payload(image: DeckImage) -> dict[str, object]:
         "height": image.height,
         "has_wcs": image.has_wcs,
         "read_error": image.read_error,
+        "ra_deg": image.ra_deg,
+        "dec_deg": image.dec_deg,
+        "pixel_scale_arcsec": image.pixel_scale_arcsec,
+        "observed_at": image.observed_at.isoformat() if image.observed_at else None,
+        "rotation_deg": image.rotation_deg,
+        "rows_clockwise": image.rows_clockwise,
+        "is_mosaic": image.is_mosaic,
+        "sky_indexed": image.sky_indexed,
     }
 
 
@@ -669,16 +846,21 @@ def _deck_image_from_payload(payload: object) -> DeckImage | None:
             observation_date = date.fromisoformat(date_text)
         except ValueError:
             observation_date = None
+    exposure = _as_optional_float(payload.get("exposure_seconds"))
+    frame_type = payload.get("frame_type") if isinstance(payload.get("frame_type"), str) else None
+    if kind == ImageKind.LIGHT_SUBFRAME:
+        # Libraries saved by an older CAst took some stacks and processed images for raw ones.
+        kind = light_kind(Path(path_text), frame_type, exposure)
     return DeckImage(
         path=Path(path_text),
         root_path=Path(root_text),
         target_name=str(payload.get("target_name") or Path(root_text).name),
         kind=kind,
         filter_name=payload.get("filter_name") if isinstance(payload.get("filter_name"), str) else None,
-        exposure_seconds=_as_optional_float(payload.get("exposure_seconds")),
+        exposure_seconds=exposure,
         observation_date=observation_date,
         object_name=payload.get("object_name") if isinstance(payload.get("object_name"), str) else None,
-        frame_type=payload.get("frame_type") if isinstance(payload.get("frame_type"), str) else None,
+        frame_type=frame_type,
         instrument=payload.get("instrument") if isinstance(payload.get("instrument"), str) else None,
         telescope=payload.get("telescope") if isinstance(payload.get("telescope"), str) else None,
         binning=payload.get("binning") if isinstance(payload.get("binning"), str) else None,
@@ -686,7 +868,25 @@ def _deck_image_from_payload(payload: object) -> DeckImage | None:
         height=_as_optional_int(payload.get("height")),
         has_wcs=bool(payload.get("has_wcs")),
         read_error=payload.get("read_error") if isinstance(payload.get("read_error"), str) else None,
+        ra_deg=_as_optional_float(payload.get("ra_deg")),
+        dec_deg=_as_optional_float(payload.get("dec_deg")),
+        pixel_scale_arcsec=_as_optional_float(payload.get("pixel_scale_arcsec")),
+        observed_at=_as_optional_time(payload.get("observed_at")),
+        rotation_deg=_as_optional_float(payload.get("rotation_deg")),
+        rows_clockwise=bool(payload.get("rows_clockwise")),
+        is_mosaic=bool(payload.get("is_mosaic")),
+        sky_indexed=bool(payload.get("sky_indexed")),
     )
+
+
+def _as_optional_time(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
 def _as_optional_float(value: object) -> float | None:
@@ -707,25 +907,91 @@ def _as_optional_int(value: object) -> int | None:
         return None
 
 
-def counting_frames(images: Sequence[DeckImage]) -> tuple[DeckImage, ...]:
-    grouped: dict[tuple[str, str], list[DeckImage]] = defaultdict(list)
+@dataclass(frozen=True, slots=True)
+class DeckCount:
+    """Every image, sorted by whether it counts toward the totals and, if not, why."""
+
+    counted: tuple[DeckImage, ...]
+    copies: tuple[DeckImage, ...]
+    pictures: tuple[DeckImage, ...]
+    processed: tuple[DeckImage, ...]
+    calibration: tuple[DeckImage, ...]
+    incomplete: tuple[DeckImage, ...]
+
+
+def count_deck_images(images: Iterable[DeckImage]) -> DeckCount:
+    """Only raw images count, and each exposure counts once however many copies of it there are."""
+    raw: list[DeckImage] = []
+    pictures: list[DeckImage] = []
+    processed: list[DeckImage] = []
+    calibration: list[DeckImage] = []
+    incomplete: list[DeckImage] = []
     for image in images:
-        grouped[(path_key(image.root_path), image.target_name)].append(image)
-    selected: list[DeckImage] = []
-    for _target, group in grouped.items():
-        chosen_kind = None
-        for kind in STAT_KIND_PRIORITY:
-            if any(item.kind == kind and item.exposure_seconds for item in group):
-                chosen_kind = kind
-                break
-        if chosen_kind is None:
-            continue
-        selected.extend(
-            item
-            for item in group
-            if item.kind == chosen_kind and item.exposure_seconds and item.observation_date is not None
-        )
-    return tuple(selected)
+        if image.kind in (ImageKind.CALIBRATION_FRAME, ImageKind.MASTER_CALIBRATION):
+            calibration.append(image)
+        elif is_standard_image_path(image.path):
+            pictures.append(image)
+        elif image.kind != ImageKind.LIGHT_SUBFRAME:
+            processed.append(image)
+        elif not image.exposure_seconds or image.observation_date is None:
+            incomplete.append(image)
+        else:
+            raw.append(image)
+    counted, copies = separate_copies(raw)
+    return DeckCount(counted, copies, tuple(pictures), tuple(processed), tuple(calibration), tuple(incomplete))
+
+
+def separate_copies(images: Iterable[DeckImage]) -> tuple[tuple[DeckImage, ...], tuple[DeckImage, ...]]:
+    """One image of each exposure, the original where it is known, and the other copies. No file is opened."""
+    pool = tuple(images)
+    seen: dict[tuple[object, ...], list[DeckImage]] = defaultdict(list)
+    kept: set[int] = set()
+    for index in sorted(range(len(pool)), key=lambda index: _original_order(pool[index])):
+        image = pool[index]
+        marks = _exposure_marks(image)
+        if not any(mark[0] == "name" or _may_show_same_sky(image, other) for mark in marks for other in seen.get(mark, ())):
+            kept.add(index)
+        for mark in marks:
+            seen[mark].append(image)
+    return tuple(image for index, image in enumerate(pool) if index in kept), tuple(image for index, image in enumerate(pool) if index not in kept)
+
+
+def _original_order(image: DeckImage) -> tuple[object, ...]:
+    stem = image.path.stem
+    is_copy = _COPY_ENDING.search(stem) is not None or _COPY_START.match(stem) is not None
+    # An image without its start time was usually saved by an older CAst and is no longer on the disk.
+    return (image.read_error is not None, image.observed_at is None, is_copy, image.width is None, len(image.path.parts), path_key(image.path))
+
+
+def _may_show_same_sky(a: DeckImage, b: DeckImage) -> bool:
+    """False only when both say where they point and it is not the same field, as with two telescopes side by side."""
+    if a.ra_deg is None or b.ra_deg is None or a.dec_deg is None or b.dec_deg is None:
+        return True
+    east = math.remainder(a.ra_deg - b.ra_deg, 360.0) * math.cos(math.radians((a.dec_deg + b.dec_deg) / 2.0))
+    return math.hypot(east, a.dec_deg - b.dec_deg) <= 1.0
+
+
+def _exposure_marks(image: DeckImage) -> list[tuple[object, ...]]:
+    """What tells one exposure from another. Images of the same sky that share any of these are copies of one exposure."""
+    marks: list[tuple[object, ...]] = []
+    camera = " ".join((image.instrument or "").split()).casefold()
+    seconds = round(image.exposure_seconds or 0.0, 3)
+    moment = image.observed_at
+    # Many programs write the start time in whole seconds, and several very short exposures fit in one.
+    if moment is not None and (moment.microsecond or seconds >= 1.0):
+        marks.append(("time", moment, seconds, image.filter_name, camera))
+    stem = _COPY_START.sub("", image.path.stem)
+    captured = FILENAME_METADATA_PATTERN.search(stem)
+    if captured is not None:
+        marks.append(("name", captured.group(0).casefold()))
+    elif _CAPTURE_TIME.search(stem) is not None:
+        marks.append(("name", _COPY_ENDING.sub("", stem).casefold(), seconds, image.filter_name, camera))
+    return marks
+
+
+def counting_frames(images: Iterable[DeckImage]) -> tuple[DeckImage, ...]:
+    """The raw images that count toward statistics, each exposure once."""
+    return count_deck_images(images).counted
 
 
 def build_deck_stats(

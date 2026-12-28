@@ -8,19 +8,27 @@ Use the [illustrated Black Hole tutorial](tutorials/black-hole.html) to orbit th
 
 The rendering, the gas simulation, camera paths, and exports are the lab's own code. CAst supplies the control panel and the background: the same Milky Way texture Sky Atlas uses (ESA Gaia Sky 2020), in place of the lab's ESO panorama. It is placed with the same orientation the lab gave its panorama.
 
+### Two versions
+
+Choose **Version** at the top of the panel. CAst remembers the choice, and each version keeps its own camera and settings while CAst is open.
+
+- **Artistic** (the first time you open the mode) looks like the black hole in the film *Interstellar*. Its disk is painted, not simulated: a white-hot body that burns down through rose to golden, feathered tails, evenly bright on both sides, seen through a lens that glares and fogs the shadow. Within about 20 rg the light turns golden, as it does when the film's ship dives in. **Film shot** puts the camera where the film has it. The recipe follows the paper by the film's team and published frames of the film: James, von Tunzelmann, Franklin and Thorne, 2015, [arXiv:1502.03808](https://arxiv.org/abs/1502.03808). As you look down on the disk or move close to it, finer strands appear. Close by, the disk is also shown slightly dimmer, so its strands do not wash out. The gas starts at twice the Scientific version's **Playback rate**, so its orbit is easy to see. The bending of light is calculated exactly as in the other version.
+- **Scientific** simulates the gas, with pressure, viscosity, cooling, optional Doppler shifts and gravitational redshift.
+
 ### What you can do with this mode
 
 - **Move the camera.** Drag to orbit, right-drag to look around, middle-drag to slide sideways, and scroll to change distance. W A S D fly, Q and E move down and up, and Shift moves faster.
 - **Fill the screen.** Press F11 or double-click the view to give the whole monitor to the black hole.
 - **Choose the spacetime.** Schwarzschild, or Kerr with spin from 0 to 0.9.
-- **Watch the gas evolve.** The disk is an effective-potential fluid with pressure, viscous transport, and cooling, solved on the GPU, or on the CPU as a double-precision reference.
+- **Watch the gas evolve.** In the Scientific version, the disk is an effective-potential fluid with pressure, viscous transport, and cooling, solved on the GPU, or on the CPU as a double-precision reference.
 - **Change how the disk looks.** View emission, surface density, temperature, or flow tracers. Turn the volumetric layer on or off and set its thickness and opacity.
 - **Save the view.** **Save PNG...** writes the viewport and a text file with every scene parameter.
 - **Export a movie.** Eight camera presets, from a still view to a cinematic slingshot, as MP4 or a PNG sequence up to 4K.
 
 ### What this is not
 
-- The fluid is two-dimensional. Vertical structure is reconstructed for drawing, not evolved. It is not a GRMHD simulation.
+- The Artistic disk is artwork. Only its orbits, its light-travel delays and the bending of its light are calculated. Use the Scientific version to study how gas behaves.
+- The Scientific version's fluid is two-dimensional. Vertical structure is reconstructed for drawing, not evolved. It is not a GRMHD simulation.
 - Physical appearance includes gravitational redshift, Doppler shifts, and g⁴ brightness, but emission colors are illustrative and luminosity is not calibrated.
 - The camera does not cross the horizon. It stops 0.02 rg outside it.
 - The Milky Way is Earth's sky, not the sky around a real black hole.
@@ -40,9 +48,13 @@ Use one of these:
 
 No image folder is required.
 
-### Step 2: Wait for the gas
+### Step 2: Watch the entrance
 
-When the mode opens, a box in the middle of the view reads **Preparing fluid history...** with a percentage. The lab builds 512 gravitational time units of gas history before playback, so that light which left the disk earlier can show the disk as it was then. The sky is shown without gas until it is ready. On a recent GPU this takes a few seconds. The status line then reads **Fluid ready** and names the solver.
+The view opens with an entrance. The Milky Way fades in, ringed around the bare black hole, while the Scientific version prepares its gas. The Artistic version has nothing to prepare. The disk then ignites from its inner edge outward and the camera flies down into the opening shot, then drifts slowly around the hole. The flight takes about 14 seconds. The first time, the screen stays dark for several seconds longer while CAst prepares the star catalog.
+
+Move the camera at any time to take over: drag, scroll, fly with the keys, or change a camera setting. Other settings leave the entrance playing. Press R to skip straight to the opening shot, or Space to pause the gas and the drift. To turn the entrance off, clear **Entrance when Black Hole opens** under **Camera**. It plays once each time CAst starts, not every time you return to the mode.
+
+In the Scientific version, the wait is for 512 gravitational time units of gas history, so that light which left the disk earlier can show the disk as it was then. On a recent GPU it takes a few seconds, and the status line then reads **Fluid ready** and names the solver. If it takes longer than about eight seconds, or you change a setting that needs new gas, a box in the middle of the view reads **Preparing fluid history...** with a percentage.
 
 Changing the spin, outer radius, viscosity, stirring, fluid grid, or solver rebuilds the history in the background. If playback is faster than the gas can be prepared, the status reads **Buffering fluid / playback limited**.
 
@@ -81,6 +93,9 @@ Under **Video export**, choose a **Camera preset**, then **Resolution**, **Frame
 
 ### Top of the panel
 
+- **Version**: Artistic or Scientific, see [Two versions](#two-versions). Controls that do not apply to the chosen version are hidden.
+- **Film shot** (Artistic): *Interstellar*'s camera angles. **Wide shot** is the camera published by the film's effects team. **Past Miller's planet**, **From orbit** and **The plunge** were matched by eye and measurement to published frames, so they are close, not exact. Ships and planets are not shown. The menu returns to **Free camera** when you move.
+- **Compare with picture...**: shows a picture of your own, such as a still from the film, beside the view at the same size. It is only displayed, never copied or saved. **Close picture** ends the comparison.
 - **Spacetime**: Schwarzschild or Kerr (rotating).
 - **Spin**: dimensionless spin a*, 0 to 0.9, for a prograde disk. **Cinematic 0.6** restores the default spin and cinematic colors.
 - **Horizon / ISCO**: the horizon radius and the innermost stable circular orbit, in rg (GM/c²).
@@ -95,6 +110,7 @@ Under **Video export**, choose a **Camera preset**, then **Resolution**, **Frame
 - **Pan**, **Tilt**, **Roll**: aim independently of position. **Center aim / level** resets them.
 - **Smoothing** (seconds) and **Move speed** (rg per second).
 - **Orbit camera** with **Orbit speed** in degrees per second.
+- **Entrance when Black Hole opens** plays the opening flight. **Play entrance** plays it again, into whatever view you have now. The way the disk lights up is staged, not simulated.
 
 ### Visual effects
 
@@ -122,6 +138,16 @@ These effects apply only to cinematic emission view.
 
 ### Disk & time
 
+In the Artistic version:
+
+- **Inner edge**: where the disk begins. 4.4 rg matches the film. Farther out, a dark gap sets the thin ring of light apart.
+- **Film look**: 1 has the film's colors, overexposure, lens glare and grain. 0 is a clean, golden picture.
+- **Fibers**: contrast of the fine strands. 0 leaves smooth bands.
+- **Torn edge**: how raggedly the outer disk comes apart, and how much dust floats above and below it.
+- **Heat**: from a dim amber disk to white-hot.
+
+In the Scientific version, except **Show disk**, **Outer radius**, **Mass**, **Playback rate** and **Light-travel delays**, which both have:
+
 - **Show disk** and **Evolving fluid**. With the fluid off, the disk is the lab's procedural reference disk.
 - **Fluid solver**: Auto (prefer GPU), GPU, or CPU reference.
 - **Disk view**: Emission, Surface density, Temperature, or Flow tracers.
@@ -140,6 +166,7 @@ These effects apply only to cinematic emission view.
 - **Background**: Stars, Lensing grid, or Black.
 - **Exposure**.
 - **Bloom**: glow that spreads from the brightest gas across the frame. It is held back over the shadow so the hole stays black.
+- **Haze** (Artistic): how much the lens fogs the black shadow. 0 keeps it dark.
 - **Lens streak**: a soft horizontal streak from the hottest gas, like a cinema lens. 0 turns it off.
 - **Ray accuracy**: Preview, Standard, or Fine integration steps.
 - **Render scale**: draws the view at a fraction of the window size. **Save PNG...** uses it too; movie exports always render at full resolution.

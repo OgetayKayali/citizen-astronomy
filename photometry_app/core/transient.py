@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -8,6 +8,7 @@ import math
 
 from astropy import units as u
 from astropy.coordinates import SkyCoord
+from astropy.io.fits import Header
 from astropy.wcs import WCS
 import numpy as np
 from scipy.spatial import cKDTree
@@ -16,12 +17,18 @@ from photometry_app.core.catalogs import CatalogService, summarize_catalog_servi
 from photometry_app.core.image_io import read_header, read_header_and_shape, read_photometry_image_data
 from photometry_app.core.local_wcs import recover_wcs_racing_available_solvers
 from photometry_app.core.models import CatalogStar, FileScanResult, ObservationMetadata, SolvedField, WcsStatus
-from photometry_app.core.scanner import scan_fits_tree
+from photometry_app.core.scanner import inspect_fits_file, scan_fits_tree
 from photometry_app.core.settings import AppSettings, resolve_astrometry_timeout_seconds
 from photometry_app.core.transient_photometry import FrameProfile, detect_peaks, forced_photometry
 from photometry_app.core.transient_scene import distinct_hosts, joint_peaks
 from photometry_app.core.transient_subtraction import DifferencePeak, SubtractionResult, subtract
 from photometry_app.core.wcs import celestial_wcs, extract_solved_field, infer_astrometry_solve_hints, validate_wcs
+from photometry_app.core.wcs_sanity import (
+    EmbeddedWcsPolicy,
+    apply_embedded_wcs_policy,
+    options_from_settings,
+    resolve_embedded_wcs_with_sanity,
+)
 
 
 _TRANSIENT_ASTROMETRY_CACHE_NAME = "transient-wcs"
@@ -171,6 +178,7 @@ def search_transients_in_folder(
     covariance_fit: bool = True,
     field_calibration: bool = True,
     field_photometry: bool = True,
+    image_paths: Sequence[Path] | None = None,
     catalog_service: CatalogService | None = None,
     astrometry_client_factory: Callable[[str], object] | None = None,
     progress_callback: Callable[[str], None] | None = None,
@@ -181,6 +189,9 @@ def search_transients_in_folder(
     With covariance fitting, field_calibration uses comparison stars across
     the image. Set field_photometry=False to keep the independent stellar
     profile but use the host annulus for relative brightness.
+
+    image_paths searches exactly those images, wherever they are, instead of
+    scanning root_path. root_path then only labels the result.
     """
     if reference_frame_count and (not use_subtraction or not 2 <= reference_frame_count <= 32
                                   or int(reference_frame_count) != reference_frame_count):
@@ -199,14 +210,24 @@ def search_transients_in_folder(
     max_frame_detections = max(100, int(max_frame_detections))
     max_candidate_count = max(1, int(max_candidate_count))
 
-    _emit(progress_callback, f"Scanning {root_path} for supported image files.")
-    scan_report = scan_fits_tree(root_path, observation_timezone=settings.observation_timezone)
-    files = [file_result for summary in scan_report.object_summaries for file_result in summary.files]
+    if image_paths is None:
+        _emit(progress_callback, f"Scanning {root_path} for supported image files.")
+        scan_report = scan_fits_tree(root_path, observation_timezone=settings.observation_timezone)
+        files = [file_result for summary in scan_report.object_summaries for file_result in summary.files]
+    else:
+        _emit(progress_callback, f"Reading {len(image_paths)} selected images.")
+        files = []
+        for path in dict.fromkeys(Path(item) for item in image_paths):
+            _raise_if_cancelled(cancel_callback)
+            files.append(inspect_fits_file(path, path.parent.name, observation_timezone=settings.observation_timezone))
     files.sort(key=_file_sort_key)
     if not files:
         notes.append("No supported images were found in the selected folder.")
         return _build_result(root_path, (), 0, 0, 0, 0, 0, (), notes)
 
+    resolved_catalog_service = catalog_service or CatalogService(settings.cache_dir / "catalogs")
+    wcs_policies: dict[tuple[object, ...], EmbeddedWcsPolicy] = {}
+    wcs_policy_skip_counts: dict[tuple[object, ...], int] = {}
     frame_results: list[TransientFrameResult] = []
     for index, file_result in enumerate(files, start=1):
         _raise_if_cancelled(cancel_callback)
@@ -214,6 +235,9 @@ def search_transients_in_folder(
         frame_result = _resolve_frame_wcs(
             file_result,
             settings,
+            catalog_service=resolved_catalog_service,
+            wcs_policies=wcs_policies,
+            wcs_policy_skip_counts=wcs_policy_skip_counts,
             astrometry_client_factory=astrometry_client_factory,
             progress_callback=progress_callback,
         )
@@ -241,7 +265,6 @@ def search_transients_in_folder(
                              astrometry_solved_count, 0, 0, (), notes)
 
     _raise_if_cancelled(cancel_callback)
-    resolved_catalog_service = catalog_service or CatalogService(settings.cache_dir / "catalogs")
     sequence_field = _combined_solved_field(solved_frames)
     gaia_stars = _query_gaia_veto_stars(
         resolved_catalog_service,
@@ -415,10 +438,49 @@ def search_transients_in_folder(
     )
 
 
+def _embedded_wcs_policy_signature(
+    header: Header,
+    width: int | None,
+    height: int | None,
+) -> tuple[object, ...]:
+    creator = str(header.get("SWCREATE") or header.get("CREATOR") or header.get("ORIGIN") or "").strip().casefold()
+    instrument = str(header.get("INSTRUME") or header.get("TELESCOP") or "").strip().casefold()
+    has_cd = any(key in header for key in ("CD1_1", "CD1_2", "CD2_1", "CD2_2"))
+    has_pc = any(key in header for key in ("PC1_1", "PC1_2", "PC2_1", "PC2_2"))
+    has_cdelt = "CDELT1" in header and "CDELT2" in header
+    has_crota = "CROTA1" in header or "CROTA2" in header
+    has_ccvals = "CCVALS1" in header and "CCVALS2" in header
+    return (
+        creator,
+        instrument,
+        int(width or 0),
+        int(height or 0),
+        has_cd,
+        has_pc,
+        has_cdelt,
+        has_crota,
+        has_ccvals,
+    )
+
+
+_MAX_SPARSE_WCS_SANITY_PROBES = 3
+
+
+def _should_cache_embedded_wcs_policy(reasons: list[str]) -> bool:
+    for reason in reasons:
+        lower = str(reason).casefold()
+        if "could not find enough unsaturated, measurable image stars" in lower or "could not detect image stars" in lower:
+            return False
+    return True
+
+
 def _resolve_frame_wcs(
     file_result: FileScanResult,
     settings: AppSettings,
     *,
+    catalog_service: CatalogService | None = None,
+    wcs_policies: dict[tuple[object, ...], EmbeddedWcsPolicy] | None = None,
+    wcs_policy_skip_counts: dict[tuple[object, ...], int] | None = None,
     astrometry_client_factory: Callable[[str], object] | None,
     progress_callback: Callable[[str], None] | None,
 ) -> TransientFrameResult:
@@ -446,17 +508,73 @@ def _resolve_frame_wcs(
 
     valid, reasons = validate_wcs(header, file_result.path)
     if valid:
-        solved_field = extract_solved_field(header, width, height, file_result.path)
-        if solved_field is not None:
-            _emit(progress_callback, f"Embedded WCS is usable for {file_result.path.name}.")
-            return TransientFrameResult(
-                source_path=file_result.path,
-                metadata=file_result.metadata,
-                status=WcsStatus.SOLVED,
-                solved_field=solved_field,
-                wcs_path=file_result.path,
-                reasons=reasons,
-            )
+        sanity_options = options_from_settings(settings)
+        sanity_cache_dir = settings.cache_dir / _TRANSIENT_ASTROMETRY_CACHE_NAME / "wcs-sanity"
+        if not sanity_options.enabled:
+            solved_field = extract_solved_field(header, width, height, file_result.path)
+            if solved_field is not None:
+                _emit(progress_callback, f"Embedded WCS is usable for {file_result.path.name}.")
+                return TransientFrameResult(
+                    source_path=file_result.path,
+                    metadata=file_result.metadata,
+                    status=WcsStatus.SOLVED,
+                    solved_field=solved_field,
+                    wcs_path=solved_field.wcs_path,
+                    reasons=reasons,
+                )
+        else:
+            signature = _embedded_wcs_policy_signature(header, width, height)
+            cached_policy = wcs_policies.get(signature) if wcs_policies is not None else None
+            if cached_policy is None:
+                resolution = resolve_embedded_wcs_with_sanity(
+                    file_result.path,
+                    header,
+                    width,
+                    height,
+                    cache_dir=sanity_cache_dir,
+                    options=sanity_options,
+                    catalog_service=catalog_service,
+                    progress_callback=progress_callback,
+                )
+                should_cache = _should_cache_embedded_wcs_policy(resolution.reasons)
+                if not should_cache and wcs_policy_skip_counts is not None:
+                    skip_count = wcs_policy_skip_counts.get(signature, 0) + 1
+                    wcs_policy_skip_counts[signature] = skip_count
+                    should_cache = skip_count >= _MAX_SPARSE_WCS_SANITY_PROBES
+                if wcs_policies is not None and should_cache:
+                    if resolution.accepted and resolution.repaired:
+                        mode = "ccvals_repair"
+                    elif resolution.accepted:
+                        mode = "accept"
+                    else:
+                        mode = "resolve"
+                    wcs_policies[signature] = EmbeddedWcsPolicy(mode=mode, reasons=list(resolution.reasons))
+            else:
+                resolution = apply_embedded_wcs_policy(
+                    file_result.path,
+                    header,
+                    width,
+                    height,
+                    policy=cached_policy,
+                    cache_dir=sanity_cache_dir,
+                    max_disagreement_pixels=sanity_options.ccvals_max_disagreement_pixels,
+                )
+            reasons = list(resolution.reasons)
+            if resolution.accepted and resolution.solved_field is not None:
+                status_text = (
+                    f"Embedded WCS repaired via CCVALS for {file_result.path.name}."
+                    if resolution.repaired
+                    else f"Embedded WCS is usable for {file_result.path.name}."
+                )
+                _emit(progress_callback, status_text)
+                return TransientFrameResult(
+                    source_path=file_result.path,
+                    metadata=file_result.metadata,
+                    status=WcsStatus.SOLVED,
+                    solved_field=resolution.solved_field,
+                    wcs_path=resolution.solved_field.wcs_path,
+                    reasons=reasons,
+                )
 
     hints = infer_astrometry_solve_hints(header, width, height, file_result.path)
     recovered = recover_wcs_racing_available_solvers(
@@ -467,6 +585,7 @@ def _resolve_frame_wcs(
         timeout_seconds=resolve_astrometry_timeout_seconds(settings),
         progress_callback=progress_callback,
         astrometry_client_factory=astrometry_client_factory,
+        catalog_service=catalog_service,
     )
     solved_field = recovered.solved_field
     if solved_field is None:
@@ -574,7 +693,9 @@ def _gaia_offset_warning(sky: SkyCoord, matched: SkyCoord, indices: np.ndarray,
     if len(first) < 12:
         return None
     keep = close[first]
-    east, north = sky[keep].spherical_offsets_to(matched[keep])
+    source_coords = SkyCoord(sky[keep].icrs.ra, sky[keep].icrs.dec, frame="icrs")
+    matched_coords = SkyCoord(matched[keep].icrs.ra, matched[keep].icrs.dec, frame="icrs")
+    east, north = source_coords.spherical_offsets_to(matched_coords)
     offsets = np.column_stack((east.arcsec, north.arcsec))
     center = np.median(offsets, axis=0)
     distance = float(np.linalg.norm(center))
@@ -586,10 +707,11 @@ def _project_peaks(frame: TransientFrameResult, wcs: WCS, peaks: np.ndarray,
                    stars: list[CatalogStar]) -> list[TransientSourceDetection]:
     if not len(peaks):
         return []
-    sky = wcs.pixel_to_world(peaks[:, 0], peaks[:, 1]).icrs
-    valid = np.isfinite(sky.ra.deg) & np.isfinite(sky.dec.deg)
-    sky = sky[valid]
-    ra, dec = sky.ra.deg, sky.dec.deg
+    raw_sky = wcs.pixel_to_world(peaks[:, 0], peaks[:, 1]).icrs
+    valid = np.isfinite(raw_sky.ra.deg) & np.isfinite(raw_sky.dec.deg)
+    ra = np.asarray(raw_sky.ra.deg[valid], dtype=float)
+    dec = np.asarray(raw_sky.dec.deg[valid], dtype=float)
+    sky = SkyCoord(ra * u.deg, dec * u.deg, frame="icrs")
     catalog = _catalog_coordinates(stars)
     names: list[str | None] = [None] * len(sky)
     distances: list[float | None] = [None] * len(sky)

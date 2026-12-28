@@ -98,7 +98,8 @@ MODES: tuple[ModeInfo, ...] = (
         "no files needed (baked .cflow recordings can be opened inside the mode)",
         "The PhysicsEngine Cosmic Flow lab: a 3D gas simulation with two models, a galaxy-cluster filament network "
         "with dark halos, cooling, and outbursts, or an expanding cosmological volume with live dark matter. "
-        "Shows gas density, speed, temperature, or compression; bakes recordings to replay and exports PNG or MP4.",
+        "It opens on a cosmological volume whose dark matter web forms live, with a timeline of the universe's age a full-detail recording, and matter streams that trace the paths gas took. The Artistic version shows that dark matter, or gas in violet; "
+        "the Scientific version shows gas density, speed, temperature, or compression. Bakes recordings to replay and exports PNG or MP4.",
         "cluster_flow",
     ),
     ModeInfo(
@@ -106,7 +107,8 @@ MODES: tuple[ModeInfo, ...] = (
         "Observation Deck",
         "one or more master imaging folders added inside the mode",
         "Library dashboard of your whole imaging archive: observation history, filter usage, and targets. "
-        "Images can be excluded from its statistics without touching the files.",
+        "Images can be excluded from its statistics without touching the files. Its Overview maps every frame on the sky by object, and its Briefing compares your own images from "
+        "different nights to look for supernova candidates, and Ask passes a question to this assistant.",
         "observation_deck",
         on_launcher=False,
     ),
@@ -160,10 +162,10 @@ def mode_names_for_guide(guide_id: str) -> tuple[str, ...]:
 def program_map_text() -> str:
     lines = ["Modes (name as shown in the Mode menu; what it opens; what it does):"]
     for info in MODES:
-        where = "" if info.on_launcher else " Mode menu only, not a launcher card."
+        where = "" if info.on_launcher else " Opened from the launcher top bar or the Mode menu, not a card."
         lines.append(f"- {info.name}: opens {info.opens}. {info.summary}{where}")
     lines.append(
-        "Launcher top bar: Home (mode cards), Research Network, AI Assistant (chat sidebar), "
+        "Launcher top bar: Home (mode cards), Research Network, Observation Deck, AI Assistant (chat sidebar), "
         "Tutorials and Settings. Configure the chat provider, API key and model in Settings > AI Assistant. "
         "Guide IDs for these features: research_network, ai_assistant, themes_layout_ui."
     )
