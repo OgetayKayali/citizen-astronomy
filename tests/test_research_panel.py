@@ -540,7 +540,7 @@ class TestResearchPanel(unittest.TestCase):
             ("disputed", "three_returned", "Three reports are in"),
             ("held", "outside_pair", "Your result differed"),
             ("reproduced", None, "Two volunteers found matching results"),
-            ("disputed", None, "results differ and need review"),
+            ("disputed", None, "comparison needs further review"),
         ]:
             with self.subTest(stage=stage, state=state):
                 card = self.panel._report_card(dict(item, analysis=state, review_stage=stage))

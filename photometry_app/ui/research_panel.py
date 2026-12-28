@@ -1395,14 +1395,14 @@ class ResearchNetworkPanel(QDialog):
         if item.get("analysis"):
             label = {"provisional": "Waiting for another volunteer to check the same images",
                      "reproduced": "Two volunteers found matching results",
-                     "disputed": "The results differ and need review",
+                     "disputed": "The comparison needs further review",
                      "single": "One computer completed this search",
                      "held": "Some checks need a closer look", "queued": "Waiting for the server to check this report",
                      "failed": "The server could not finish checking this report"}.get(item["analysis"], "Waiting")
             stage = item.get("review_stage")
             label = {
-                "third_check": "The first two results differed. A third independent check was requested.",
-                "three_returned": "Three reports are in. The differences need further investigation.",
+                "third_check": "The first comparison was inconclusive. A third independent check was requested.",
+                "three_returned": "Three reports are in. The comparison needs further investigation.",
                 "outside_pair": "The other two reports matched. Your result differed.",
             }.get(stage, label)
             matched = item["analysis"] == "reproduced" and stage != "outside_pair"

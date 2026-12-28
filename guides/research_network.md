@@ -4,7 +4,7 @@ Use **Research Network** to help search telescope images for asteroids, transiti
 
 ### How independent checks work
 
-Two different members process each new batch in paired campaigns. If they disagree, CAst gives the batch priority for a third member. The network compares the three reports in pairs and reviews the differences before using a match. If the evidence is inconclusive, the batch stays under investigation.
+Two different members process each new batch in paired campaigns. If CAst cannot match the results, it gives the batch priority for a third member. The network compares the three reports in pairs and reviews the evidence before using a match. Sometimes even identical measurements are hard to match when several objects follow similar paths. In that case the batch stays under investigation.
 
 In **My research → Reports**, you can see when a third check is requested, when all three reports are in and whether your result differed from the matching pair. You keep the credits earned for a valid submission. Repeating the analysis checks the same data. Confirming a discovery can require additional observations.
 
