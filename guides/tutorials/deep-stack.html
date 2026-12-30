@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Align four exposures of NGC 7331, measure signal and noise, and watch a five-minute image become a twenty-minute stack in a GIF or MP4.">
+<title>Deep Stack | Citizen Astronomy</title>
+<link rel="stylesheet" href="tutorial.css?v=observations-3"><script defer src="tutorial.js?v=observations-3"></script></head>
+<body><a class="skip" href="#main">Skip to tutorial</a>
+<header class="masthead"><div class="wrap mast-inner">
+<a class="brand" href="https://www.ogetay.com/citizen-astronomy-cast/"><b>CAst</b><span>Citizen Astronomy</span></a>
+<a class="home-link" href="index.html">All tutorials</a>
+</div></header>
+
+<main id="main" class="wrap guide" tabindex="-1">
+<nav class="crumbs" aria-label="Breadcrumb"><a href="index.html">Tutorials</a><span>/</span><span>Deep Stack</span></nav>
+<header class="guide-head"><h1>Deep Stack</h1><div class="guide-files"><a class="download-file" href="https://www.ogetay.com/citizen-astronomy-cast/datasets/sn2025rbs-practice.zip" download>Download SN2025rbs <small>ZIP · 4.8 MB</small></a><span>Extract the SN2025rbs ZIP and open <strong>NGC 7331 practice</strong> for four five-minute exposures. You can also <a href="#result">compare the first and last frames</a> without downloading the ZIP. <a href="#files">See the file step</a>.</span></div></header>
+<div class="reader"><aside class="rail"><details class="step-menu" open><summary id="tasks">All steps in this guide</summary>
+<nav aria-label="Step index"><section class="step-group"><h3>Open the galaxy images</h3><ol><li><a href="#launcher">Enter Deep Stack</a></li><li><a href="#files">Unpack the four exposures</a></li><li><a href="#open">Start the folder picker</a></li><li><a href="#choose">Select the folder containing the images</a></li><li><a href="#reference">Read the first frame</a></li></ol></section><section class="step-group"><h3>Choose what to measure</h3><ol><li><a href="#display">Inspect the center of NGC 7331</a></li><li><a href="#crop">Try a tighter field, then reset it</a></li><li><a href="#signal">Mark the galaxy’s signal</a></li><li><a href="#background">Sample the background sky</a></li></ol></section><section class="step-group"><h3>Build the overlay</h3><ol><li><a href="#resize">Enlarge the Stack SNR chart</a></li><li><a href="#plot">Choose what the curve shows</a></li><li><a href="#values">Place two live measurements</a></li><li><a href="#text">Give the movie a title</a></li><li><a href="#circle">Try a temporary circle</a></li><li><a href="#layers">Keep only the annotations you need</a></li><li><a href="#preset">Save or load the NGC 7331 preset</a></li><li><a href="#layout">Check the whole frame</a></li></ol></section><section class="step-group"><h3>Align, export and compare</h3><ol><li><a href="#stack">Start the cumulative stack</a></li><li><a href="#align">Choose No for the practice images</a></li><li><a href="#gif">Give each exposure one second</a></li><li><a href="#mp4">Make a video instead</a></li><li><a href="#save">Export the animation</a></li><li><a href="#result">Compare five minutes with twenty</a></li></ol></section><a class="reference" href="https://github.com/OgetayKayali/citizen-astronomy/blob/master/guides/astrostack.md">Full mode reference ↗</a></nav></details></aside>
+<div class="lessons"><article class="lesson" id="launcher" aria-labelledby="title-launcher">
+
+<p class="overline">Open the galaxy images <span aria-hidden="true">/</span> Step 01</p>
+<h2 tabindex="-1" id="title-launcher">Enter Deep Stack</h2>
+<p class="before"><strong>Start here</strong> Start Citizen Astronomy (CAst). You’ll turn four five-minute exposures of NGC 7331 into a four-second movie.</p>
+<ol class="actions"><li>On the Home screen, find <strong>Explore &amp; Process</strong> and click <strong>Deep Stack</strong>. If you’re already working in another mode, choose <strong>Mode → Deep Stack</strong>.</li><li>Look for <strong>Open</strong>, <strong>Stack</strong>, <strong>Crop</strong> and <strong>Display</strong> above the workspace. Each frame of the finished movie will show the average of all the exposures added so far.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/deep-stack/launcher.webp" aria-label="Enlarge Screenshot for Enter Deep Stack">
+<img src="images/deep-stack/launcher.webp" loading="lazy" alt="Deep Stack highlighted at the right end of the Explore &amp; Process row, next to Distance Map.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p><strong>Open</strong> is available. <strong>Stack</strong> stays dim until you load a folder.</p></div>
+<nav class="next" aria-label="Continue from Enter Deep Stack"><a class="choice" href="#files">Get the practice images <span aria-hidden="true">→</span></a><a class="choice" href="#open">I have a folder ready <span aria-hidden="true">→</span></a><a class="choice" href="#result">See the finished stack <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="files" aria-labelledby="title-files">
+
+<p class="overline">Open the galaxy images <span aria-hidden="true">/</span> Step 02</p>
+<h2 tabindex="-1" id="title-files">Unpack the four exposures</h2>
+<p class="before"><strong>Start here</strong> Use <strong>Download SN2025rbs</strong> at the top of this guide. The ZIP takes its name from a supernova in the field. Here you’ll measure the galaxy’s bright center.</p>
+<ol class="actions"><li>Extract the ZIP to a folder where you can save files. Open <strong>NGC 7331 practice</strong> in your file manager.</li><li>Sort by <strong>Name</strong>. Look for two files dated <strong>20250731</strong> and two dated <strong>20251117</strong>. The <strong>300.0s</strong> in each name means five minutes of exposure.</li><li>Keep all four files together. CAst reads them in filename order, so the July pair comes first even though the November frame numbers start again at 0001.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/deep-stack/files.webp" aria-label="Enlarge Screenshot for Unpack the four exposures">
+<img src="images/deep-stack/files.webp" loading="lazy" alt="The four NGC 7331 FITS files in filename order, with July frames 0004 and 0005 followed by November frames 0001 and 0002.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>Four <strong>.fit</strong> files sit directly inside <strong>NGC 7331 practice</strong>. Together they give 20 minutes of exposure.</p></div>
+<p class="before">For your own sequence, group exposures of the same field and filter. Use images with a sky coordinate solution in every frame, or use images already registered to the same pixel grid. <a href="#align">Check how alignment works</a>.</p>
+<nav class="next" aria-label="Continue from Unpack the four exposures"><a class="choice" href="#open">Open the folder in CAst <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="open" aria-labelledby="title-open">
+
+<p class="overline">Open the galaxy images <span aria-hidden="true">/</span> Step 03</p>
+<h2 tabindex="-1" id="title-open">Start the folder picker</h2>
+<p class="before"><strong>Start here</strong> Return to Deep Stack. If you already have a layout you want to keep, <a href="#preset">save a preset</a> before opening another folder.</p>
+<ol class="actions"><li>Click <strong>Open</strong> at the upper left. You can also choose <strong>File → Open Folder</strong> or press <strong>Ctrl+Shift+O</strong>.</li><li>Navigate to the location where you extracted the ZIP.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/deep-stack/open.webp" aria-label="Enlarge Screenshot for Start the folder picker">
+<img src="images/deep-stack/open.webp" loading="lazy" alt="Open highlighted on the Deep Stack toolbar before any frames are loaded.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>CAst asks for a Deep Stack image folder. The dialog may show just folders even when the images are present.</p></div>
+<nav class="next" aria-label="Continue from Start the folder picker"><a class="choice" href="#choose">Select NGC 7331 practice <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="choose" aria-labelledby="title-choose">
+
+<p class="overline">Open the galaxy images <span aria-hidden="true">/</span> Step 04</p>
+<h2 tabindex="-1" id="title-choose">Select the folder containing the images</h2>
+<p class="before"><strong>Start here</strong> Find the extracted <strong>NGC 7331 practice</strong> folder in the picker.</p>
+<ol class="actions"><li>Select <strong>NGC 7331 practice</strong> itself. CAst reads files at this level only and skips subfolders.</li><li>Confirm with <strong>Choose</strong> or <strong>Select Folder</strong>, depending on your operating system. Wait for the first exposure to load.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/deep-stack/choose.webp" aria-label="Enlarge Screenshot for Select the folder containing the images">
+<img src="images/deep-stack/choose.webp" loading="lazy" alt="The directory field reads NGC 7331 practice beside the highlighted Choose button.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>The galaxy appears in a field of stars. If CAst reports no supported images, <a href="#files">check where the four files are</a> and open their immediate folder.</p></div>
+<nav class="next" aria-label="Continue from Select the folder containing the images"><a class="choice" href="#reference">Check the preview <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="reference" aria-labelledby="title-reference">
+
+<p class="overline">Open the galaxy images <span aria-hidden="true">/</span> Step 05</p>
+<h2 tabindex="-1" id="title-reference">Read the first frame</h2>
+<p class="before"><strong>Start here</strong> Look at the image pane and the two counters at its upper right.</p>
+<ol class="actions"><li>Check that the toolbar reports <strong>Frames: 4</strong>. This is the number of source files CAst found.</li><li>Find the bright, tilted galaxy near the middle. This first image sets the grid for alignment and the position of any crop or labels.</li><li>Read <strong>1/4</strong> and <strong>Integration 00h05m</strong> on the <strong>Stack SNR</strong> card. The single yellow dot is the first measurement of the signal-to-noise ratio (SNR). The curve grows during export.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/deep-stack/reference.webp" aria-label="Enlarge Screenshot for Read the first frame">
+<img src="images/deep-stack/reference.webp" loading="lazy" alt="First NGC 7331 exposure with Frames: 4 above the image and the initial one-point Stack SNR chart showing 1/4.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>Four images are loaded and the preview shows one five-minute exposure. If the count is wrong, <a href="#choose">check the selected folder</a>.</p></div>
+<nav class="next" aria-label="Continue from Read the first frame"><a class="choice" href="#display">Inspect the galaxy <span aria-hidden="true">→</span></a><a class="choice" href="#preset">Use the example layout <span aria-hidden="true">→</span></a><a class="choice" href="#stack">Export with the default chart <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="display" aria-labelledby="title-display">
+
+<p class="overline">Choose what to measure <span aria-hidden="true">/</span> Step 06</p>
+<h2 tabindex="-1" id="title-display">Inspect the center of NGC 7331</h2>
+<p class="before"><strong>Start here</strong> The first exposure is visible. Use the view controls to find the galaxy and a patch of sky nearby.</p>
+<ol class="actions"><li>Choose the <strong>Hand</strong> above the image. Point at the galaxy and roll the mouse wheel to zoom. Drag to pan.</li><li>Open <strong>Display</strong> and choose <strong>Auto Stretch</strong>. Look for the bright central oval and the fainter disk extending to either side.</li><li>Use <strong>Reset View</strong> to fit the full field again. If you experimented with <strong>Curves</strong> or <strong>Invert</strong>, use <strong>Reset Display</strong> and reselect <strong>Auto Stretch</strong> for this example.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/deep-stack/display.webp" aria-label="Enlarge Screenshot for Inspect the center of NGC 7331">
+<img src="images/deep-stack/display.webp" loading="lazy" alt="Display menu with Auto Stretch and Reset View highlighted beside Curves, Invert and Reset Display.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>The full star field fits in the pane. The movie uses your stretch, curves and inversion. To change which part of the field it includes, use <strong>Crop</strong>.</p></div>
+<nav class="next" aria-label="Continue from Inspect the center of NGC 7331"><a class="choice" href="#crop">Try a crop and reset it <span aria-hidden="true">→</span></a><a class="choice" href="#signal">Keep the full frame <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="crop" aria-labelledby="title-crop">
+
+<p class="overline">Choose what to measure <span aria-hidden="true">/</span> Step 07</p>
+<h2 tabindex="-1" id="title-crop">Try a tighter field, then reset it</h2>
+<p class="before"><strong>Start here</strong> This step is optional. Set the crop before positioning your labels and measuring regions.</p>
+<ol class="actions"><li>Click <strong>Crop</strong> and drag a wide rectangle around the galaxy. Leave room for some dark sky and a few bright stars.</li><li>Release to apply the crop. Compare the two views below. A crop limits the area CAst uses for alignment, measurement and export. A chart near the original edge can fall outside the new frame.</li><li>Click <strong>Reset</strong> where the <strong>Crop</strong> button was. The rest of this example uses the full 1024 × 864 image.</li></ol>
+<figure class="capture"><div class="frame-switch" role="group" aria-label="Compare screenshots" hidden><button type="button">Draw the crop</button><button type="button">After release</button></div><a class="enlarge" href="images/deep-stack/crop.webp" aria-label="Enlarge Draw the crop for Try a tighter field, then reset it">
+<img src="images/deep-stack/crop.webp" loading="lazy" alt="An amber crop rectangle surrounds the galaxy and nearby stars before the mouse button is released.">
+<span class="zoom-label">Draw the crop · Enlarge screenshot <span aria-hidden="true">↗</span></span></a><a class="enlarge" href="images/deep-stack/cropped.webp" aria-label="Enlarge After release for Try a tighter field, then reset it">
+<img src="images/deep-stack/cropped.webp" loading="lazy" alt="The smaller field fills the preview and the Crop button now reads Reset.">
+<span class="zoom-label">After release · Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>The button reads <strong>Crop</strong> again and the original field returns. On other datasets, keeping a crop can help when the exposures overlap only near the center.</p></div>
+<nav class="next" aria-label="Continue from Try a tighter field, then reset it"><a class="choice" href="#signal">Mark the galaxy core <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="signal" aria-labelledby="title-signal">
+
+<p class="overline">Choose what to measure <span aria-hidden="true">/</span> Step 08</p>
+<h2 tabindex="-1" id="title-signal">Mark the galaxy’s signal</h2>
+<p class="before"><strong>Start here</strong> Fit the full field, then look for the pair of <strong>S</strong> and <strong>B</strong> buttons above the image.</p>
+<ol class="actions"><li>Click <strong>S</strong> on the top toolbar. The <strong>S</strong> under <strong>Functions</strong> on the left has a different job. It places a value label.</li><li>Drag a small horizontal rectangle around the bright nucleus. Aim for about twice as much width as height, with the brightest part in the middle.</li><li>If the box includes a bright foreground star, select <strong>S</strong> again and redraw it.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/deep-stack/signal.webp" aria-label="Enlarge Screenshot for Mark the galaxy’s signal">
+<img src="images/deep-stack/signal.webp" loading="lazy" alt="The top S tool is highlighted and a narrow green rectangle covers the bright core of NGC 7331.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>A green box encloses the nucleus. <strong>Signal region</strong> appears in <strong>Layers</strong>. CAst still uses whole-image statistics until you add the background box.</p></div>
+<nav class="next" aria-label="Continue from Mark the galaxy’s signal"><a class="choice" href="#background">Measure nearby sky <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="background" aria-labelledby="title-background">
+
+<p class="overline">Choose what to measure <span aria-hidden="true">/</span> Step 09</p>
+<h2 tabindex="-1" id="title-background">Sample the background sky</h2>
+<p class="before"><strong>Start here</strong> Keep the green box over the nucleus. Find a dark gap between the stars above and to its right.</p>
+<ol class="actions"><li>Click <strong>B</strong> beside <strong>S</strong> on the top toolbar. Drag a small rectangle in the gap, clear of the galaxy’s faint disk and any obvious stars.</li><li>Look under <strong>Layers</strong> for both <strong>Signal region</strong> and <strong>Background region</strong>. Redraw <strong>B</strong> if it crosses a star.</li><li>Check the first point on <strong>Stack SNR</strong>. CAst subtracts the median sky level from the mean in the green box. It divides that signal by the noise estimated from pixel variations in the orange box.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/deep-stack/background.webp" aria-label="Enlarge Screenshot for Sample the background sky">
+<img src="images/deep-stack/background.webp" loading="lazy" alt="The B tool is selected and an orange background rectangle lies above and right of the green signal rectangle.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>Both rectangles remain visible and will appear in the movie. The example starts near <strong>46.5</strong> with the supplied preset. Moving either box can change that value.</p></div>
+<nav class="next" aria-label="Continue from Sample the background sky"><a class="choice" href="#resize">Make the chart easier to read <span aria-hidden="true">→</span></a><a class="choice" href="#preset">Match the exact regions <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="resize" aria-labelledby="title-resize">
+
+<p class="overline">Build the overlay <span aria-hidden="true">/</span> Step 10</p>
+<h2 tabindex="-1" id="title-resize">Enlarge the Stack SNR chart</h2>
+<p class="before"><strong>Start here</strong> Find the small chart at the upper right. If you hid it, click <strong>Show Info</strong> below <strong>Layers</strong>.</p>
+<ol class="actions"><li>Choose the <strong>Mouse</strong> arrow beside the Hand tool. Click the <strong>Stack SNR</strong> card so its corner handles appear.</li><li>Drag the lower-left handle down and left until the chart spans about a third of the image width. Keep it clear of the orange sky box.</li><li>Drag inside the card to reposition it. Leave a small margin at the top and right so the whole card fits in the movie.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/deep-stack/resize.webp" aria-label="Enlarge Screenshot for Enlarge the Stack SNR chart">
+<img src="images/deep-stack/resize.webp" loading="lazy" alt="The Mouse tool is active and corner handles surround the enlarged Stack SNR card above the orange sky box.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>The chart, integration time and frame count are readable together. The galaxy and both measurement boxes are still visible.</p></div>
+<nav class="next" aria-label="Continue from Enlarge the Stack SNR chart"><a class="choice" href="#plot">Check the plot axes <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="plot" aria-labelledby="title-plot">
+
+<p class="overline">Build the overlay <span aria-hidden="true">/</span> Step 11</p>
+<h2 tabindex="-1" id="title-plot">Choose what the curve shows</h2>
+<p class="before"><strong>Start here</strong> Select <strong>Plot: Stack SNR</strong> in <strong>Layers</strong> and find <strong>Plot Properties</strong> on the left.</p>
+<ol class="actions"><li>Under <strong>Data</strong>, keep <strong>Title</strong> as <strong>Stack SNR</strong>. Set <strong>X metric</strong> to <strong>Frame count</strong> and <strong>Y metric</strong> to <strong>SNR</strong>.</li><li>Leave the axis labels blank to use CAst’s captions. The horizontal axis will count exposures. The vertical axis will show how clearly the galaxy core stands out against the sky noise.</li><li>To explore another measurement, try <strong>Noise</strong> for the Y metric, then restore <strong>SNR</strong>. The first point alone won’t show a trend.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/deep-stack/plot.webp" aria-label="Enlarge Screenshot for Choose what the curve shows">
+<img src="images/deep-stack/plot.webp" loading="lazy" alt="Plot Properties with Frame count selected for X metric and SNR selected for Y metric.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>The chart reads <strong>Stacked frames</strong> along the bottom and <strong>SNR</strong> on the left. Its footer still shows the integration time and count.</p></div>
+<p class="before">For a second chart, choose the <strong>Plot</strong> icon beside <strong>T</strong> and drag a rectangle. Only the original card includes the integration and frame counter. <strong>Hide Info</strong> hides that card in both the preview and the export.</p>
+<nav class="next" aria-label="Continue from Choose what the curve shows"><a class="choice" href="#values">Show live signal and noise <span aria-hidden="true">→</span></a><a class="choice" href="#stack">Export just the chart and regions <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="values" aria-labelledby="title-values">
+
+<p class="overline">Build the overlay <span aria-hidden="true">/</span> Step 12</p>
+<h2 tabindex="-1" id="title-values">Place two live measurements</h2>
+<p class="before"><strong>Start here</strong> Use <strong>Functions</strong> on the left, below Plot Properties. These labels update each time CAst adds an exposure to the movie.</p>
+<ol class="actions"><li>Click <strong>S</strong> under <strong>Functions</strong>. Leave <strong>Prefix</strong> blank and choose a light color, <strong>17 pt</strong> and <strong>Regular</strong>. Click once near the lower-left corner, leaving space for another line.</li><li>Click <strong>N</strong>, use the same settings and click on a line below the signal. Keep both lines inside the image.</li><li>Use the <strong>Mouse</strong> arrow to move either label if they overlap. Check the two new entries in <strong>Layers</strong>.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/deep-stack/values.webp" aria-label="Enlarge Screenshot for Place two live measurements">
+<img src="images/deep-stack/values.webp" loading="lazy" alt="The Functions S and N buttons and the resulting Signal and Noise values at the lower left of the preview.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>With the example regions, <strong>Signal</strong> starts near 2,657 and <strong>Noise</strong> near 57. The labels use scientific notation, so <strong>5.708e+01</strong> means 57.08.</p></div>
+<nav class="next" aria-label="Continue from Place two live measurements"><a class="choice" href="#text">Label the galaxy <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="text" aria-labelledby="title-text">
+
+<p class="overline">Build the overlay <span aria-hidden="true">/</span> Step 13</p>
+<h2 tabindex="-1" id="title-text">Give the movie a title</h2>
+<p class="before"><strong>Start here</strong> Choose a quiet area in the upper left, opposite the chart.</p>
+<ol class="actions"><li>Select <strong>T</strong> on the toolbar. Set a light text color, <strong>24 pt</strong> and <strong>Bold</strong> in <strong>Properties</strong>. The example uses Segoe UI.</li><li>Click once near the upper-left corner without dragging. In <strong>Add Text Layer</strong>, enter <strong>NGC 7331</strong> and click <strong>OK</strong>.</li><li>Use the <strong>Mouse</strong> arrow to move the title. If you mistyped it, remove that text layer and place it again.</li></ol>
+<figure class="capture"><div class="frame-switch" role="group" aria-label="Compare screenshots" hidden><button type="button">Text settings</button><button type="button">Enter the title</button></div><a class="enlarge" href="images/deep-stack/text.webp" aria-label="Enlarge Text settings for Give the movie a title">
+<img src="images/deep-stack/text.webp" loading="lazy" alt="The T tool selected with light text, Segoe UI, 24 pt and Bold.">
+<span class="zoom-label">Text settings · Enlarge screenshot <span aria-hidden="true">↗</span></span></a><a class="enlarge" href="images/deep-stack/text-entry.webp" aria-label="Enlarge Enter the title for Give the movie a title">
+<img src="images/deep-stack/text-entry.webp" loading="lazy" alt="The text field contains NGC 7331 above the OK and Cancel buttons.">
+<span class="zoom-label">Enter the title · Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>The title appears on the image and <strong>Text: NGC 7331</strong> appears in <strong>Layers</strong>. The title stays fixed as the numbers change.</p></div>
+<nav class="next" aria-label="Continue from Give the movie a title"><a class="choice" href="#circle">Try a temporary annotation <span aria-hidden="true">→</span></a><a class="choice" href="#preset">Save this layout <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="circle" aria-labelledby="title-circle">
+
+<p class="overline">Build the overlay <span aria-hidden="true">/</span> Step 14</p>
+<h2 tabindex="-1" id="title-circle">Try a temporary circle</h2>
+<p class="before"><strong>Start here</strong> This optional exercise shows how to change an annotation without disturbing the measurement boxes.</p>
+<ol class="actions"><li>Select <strong>Circle</strong> on the toolbar. Press just below the galaxy and drag outward from the center of the circle. Release when it is about the width of the green box.</li><li>Use the <strong>Mouse</strong> arrow to move the circle and its edge handle to adjust the radius. The <strong>Stroke</strong>, <strong>Fill</strong> and <strong>Opacity</strong> controls change how much sky it covers.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/deep-stack/circle.webp" aria-label="Enlarge Screenshot for Try a temporary circle">
+<img src="images/deep-stack/circle.webp" loading="lazy" alt="A small dark circle below the nucleus, with the Circle tool highlighted and both measurement regions still visible.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>A separate <strong>Circle</strong> layer appears. Your green and orange regions still define the SNR measurement.</p></div>
+<nav class="next" aria-label="Continue from Try a temporary circle"><a class="choice" href="#layers">Remove the test circle <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="layers" aria-labelledby="title-layers">
+
+<p class="overline">Build the overlay <span aria-hidden="true">/</span> Step 15</p>
+<h2 tabindex="-1" id="title-layers">Keep only the annotations you need</h2>
+<p class="before"><strong>Start here</strong> Look under <strong>Layers</strong>. The frontmost overlay appears at the top, followed by the other overlays and then the measurement regions.</p>
+<ol class="actions"><li>Select <strong>Circle</strong>. Use <strong>Down</strong> or <strong>Up</strong> to change which layer would appear in front if two annotations overlap.</li><li>With <strong>Circle</strong> still selected, click <strong>Remove</strong>. Leave <strong>Signal region</strong> and <strong>Background region</strong> in place.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/deep-stack/layers.webp" aria-label="Enlarge Screenshot for Keep only the annotations you need">
+<img src="images/deep-stack/layers.webp" loading="lazy" alt="Circle selected in Layers with Remove highlighted above Save Preset and Load Preset.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>The circle disappears. Four overlays remain above the two regions, one each for the title, noise, signal and plot.</p></div>
+<nav class="next" aria-label="Continue from Keep only the annotations you need"><a class="choice" href="#preset">Save the layout <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="preset" aria-labelledby="title-preset">
+
+<p class="overline">Build the overlay <span aria-hidden="true">/</span> Step 16</p>
+<h2 tabindex="-1" id="title-preset">Save or load the NGC 7331 preset</h2>
+<p class="before"><strong>Start here</strong> Open the <a href="#choose">practice folder</a> first. If you took the shortcut from the preview, go straight to <strong>Load Preset</strong> below.</p>
+<ol class="actions"><li>To keep your own work, click <strong>Save Preset</strong> under <strong>Layers</strong>. Give it a distinct name such as <strong>my-galaxy.astrostack.json</strong>.</li><li>To match the example exactly, download the preset below. Click <strong>Load Preset</strong>, select <strong>ngc7331.astrostack.json</strong> and confirm <strong>Yes</strong> to replace the current layers and crop.</li><li>Check the regions after loading. CAst scales the positions to the image. If you use a different field, <a href="#signal">redraw the boxes</a> over your own target and sky.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/deep-stack/preset.webp" aria-label="Enlarge Screenshot for Save or load the NGC 7331 preset">
+<img src="images/deep-stack/preset.webp" loading="lazy" alt="Save Preset and Load Preset highlighted underneath four overlays and two measurement regions.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>The example restores four overlays and both measurement regions on the full frame. The preset stores the layout. Keep your original images for the stack.</p><a class="sample" href="examples/ngc7331.astrostack.json" download>Download the NGC 7331 preset ↗</a></div>
+<p class="before">Opening the guide from disk? You can load <strong>ngc7331.astrostack.json</strong> directly from the <strong>examples</strong> folder beside this tutorial.</p>
+<nav class="next" aria-label="Continue from Save or load the NGC 7331 preset"><a class="choice" href="#layout">Check the restored preview <span aria-hidden="true">→</span></a><a class="choice" href="#signal">Draw the regions by hand <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="layout" aria-labelledby="title-layout">
+
+<p class="overline">Build the overlay <span aria-hidden="true">/</span> Step 17</p>
+<h2 tabindex="-1" id="title-layout">Check the whole frame</h2>
+<p class="before"><strong>Start here</strong> Choose <strong>Hand</strong> and use <strong>Display → Reset View</strong> to see the full composition.</p>
+<ol class="actions"><li>Look for <strong>NGC 7331</strong> at the upper left, <strong>Stack SNR</strong> at the upper right and <strong>Signal</strong> and <strong>Noise</strong> near the lower left.</li><li>Confirm that the green rectangle covers the nucleus and the orange rectangle covers sky. Check that the chart footer and both labels are inside the image.</li><li>Use <strong>Display → Auto Stretch</strong> for the example and leave <strong>Invert</strong> off.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/deep-stack/layout.webp" aria-label="Enlarge Screenshot for Check the whole frame">
+<img src="images/deep-stack/layout.webp" loading="lazy" alt="The full Deep Stack workspace after loading the preset, including all four layers and the two measurement boxes.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>The preview still shows <strong>1/4</strong>. The chart and live numbers will update as CAst builds the movie.</p></div>
+<nav class="next" aria-label="Continue from Check the whole frame"><a class="choice" href="#stack">Start the stack <span aria-hidden="true">→</span></a><a class="choice" href="#resize">Reposition the chart <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="stack" aria-labelledby="title-stack">
+
+<p class="overline">Align, export and compare <span aria-hidden="true">/</span> Step 18</p>
+<h2 tabindex="-1" id="title-stack">Start the cumulative stack</h2>
+<p class="before"><strong>Start here</strong> Check that the toolbar shows <strong>Frames: 4</strong>. You can export with just the default chart or with the <a href="#layout">example layout</a>.</p>
+<ol class="actions"><li>Click <strong>Stack</strong> beside <strong>Open</strong>.</li><li>Read the alignment question before answering. It asks whether another program has already put the stars at the same pixel positions in every exposure.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/deep-stack/stack.webp" aria-label="Enlarge Screenshot for Start the cumulative stack">
+<img src="images/deep-stack/stack.webp" loading="lazy" alt="The enabled Stack button highlighted between Open and Crop above the loaded preview.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>The <strong>Deep Stack Alignment</strong> dialog opens. If <strong>Stack</strong> is dim, <a href="#open">open the image folder</a> first.</p></div>
+<nav class="next" aria-label="Continue from Start the cumulative stack"><a class="choice" href="#align">Choose the alignment method <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="align" aria-labelledby="title-align">
+
+<p class="overline">Align, export and compare <span aria-hidden="true">/</span> Step 19</p>
+<h2 tabindex="-1" id="title-align">Choose No for the practice images</h2>
+<p class="before"><strong>Start here</strong> The dialog asks <strong>Is this an already aligned dataset?</strong> The four practice files are plate-solved. Each has a map between pixels and sky coordinates, called a World Coordinate System (WCS).</p>
+<ol class="actions"><li>For <strong>NGC 7331 practice</strong>, click <strong>No</strong>. This tells CAst to use each image’s WCS to line up the stars with the first exposure before averaging the images.</li><li>For your own files, choose <strong>Yes</strong> only if they already share the same pixel grid and dimensions. Equal image sizes alone don’t tell you whether a star lands on the same pixel.</li><li>Choose <strong>Cancel</strong> if you need to check your originals. If the images still need alignment and any lack a usable WCS, plate-solve them first.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/deep-stack/align.webp" aria-label="Enlarge Screenshot for Choose No for the practice images">
+<img src="images/deep-stack/align.webp" loading="lazy" alt="Deep Stack Alignment asks whether the dataset is already aligned, with No highlighted to align the frames first.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>After <strong>No</strong> or <strong>Yes</strong>, CAst opens the animation settings. It will process the exposures after you choose where to save the movie.</p></div>
+<nav class="next" aria-label="Continue from Choose No for the practice images"><a class="choice" href="#gif">Set up a looping GIF <span aria-hidden="true">→</span></a><a class="choice" href="#mp4">Make an MP4 instead <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="gif" aria-labelledby="title-gif">
+
+<p class="overline">Align, export and compare <span aria-hidden="true">/</span> Step 20</p>
+<h2 tabindex="-1" id="title-gif">Give each exposure one second</h2>
+<p class="before"><strong>Start here</strong> Use <strong>GIF</strong> for a short animation that repeats while you inspect the chart.</p>
+<ol class="actions"><li>Keep <strong>Fast mode</strong> checked and choose <strong>GIF</strong> under <strong>Format</strong>.</li><li>Set <strong>Frame Time</strong> to <strong>1000 ms</strong>. The linked <strong>Frame Rate</strong> should read <strong>1.00 fps</strong>. This controls playback speed. Each original exposure still contributes five minutes of light.</li><li>Set <strong>Output size</strong> to <strong>100%</strong> and check <strong>Loop forever</strong>. Read the summary above <strong>Export</strong>.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/deep-stack/gif.webp" aria-label="Enlarge Screenshot for Give each exposure one second">
+<img src="images/deep-stack/gif.webp" loading="lazy" alt="The GIF settings show Fast mode, 1 fps, 1000 ms, 100% output size and Loop forever.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>The summary shows four stack frames, four GIF frames and <strong>4.00 s</strong> per pass. Leave the dialog open until you’re ready to save.</p></div>
+<p class="before">On longer sequences, <strong>Fast mode</strong> still stacks every exposure. It writes and measures up to 60 evenly spaced stages, including the first and last. Turn it off if you need a point for every exposure.</p>
+<nav class="next" aria-label="Continue from Give each exposure one second"><a class="choice" href="#save">Save the GIF <span aria-hidden="true">→</span></a><a class="choice" href="#mp4">Compare MP4 settings <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="mp4" aria-labelledby="title-mp4">
+
+<p class="overline">Align, export and compare <span aria-hidden="true">/</span> Step 21</p>
+<h2 tabindex="-1" id="title-mp4">Make a video instead</h2>
+<p class="before"><strong>Start here</strong> Choose this path for an MP4 you can pause and scrub in a player. To make a second file after saving the GIF, click <strong>Stack</strong> again and repeat the <a href="#align">alignment choice</a>.</p>
+<ol class="actions"><li>Change <strong>Format</strong> to <strong>MP4</strong>. Keep <strong>Fast mode</strong> on for the four images.</li><li>Set <strong>Frame Rate</strong> to <strong>1.00 fps</strong> and <strong>Output size</strong> to <strong>100%</strong>. Check that <strong>Frame Time</strong> reads <strong>1000 ms</strong>.</li><li>Use the player’s repeat control if you want to loop the video. The <strong>Loop forever</strong> checkbox belongs to GIF export.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/deep-stack/mp4.webp" aria-label="Enlarge Screenshot for Make a video instead">
+<img src="images/deep-stack/mp4.webp" loading="lazy" alt="The MP4 format highlighted in the export dialog, with a four-second duration and no GIF loop option.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>The summary shows <strong>4 MP4 frame(s)</strong> and <strong>4.00 s</strong> per pass. The example below uses these settings.</p><a class="sample" href="examples/ngc7331-stack.mp4">Play the example MP4 (879 KB) ↗</a></div>
+<nav class="next" aria-label="Continue from Make a video instead"><a class="choice" href="#save">Save the MP4 <span aria-hidden="true">→</span></a><a class="choice" href="#gif">Switch back to GIF <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="save" aria-labelledby="title-save">
+
+<p class="overline">Align, export and compare <span aria-hidden="true">/</span> Step 22</p>
+<h2 tabindex="-1" id="title-save">Export the animation</h2>
+<p class="before"><strong>Start here</strong> Make sure the extracted folder is writable and has room for temporary aligned files.</p>
+<ol class="actions"><li>Click <strong>Export</strong>. In <strong>Export Deep Stack Animation</strong>, choose a destination and enter <strong>ngc7331-stack.gif</strong> or <strong>ngc7331-stack.mp4</strong> to match your format.</li><li>Click <strong>Save</strong>. Wait while CAst aligns the exposures, averages them in sequence and writes the animation.</li><li>After CAst reports the export is complete, open the saved file. The workspace can still show the first exposure.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/deep-stack/save.webp" aria-label="Enlarge Screenshot for Export the animation">
+<img src="images/deep-stack/save.webp" loading="lazy" alt="The export dialog shows ngc7331-stack.gif, Animated GIF as the file type and the Save button.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>The movie runs from <strong>1/4</strong> to <strong>4/4</strong> in four seconds. If stars double or drift, <a href="#align">check alignment</a>. If the integration time is missing on your own files, check the <strong>EXPTIME</strong> header or exposure in each filename.</p></div>
+<nav class="next" aria-label="Continue from Export the animation"><a class="choice" href="#result">Compare the first and final frames <span aria-hidden="true">→</span></a><a class="choice" href="#align">Review alignment <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="result" aria-labelledby="title-result">
+
+<p class="overline">Align, export and compare <span aria-hidden="true">/</span> Step 23</p>
+<h2 tabindex="-1" id="title-result">Compare five minutes with twenty</h2>
+<p class="before"><strong>Start here</strong> Use the two buttons below to switch between the first exposure and the completed stack. Enlarge either image and choose <strong>Actual size</strong> to inspect the grain.</p>
+<ol class="actions"><li>Watch a star near the galaxy as you switch. It should stay in place. Then compare the speckled sky around the orange box and the faint outer disk.</li><li>Read the chart footer. <strong>1/4</strong> and <strong>00h05m</strong> become <strong>4/4</strong> and <strong>00h20m</strong>. The last picture averages all four exposures.</li><li>With the example preset, the signal falls slightly from about <strong>2,657</strong> to <strong>2,511</strong> while the noise drops from <strong>57.1</strong> to <strong>23.1</strong>. That larger drop in noise explains why the signal-to-noise ratio rises from <strong>46.5</strong> to <strong>108.5</strong>.</li></ol>
+<figure class="capture"><div class="frame-switch" role="group" aria-label="Compare screenshots" hidden><button type="button">1 exposure · 5 min</button><button type="button">4 exposures · 20 min</button></div><a class="enlarge" href="images/deep-stack/stack-1.webp" aria-label="Enlarge 1 exposure · 5 min for Compare five minutes with twenty">
+<img src="images/deep-stack/stack-1.webp" loading="lazy" alt="The first five-minute exposure shows a grainy sky, one yellow point and 1/4 on the chart.">
+<span class="zoom-label">1 exposure · 5 min · Enlarge screenshot <span aria-hidden="true">↗</span></span></a><a class="enlarge" href="images/deep-stack/stack-4.webp" aria-label="Enlarge 4 exposures · 20 min for Compare five minutes with twenty">
+<img src="images/deep-stack/stack-4.webp" loading="lazy" alt="The stack of four frames has a smoother background and an SNR curve ending near 108.5 at 20 minutes.">
+<span class="zoom-label">4 exposures · 20 min · Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>The background looks smoother and the chart climbs. Your exact values depend on where you placed the boxes. Try moving the sky box and exporting again to see how it affects the curve.</p><a class="sample" href="examples/ngc7331-stack.gif">Watch the four-frame GIF (2.4 MB) ↗</a></div>
+<p class="before">The two nights are combined here to show how stacking works. To study changes in the field between July and November, keep each night separate.</p>
+<p class="before">For a longer sequence with a different galaxy, see the <a href="https://www.ogetay.com/deep-stack/#tutorial">Andromeda example</a>.</p>
+<nav class="next" aria-label="Continue from Compare five minutes with twenty"><a class="choice" href="#background">Try another sky region <span aria-hidden="true">→</span></a><a class="choice" href="#mp4">Make the video version <span aria-hidden="true">→</span></a><a class="choice" href="#launcher">Start again <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article></div></div>
+</main><dialog aria-labelledby="viewer-title"><div class="viewer-head"><strong id="viewer-title">Screenshot</strong>
+<div><button class="scale" type="button" aria-pressed="false">Actual size</button>
+<button class="close-viewer" type="button" autofocus>Close</button></div></div>
+<div class="viewer-image"><img alt=""></div></dialog>
+<footer><div class="wrap foot-inner"><a href="index.html">All tutorials</a><a href="https://www.ogetay.com/citizen-astronomy-cast/">Citizen Astronomy on ogetay.com ↗</a></div></footer>
+</body></html>

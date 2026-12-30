@@ -1,8 +1,8 @@
 {
   "title": "Comet and asteroid detection",
-  "intro": "Find 3I/ATLAS in five telescope images and follow its motion against the stars.",
+  "intro": "Find 3I/ATLAS in five telescope images, then follow its path through the Solar System in Trajectory View.",
   "dataset": "3I practice · five FITS exposures of 3I/ATLAS · 120 seconds each · luminance filter.",
-  "outcome": "Locate 3I/ATLAS and the main-belt asteroid (90) Antiope, inspect their measured positions, and save a still image or a blink animation.",
+  "outcome": "Locate 3I/ATLAS and (90) Antiope, check their measured positions, compare their paths in 3D and export an image or animation.",
   "groups": [
     {
       "title": "Set up the example",
@@ -29,6 +29,10 @@
             {
               "id": "open-file",
               "label": "Use a single image"
+            },
+            {
+              "id": "trajectory-open",
+              "label": "Explore Trajectory View in 3D"
             }
           ]
         },
@@ -254,6 +258,10 @@
               "label": "Check positions across frames"
             },
             {
+              "id": "trajectory-open",
+              "label": "Follow the comet in Trajectory View"
+            },
+            {
               "id": "discover-open",
               "label": "Look for other movers"
             }
@@ -282,6 +290,10 @@
             {
               "id": "sky-view",
               "label": "Compare predicted sky motions"
+            },
+            {
+              "id": "trajectory-objects",
+              "label": "See both objects in 3D"
             }
           ]
         },
@@ -385,6 +397,10 @@
             {
               "id": "compare-asteroid",
               "label": "Select the main-belt asteroid"
+            },
+            {
+              "id": "trajectory-open",
+              "label": "Open the Sun-centered 3D view"
             }
           ]
         }
@@ -395,12 +411,12 @@
       "steps": [
         {
           "id": "plots-open",
-          "title": "Open the trajectory plots",
+          "title": "Open Plots for the measured track",
           "requires": "A folder is loaded and an [object is selected](#inspect). Pause Blink if it is running.",
           "actions": [
             "Click **Plots** in the top workflow row. Double-clicking the selected object row opens the same charts."
           ],
-          "check": "A trajectory window opens with position plots, offset and signal-to-noise plots, and a measurement table.",
+          "check": "The charts compare predicted positions with peaks in your exposures. To explore the comet’s path around the Sun, open [Trajectory View](#trajectory-open).",
           "image": "plots-open.webp",
           "alt": "Plots is marked in the top toolbar above the selected comet row.",
           "links": [
@@ -425,6 +441,10 @@
             {
               "id": "synthetic-open",
               "label": "Combine the five exposures"
+            },
+            {
+              "id": "trajectory-open",
+              "label": "Explore the orbit in Trajectory View"
             },
             {
               "id": "export-image",
@@ -467,10 +487,495 @@
               "label": "Compare the individual frame positions"
             },
             {
+              "id": "trajectory-open",
+              "label": "Follow 3I/ATLAS around the Sun"
+            },
+            {
               "id": "discover-open",
               "label": "Search for other movers"
             }
           ]
+        }
+      ]
+    },
+    {
+      "title": "Explore Trajectory View",
+      "steps": [
+        {
+          "id": "trajectory-open",
+          "title": "Open Trajectory View for 3I/ATLAS",
+          "requires": "For the comet example, [run Generate](#generate) on the practice folder and pause Blink. To start without images, open the [workspace](#launch) and go straight to the second action. Both routes need internet access.",
+          "actions": [
+            "Select **3I/ATLAS** in the object table. Use a single click. A double-click opens [Plots](#plots-open).",
+            "Click **Trajectory View** beside **Align**. Wait while CAst asks JPL Horizons for the positions of the comet and Earth."
+          ],
+          "check": "The **3D View** window opens. For the practice run, look for **3I/ATLAS**, **Frames: 5** and the date range at the top. Horizons supplies the paths. Use [Plots](#plot-read) to check the measured peaks in your images.",
+          "image": "trajectory-open.webp",
+          "alt": "The 3I/ATLAS row and Trajectory View button are numbered in the moving-object workspace.",
+          "links": [
+            {
+              "id": "trajectory-overview",
+              "label": "Find Earth and the comet"
+            },
+            {
+              "id": "trajectory-objects",
+              "label": "Compare 3I/ATLAS with Antiope"
+            },
+            {
+              "id": "trajectory-lookup",
+              "label": "Explore without images"
+            }
+          ],
+          "notes": [
+            "You can also open **Trajectory View** with no object selected. The scene starts with Earth and the Sun. Use [Lookup](#trajectory-lookup) to add a known object. An unmatched Discover candidate has no catalogue orbit to draw."
+          ]
+        },
+        {
+          "id": "trajectory-overview",
+          "title": "Find the comet, Earth and the Sun",
+          "requires": "[Trajectory View](#trajectory-open) is open with 3I/ATLAS selected.",
+          "actions": [
+            "Set **Span** to **1y**. This adds a year on each side of the five exposures.",
+            "Check **Planets**. Wait for Horizons to load the planetary paths, then click the circular arrow beside **UTC** to return to the first exposure.",
+            "Click the **gear** beside **Camera**. Under **Info panels**, select **Heliocentric top-down** and click **Remove**. Close the menu.",
+            "Choose **Orbit Overview** under **Camera**. Drag to rotate and scroll in toward the yellow Sun until you can distinguish Earth’s blue orbit and the turquoise path of 3I/ATLAS."
+          ],
+          "check": "Follow the thin line from Earth to 3I/ATLAS. The dot in **Sky Track** shows where you would see the comet against the stars from Earth. The two plots below show its predicted **Magnitude** and its **Distance** from the Sun and Earth at the same time.",
+          "image": "trajectory-overview.webp",
+          "alt": "Orbit Overview with Span set to 1y and Planets checked. The path of 3I/ATLAS runs past the planetary orbits. Sky Track, Magnitude and Distance fill the right column.",
+          "links": [
+            {
+              "id": "trajectory-time",
+              "label": "Play the path through December"
+            },
+            {
+              "id": "trajectory-sky",
+              "label": "See the view from Earth"
+            },
+            {
+              "id": "trajectory-settings",
+              "label": "Turn on labels and adjust the plots"
+            }
+          ],
+          "notes": [
+            "If the 3D area reports that OpenGL is unavailable, you can still use the [side plots](#trajectory-sky)."
+          ]
+        },
+        {
+          "id": "trajectory-time",
+          "title": "Travel from the first frame to 19 December",
+          "requires": "In the [3D window](#trajectory-overview), turn off **Planets** and set **Span** back to **Local**. Wait for the shorter timeline to load. The playback controls are on the right of the toolbar.",
+          "actions": [
+            "Set **Speed** to **7 d/s**. One second of playback now covers seven days.",
+            "Click the triangle to play. Watch the markers move, then click again to pause.",
+            "Drag **Time** to **Sample 39/61**. For a precise time, enter **2025-12-19 00:00:00** in **UTC** and press Tab.",
+            "Click the circular arrow beside **UTC** to return to the first exposure."
+          ],
+          "check": "Sample 39 falls on 19 December. The arrow takes you back to 7 December at 09:01:30 UTC in this example. The 61 samples describe the path over the date range. The practice folder still contains five exposures.",
+          "image": "trajectory-time.webp",
+          "alt": "Playback controls with Speed, Play, the Time slider and return arrow numbered. Sample 39 of 61 falls on 19 December 2025.",
+          "links": [
+            {
+              "id": "trajectory-distance",
+              "label": "Check when Earth is closest"
+            },
+            {
+              "id": "trajectory-follow",
+              "label": "Ride with the comet"
+            },
+            {
+              "id": "trajectory-span",
+              "label": "Change the date range"
+            }
+          ]
+        },
+        {
+          "id": "trajectory-distance",
+          "title": "When does the comet come closest to Earth?",
+          "requires": "Use the [Local timeline](#trajectory-time) for 3I/ATLAS alone. Drag a divider between plots to enlarge **Distance**.",
+          "actions": [
+            "Hover over the purple **Object-Earth** curve near its lowest point. Read the date and the distances in AU. One astronomical unit is roughly the average Earth–Sun distance.",
+            "Click near 19 December to move the scene to that date. Compare the purple curve with the turquoise **Object-Sun** curve.",
+            "Look straight up at **Literature magnitude over window**. Click an earlier date on that plot and watch the markers move together. A smaller magnitude means a brighter object."
+          ],
+          "check": "Around 19 December, the comet is about **1.80 AU from Earth** and **2.28 AU from the Sun**. Its distance from Earth bottoms out while its distance from the Sun keeps increasing. The magnitude curve shows a prediction of fading brightness over this part of the path.",
+          "image": "trajectory-distance.webp",
+          "alt": "The distance readout on 19 December shows Object-Sun at 2.280 AU and Object-Earth at 1.798 AU. The magnitude marker is near 15.8.",
+          "links": [
+            {
+              "id": "trajectory-sky",
+              "label": "Trace its position among the stars"
+            },
+            {
+              "id": "trajectory-data",
+              "label": "Check the distances at each exposure"
+            },
+            {
+              "id": "trajectory-save",
+              "label": "Export the timeline"
+            }
+          ],
+          "notes": [
+            "Horizons may have no magnitude series for a particular target. The brightness plot is independent of the light measured in your FITS files."
+          ]
+        },
+        {
+          "id": "trajectory-sky",
+          "title": "Trace the path against the stars",
+          "requires": "For this comparison, use **Local** with **Planets** off. If you hid the top-down plot in [Orbit Overview](#trajectory-overview), open the gear menu and click **Reset Layout**. Click the arrow beside **UTC** to return to the first frame.",
+          "actions": [
+            "Read the time and sky coordinates next to the turquoise dot. RA and Dec are right ascension and declination, the two coordinates that locate the comet on the sky.",
+            "Click farther along the turquoise line in **Sky Track**. Watch **UTC** change and find the new positions of Earth and the comet above.",
+            "Compare the axes. The upper plot shows distances from the Sun along two axes in AU. The lower plot shows angular offsets on the sky in degrees."
+          ],
+          "check": "At the first exposure the marker is near **RA 11h 38m, Dec +2.60°**. The two paths have different shapes because Sky Track shows the direction from a moving Earth.",
+          "image": "trajectory-sky.webp",
+          "alt": "A Sun-centered plot above a star chart. On 7 December 3I/ATLAS lies along a track between the labels for Regulus and Spica.",
+          "links": [
+            {
+              "id": "trajectory-settings",
+              "label": "Adjust the star field and panels"
+            },
+            {
+              "id": "trajectory-follow",
+              "label": "Change the camera"
+            },
+            {
+              "id": "sky-view",
+              "label": "Return to the field’s Sky View tab"
+            }
+          ]
+        },
+        {
+          "id": "trajectory-settings",
+          "title": "Adjust labels, stars and info panels",
+          "requires": "Click the **gear** beside **Camera** in [Trajectory View](#trajectory-overview). Enlarge the screenshot to read the whole menu.",
+          "actions": [
+            "Turn on **Show Labels**. Try **Show Sample Points** to see the positions used to draw each arc. Set the label **Size** or change the **Asteroids** and **Comets** colors if needed.",
+            "Under **Sky Track**, try **Entire Sky** for context, then **Fit Trajectory** to frame the visible paths. Lower **Star density** or clear **Constellation lines** if the field looks crowded.",
+            "Under **Info panels**, choose **Data** in the **Add** list and click **Add Panel**. Close the menu to see the table."
+          ],
+          "check": "A table appears below the plots. Drag the dividers to give it more space. In the gear menu, select a panel and use **Move Up**, **Move Down** or **Remove** to change the layout. **Reset Layout** restores the original four plots.",
+          "image": "trajectory-settings.webp",
+          "alt": "Display settings with Fit Trajectory and Add Panel outlined. Data is selected below the four visible info panels.",
+          "links": [
+            {
+              "id": "trajectory-data",
+              "label": "Jump to the fifth exposure"
+            },
+            {
+              "id": "trajectory-sky",
+              "label": "Read Sky Track"
+            },
+            {
+              "id": "trajectory-stream",
+              "label": "Explore the meteor controls"
+            }
+          ]
+        },
+        {
+          "id": "trajectory-data",
+          "title": "Jump to an exposure in the Data table",
+          "requires": "[Add the Data panel](#trajectory-settings) while the five practice frames are loaded and 3I/ATLAS is the only target.",
+          "actions": [
+            "Drag the divider left to see the full table, or scroll horizontally. Widen **UTC** by dragging its header edge.",
+            "Click **F1**, then **F5**. Check the toolbar time each time you select a row.",
+            "Read **Sun Dist** and **Earth Dist** at the right. The X, Y and Z columns give the positions of the comet and Earth relative to the Sun, in AU."
+          ],
+          "check": "F5 moves the clock to **09:10:47 UTC**. Only about nine minutes separate the first and last frames. The distances round to **1.960 AU** and **1.850 AU** throughout, even though the [comet moves against the stars](#blink).",
+          "image": "trajectory-data.webp",
+          "alt": "Five frame times and position vectors with F5 selected. The last two columns show distances from the Sun and Earth.",
+          "links": [
+            {
+              "id": "trajectory-follow",
+              "label": "Follow the comet or Earth"
+            },
+            {
+              "id": "trajectory-objects",
+              "label": "Add Antiope to the scene"
+            },
+            {
+              "id": "plot-read",
+              "label": "Compare the measured pixels"
+            }
+          ]
+        },
+        {
+          "id": "trajectory-follow",
+          "title": "Keep Earth or the comet in the center",
+          "requires": "Return to the [first observation](#trajectory-time) with only 3I/ATLAS visible. Use the buttons above the picture to compare the cameras.",
+          "actions": [
+            "Choose **Camera → Object Follow**. Scroll out if necessary to bring Earth into view, then press **Play**.",
+            "Pause, return to the same time and switch to **Earth Follow**. Play again and watch which body stays centered.",
+            "Choose **Orbit Overview** to return to a wider view around the Sun."
+          ],
+          "check": "Object Follow keeps the comet at the center as Earth moves across the scene. Earth Follow keeps Earth centered. Changing the camera leaves the date and the distances unchanged.",
+          "image": "trajectory-follow.webp",
+          "alt": "Object Follow centers 3I/ATLAS with Earth and the Sun to its right.",
+          "links": [
+            {
+              "id": "trajectory-objects",
+              "label": "Compare two paths in 3D"
+            },
+            {
+              "id": "trajectory-span",
+              "label": "Set the dates"
+            },
+            {
+              "id": "trajectory-save",
+              "label": "Save a moving view"
+            }
+          ],
+          "imageLabel": "Object Follow",
+          "comparison": {
+            "image": "trajectory-earth.webp",
+            "label": "Earth Follow",
+            "alt": "Earth Follow centers Earth at the same instant, with 3I/ATLAS to the left."
+          }
+        },
+        {
+          "id": "trajectory-span",
+          "title": "Choose how much of the path to draw",
+          "requires": "Pause [playback](#trajectory-time). Find **Span** at the left end of the toolbar.",
+          "actions": [
+            "Check the window dates in the top line. **Local** adds 45 days before the first observation and 45 days after the last.",
+            "To set your own dates, choose **Custom**. Enter **2025-10-23** in **From** and **2026-01-21** in **To**, then click **Apply**. Dates start at midnight UTC.",
+            "Wait for Horizons to reload. Switch back to **Local** for the practice examples, or try **+/-90d**, **+/-180d**, **1y** or **5y** for longer arcs."
+          ],
+          "check": "The window dates and sample count reflect the chosen range. The selected objects stay in the scene. Increasing Span requests more of the path, while Speed changes how quickly you travel along it.",
+          "image": "trajectory-span.webp",
+          "alt": "The Custom span controls show From 2025-10-23, To 2026-01-21 and Apply.",
+          "links": [
+            {
+              "id": "trajectory-objects",
+              "label": "Add an asteroid"
+            },
+            {
+              "id": "trajectory-planets",
+              "label": "See longer planetary arcs"
+            },
+            {
+              "id": "trajectory-save",
+              "label": "Export a single pass"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Compare orbits and meteor streams",
+      "steps": [
+        {
+          "id": "trajectory-objects",
+          "title": "Add Antiope to the comet’s scene",
+          "requires": "[Open Trajectory View](#trajectory-open) with 3I/ATLAS from the practice field. Leave **Span** at **Local**.",
+          "actions": [
+            "Open **Objects** beside the gear. Keep **3I/ATLAS** checked and select **(90) Antiope**. Wait for Horizons to load the second path.",
+            "Reopen **Objects**. Clear Antiope to isolate the comet, then check it again. Watch the first number on the button change."
+          ],
+          "check": "**Objects (2/50)** means two of the 50 available objects are visible in this example. Both appear in the same telescope field. Look at the orange and turquoise arcs to see how far apart they are in space.",
+          "image": "trajectory-objects.webp",
+          "alt": "Objects menu with 3I/ATLAS and (90) Antiope checked. The button reads Objects (2/50).",
+          "links": [
+            {
+              "id": "trajectory-top",
+              "label": "Look from above and from the side"
+            },
+            {
+              "id": "trajectory-nearby",
+              "label": "Search beyond the image"
+            },
+            {
+              "id": "trajectory-lookup",
+              "label": "Add a body by name"
+            }
+          ],
+          "notes": [
+            "You can also select both rows in the main table with **Ctrl-click** before opening Trajectory View. Use **Shift-click** for a range of rows."
+          ]
+        },
+        {
+          "id": "trajectory-top",
+          "title": "Why do two distant objects look so close?",
+          "requires": "Show [3I/ATLAS and Antiope](#trajectory-objects) together. Return to the first observation with the arrow beside **UTC**.",
+          "actions": [
+            "Turn on **Periods**. Compare the entries for Earth, Antiope and the comet.",
+            "Select **Camera → Top-Down**. Trace the line from Earth through 3I/ATLAS and imagine extending it toward Antiope. Switch to **Side View** at the same time."
+          ],
+          "check": "In the top view, the asteroid sits much farther along nearly the same line of sight. From the side the markers almost overlap. The orbital periods tell another part of the story. Antiope takes about **5.57 years** to go around the Sun. Interstellar 3I/ATLAS has an **open trajectory**, with no repeating orbital period.",
+          "image": "trajectory-top.webp",
+          "alt": "Top-Down shows 3I/ATLAS between Earth and distant Antiope along nearly the same direction. The period panel lists 5.57 years for Antiope.",
+          "links": [
+            {
+              "id": "trajectory-planets",
+              "label": "Add the planetary orbits"
+            },
+            {
+              "id": "trajectory-nearby",
+              "label": "Find another asteroid"
+            },
+            {
+              "id": "compare-asteroid",
+              "label": "Compare the motion in the images"
+            }
+          ],
+          "imageLabel": "Top-Down",
+          "comparison": {
+            "image": "trajectory-side.webp",
+            "label": "Side View",
+            "alt": "Side View places Antiope, 3I/ATLAS and Earth almost directly above one another, to the right of the Sun."
+          }
+        },
+        {
+          "id": "trajectory-planets",
+          "title": "Draw a year of planetary motion",
+          "requires": "Start with [both objects visible](#trajectory-objects). Select **Orbit Overview** and set [Span](#trajectory-span) to **+/-180d**. Allow time for the longer paths to load.",
+          "actions": [
+            "Check **Planets**. Wait for the planet data, then scroll in toward the Sun until you can separate Mercury, Venus, Earth and Mars.",
+            "Turn on **Periods**. Compare the orbital periods of Mercury and Jupiter with the roughly 360 days in the window. Rotate the view to separate overlapping labels.",
+            "Set **Speed** to **30 d/s** and play. Follow Mercury for a few seconds, then look at Jupiter."
+          ],
+          "check": "The same time span draws several circuits for Mercury, almost a full circle for Earth and only a short arc for Jupiter. Zoom out to find the outer planets. The list gives their periods even when they are outside your current view.",
+          "image": "trajectory-planets.webp",
+          "alt": "A 360-day window shows the inner orbits, the arcs of Mars, Jupiter and Antiope, and the long turquoise path of 3I/ATLAS. Mercury’s period is 88 days and Jupiter’s is about 12 years.",
+          "links": [
+            {
+              "id": "trajectory-nearby",
+              "label": "Search around the practice image"
+            },
+            {
+              "id": "trajectory-lookup",
+              "label": "Find Phaethon"
+            },
+            {
+              "id": "trajectory-save",
+              "label": "Export an orbit animation"
+            }
+          ]
+        },
+        {
+          "id": "trajectory-nearby",
+          "title": "Search just outside the image",
+          "requires": "[Open Trajectory View](#trajectory-open) from the practice field. Turn off **Planets** and return to **Local** for a shorter search example.",
+          "actions": [
+            "Open **Objects** and go to the bottom of the list. Choose **Nearby Search…**.",
+            "Set **Radius** to **3.0 deg** and **Max predicted mag** to **16.0 mag**. Click **Search Nearby**.",
+            "Read **Distance** and **In Image**. Select an object such as **(65) Cybele** and click **Add Selected** to draw its path. Use **Objects** to hide it afterward."
+          ],
+          "check": "This search returned four additional objects. Cybele was 2.24° from the center of the field and outside the image. Here Distance is an angle on the sky. Adding a path to the scene does not establish a detection in the exposure.",
+          "image": "trajectory-nearby.webp",
+          "alt": "Nearby Field Search shows four rows outside the image, including Cybele at 2.24 degrees and Siwa at 2.76 degrees.",
+          "links": [
+            {
+              "id": "trajectory-lookup",
+              "label": "Search by name instead"
+            },
+            {
+              "id": "trajectory-objects",
+              "label": "Choose which paths to show"
+            },
+            {
+              "id": "discover-open",
+              "label": "Search the actual images for movers"
+            }
+          ],
+          "notes": [
+            "Results can change with the catalogue. If the list is empty, increase the radius or raise the magnitude limit to include fainter objects."
+          ]
+        },
+        {
+          "id": "trajectory-lookup",
+          "title": "Find Phaethon with Lookup",
+          "requires": "Open **Trajectory View** with an internet connection. You can start from the [empty workspace](#launch) with no files or use the practice scene.",
+          "actions": [
+            "Click **Lookup** beside **Objects**. In **Object Lookup**, enter **Phaethon** in **Name** and click **Lookup**. You can also search by designation or keyword.",
+            "Select **3200 Phaethon (1983 TB)** and click **Add Selected**. Wait for its path to load.",
+            "Open **Objects** and leave just Phaethon checked. Turn off **Planets** and **Periods** for a clear view."
+          ],
+          "check": "Phaethon appears in the scene and **Meteor Stream** becomes available. The example says **Outside field** because Phaethon lies far from the practice image. Starting without files gives you a different observing date.",
+          "image": "trajectory-lookup.webp",
+          "alt": "The Object Lookup window shows Phaethon in the Name field, the selected asteroid 3200 Phaethon and the Add Selected button.",
+          "links": [
+            {
+              "id": "trajectory-stream",
+              "label": "Reveal the Geminids"
+            },
+            {
+              "id": "trajectory-nearby",
+              "label": "Search around a field"
+            },
+            {
+              "id": "trajectory-span",
+              "label": "Choose dates for another object"
+            }
+          ]
+        },
+        {
+          "id": "trajectory-stream",
+          "title": "See where Earth meets the Geminids",
+          "requires": "Show [3200 Phaethon](#trajectory-lookup) in **Orbit Overview**. **Meteor Stream** is enabled only for recognized shower parents. It may already be checked.",
+          "actions": [
+            "Clear **Meteor Stream**. Locate orange Phaethon and the blue arc of Earth. Now check **Meteor Stream** and zoom out until the whole loop fits.",
+            "Rotate the view to inspect the highlighted region near Earth’s orbit. Compare the two screenshots below at the same time and camera angle.",
+            "Open the [gear menu](#trajectory-settings). Try **Point density** and **Trail thickness**. Switch **Orbit guide line** and **Glow** off to see the particles alone. Use **Animate debris** and **Drift speed** to explore their motion."
+          ],
+          "check": "The bright loop illustrates debris distributed along Phaethon’s orbit. Earth can pass through that debris while the asteroid itself is far away. The dots illustrate the Geminids and cannot predict individual meteors or shower strength.",
+          "image": "trajectory-stream.webp",
+          "alt": "The Geminids stream forms a loop around the Sun, with a highlighted region by Earth’s path and Phaethon near the opposite end.",
+          "links": [
+            {
+              "id": "trajectory-save",
+              "label": "Save a picture or movie"
+            },
+            {
+              "id": "trajectory-lookup",
+              "label": "Try another shower parent"
+            },
+            {
+              "id": "discover-open",
+              "label": "Return to the image search"
+            }
+          ],
+          "imageLabel": "Geminids on",
+          "comparison": {
+            "image": "trajectory-parent.webp",
+            "label": "Stream off",
+            "alt": "At the same time with Meteor Stream off, Phaethon and Earth remain visible without the debris loop."
+          },
+          "notes": [
+            "For a second example, use **Lookup** to find **109P/Swift-Tuttle**, the parent comet of the Perseids."
+          ]
+        },
+        {
+          "id": "trajectory-save",
+          "title": "Save the 3D scene or a full pass",
+          "requires": "Pause [Trajectory View](#trajectory-open) and frame the scene. To match the example, use 3I/ATLAS alone, **Orbit Overview**, **Local** and **30 d/s**.",
+          "actions": [
+            "Click **Save** beside **Lookup** in the 3D window. Choose **Trajectory view only** for the scene or **Trajectory view + info panel** to include the plots.",
+            "Choose **PNG** or **JPG** for the current instant. For a movie, select **GIF** or **MP4**. Set **Camera motion** to **Fixed** for the example, **Slow orbit** for a rotating view or **Object chase** to follow the target.",
+            "Check the estimated size and duration. Click **Save**, pick a destination and filename, then click **Save** again. Wait for the export to finish and open the file."
+          ],
+          "check": "The GIF below covers the whole Local window in about three seconds. Watch the comet pass through the scene as the plot markers move. For a longer movie, lower **Speed** before opening Save.",
+          "image": "trajectory-save.webp",
+          "alt": "Save Trajectory View set to include the info panel and export a fixed-camera GIF at 30 days per second, with 45 frames over three seconds.",
+          "links": [
+            {
+              "id": "trajectory-span",
+              "label": "Change the movie dates"
+            },
+            {
+              "id": "export-blink",
+              "label": "Save a blink of the real exposures"
+            },
+            {
+              "id": "discover-open",
+              "label": "Look for other movers"
+            }
+          ],
+          "example": {
+            "file": "3i-atlas-trajectory.gif",
+            "label": "Watch the 3I/ATLAS trajectory with its plots (GIF, 3.3 MB)"
+          }
         }
       ]
     },
@@ -638,6 +1143,10 @@
             {
               "id": "export-image",
               "label": "Save a still image"
+            },
+            {
+              "id": "trajectory-save",
+              "label": "Export a 3D trajectory instead"
             }
           ],
           "example": {

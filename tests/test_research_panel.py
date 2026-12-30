@@ -307,26 +307,32 @@ class TestResearchPanel(unittest.TestCase):
         self.assertTrue(p.refresh.isVisible())
         self.assertIn("No campaigns",p.results.findChild(QLabel).text())
 
-    def test_four_campaigns_preserve_survey_memberships_and_filters(self):
+    def test_four_permanent_campaigns_are_directly_actionable(self):
         p = self.panel
         p.enable_navigation()
-        engines = ("ztf-deep","nea-track","solar-survey","tess-eb","tess-diff")
-        rows = [dict(campaign(name, joined=i < 2), engine_version=f"cast-{name}-v1")
-                for i, name in enumerate(engines)]
+        names = ["Asteroid", "Comet", "Exoplanet", "Variable Star"]
+        types = ["ztf-deep", "solar-survey", "tess-diff", "tess-eb"]
+        rows = [dict(campaign(name, joined=i==0), engine_version=f"cast-{types[i]}-v1",
+                     permanent=True, members=4, finished=2, devices=1, holders=1, awarded=100,
+                     available=10, leased=1, pending=1, accepted=4, runs=24, verified=2, followups=0,
+                     verified_followups=0, my_reports=2, my_rc=100, my_pending=0, survey_rc=100,
+                     ztf_rc=75, decam_rc=250, pairs=0, fitted=0, refined=0, copies=2,
+                     archive_mode="off", objective="Search for signals.")
+                for i,name in enumerate(names)]
         self.login(*rows)
+        p._browse_campaigns("")
         self.assertEqual(p.overview.cards.count(), 4)
         self.assertEqual(p.joined_only.text(), "Joined (1)")
-        p._browse_campaigns("")
-        buttons = {g.findChild(QLabel,"campaignTitle").text():g.findChild(QPushButton)
-                   for g in p.results.findChildren(QFrame,"campaignGroup") if g.isVisible()}
-        self.assertEqual(set(buttons), {"Asteroid","Comet","Exoplanet","Variable Star"})
-        buttons["Asteroid"].click()
-        self.assertEqual(len(self.visible_cards()), 2)
+        self.assertFalse(p.results.findChildren(QFrame,"campaignGroup"))
+        cards=self.visible_cards()
+        self.assertEqual([c.findChild(QLabel,"campaignTitle").text() for c in cards],names)
+        self.assertTrue(all(any(b.text()=="Details" for b in c.findChildren(QPushButton)) for c in cards))
+        self.assertTrue(any(b.text()=="Start" for b in cards[0].findChildren(QPushButton)))
+        self.assertEqual(p.worker.campaign.count(),1)
         p._browse_campaigns("Exoplanet")
-        card, = self.visible_cards()
-        self.assertEqual(card.findChild(QLabel,"campaignTitle").text(), "tess-diff")
-        self.assertEqual([r["id"] for r in p._campaigns], [r["id"] for r in rows])
-        self.assertEqual(len(self.connection.calls), 2)
+        card,=self.visible_cards()
+        next(b for b in card.findChildren(QPushButton) if b.text().startswith("Join")).click()
+        self.assertEqual(self.connection.calls[-1],("join",{"id":rows[2]["id"]}))
 
     def test_binary_survey_offers_cpu_worker(self):
         self.login(dict(campaign("Binary Star Survey"), engine_version="cast-tess-eb-v1"))
@@ -342,11 +348,6 @@ class TestResearchPanel(unittest.TestCase):
         self.login(dict(campaign("ZTF"), archive_mode="both"),
                    dict(campaign("TESS"), engine_version="cast-tess-diff-v1"),
                    dict(campaign("NEA"), engine_version="cast-nea-track-v1", archive_mode="both"))
-        for name in ("Exoplanet", "Asteroid"):
-            group = next(g for g in self.panel.results.findChildren(QFrame, "campaignGroup")
-                         if g.isVisible() and name in g.findChild(QPushButton).accessibleName())
-            group.findChild(QPushButton).click()
-            self.app.processEvents()
         ztf, tess, nea = [" ".join(label.text() for label in card.findChildren(QLabel))
                           for card in self.visible_cards()]
         self.assertIn("1.92 GB per batch", ztf)
@@ -391,7 +392,7 @@ class TestResearchPanel(unittest.TestCase):
         p.enable_navigation()
         rows = [dict(campaign(name, joined=name == "binary"), engine_version=engine)
                 for name, engine in (("asteroid", "cast-ztf-deep-v1"), ("exoplanet", "cast-tess-diff-v1"),
-                                     ("near_earth", "cast-nea-track-v1"), ("binary", "cast-tess-eb-v1"))]
+                                     ("solar", "cast-solar-survey-v1"), ("binary", "cast-tess-eb-v1"))]
         self.login(*rows)
         overview = p.overview
         self.assertEqual(overview.hero.kind, "binary")
@@ -402,8 +403,8 @@ class TestResearchPanel(unittest.TestCase):
         self.assertEqual(campaign_kind(dict(title="A future project")), "observatory")
         kinds = {r["title"] for r in rows}
         self.assertEqual({a.kind for a in overview.shelf.findChildren(CampaignArt) if a.isVisible()},
-                         {"asteroid", "exoplanet", "binary"})
-        for kind in kinds | {"observatory"}:
+                         {"asteroid", "exoplanet", "binary", "solar"})
+        for kind in kinds | {"observatory", "near_earth"}:
             self.assertFalse(_picture(kind).isNull(), kind)
         overview.primary.click()
         self.assertIs(p.tabs.currentWidget(), p.browse_page)
@@ -890,6 +891,34 @@ class TestResearchPanel(unittest.TestCase):
         p.shutdown()
         self.assertFalse(p.community.data)
         self.assertFalse(p._refresh_timer.isActive())
+
+    def test_first_catalog_error_after_login_can_be_refreshed(self):
+        self.panel.email.setText("test@example.org")
+        self.panel.password.setText("test member password")
+        self.panel.submit.click()
+        self.connection.response.emit("login", {"name": "Sky", "email": "test@example.org"})
+        self.connection.response.emit("catalog", {"error": "service"})
+        self.assertIn("Refresh", self.panel.notice.text())
+        self.assertTrue(self.panel.refresh.isEnabled())
+        self.panel.refresh.click()
+        self.assertEqual([action for action, _ in self.connection.calls], ["login", "catalog", "catalog"])
+        self.connection.response.emit("catalog", {"campaigns": [campaign("Asteroid")]})
+        self.assertTrue(self.panel._loaded)
+        self.assertFalse(self.panel.notice.text())
+
+    def test_catalog_service_error_preserves_session_and_retries_only_the_read(self):
+        self.login(campaign("Asteroid", joined=True))
+        self.panel.refresh.click()
+        self.connection.response.emit("catalog", {"error": "service"})
+        self.assertIn("Refresh", self.panel.notice.text())
+        self.assertNotIn("account", self.panel.notice.text())
+        self.assertFalse(self.connection.closed)
+        self.assertEqual(len(self.visible_cards()), 1)
+        self.panel.refresh.click()
+        self.assertEqual(self.connection.calls[-1], ("catalog", {}))
+        self.connection.response.emit("catalog", {"campaigns": []})
+        self.assertFalse(self.panel.notice.text())
+        self.assertFalse(self.visible_cards())
 
     def test_failed_join_is_not_shown_as_success(self):
         self.login(campaign("Example"))

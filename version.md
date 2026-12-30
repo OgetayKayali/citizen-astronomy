@@ -2,11 +2,26 @@
 
 Version history for Citizen Astronomy (CAst), newest first. Installer releases and delta updates are published on the [Releases](https://github.com/OgetayKayali/citizen-astronomy/releases) page.
 
-Current app version: **0.1.2-beta.8**
+Current app version: **0.1.2-beta.9**
 
 This log also tracks finished fixes and features staged for the next published update. Group notes by mode (or App/Display). Prefer one short bullet per change—not intermediate debugging steps.
 
-## Pending for next release (after 0.1.2-beta.8)
+## Pending for next release (after 0.1.2-beta.9)
+
+## 0.1.2-beta.9
+
+### Research Network
+
+- Join and run Asteroid, Comet, Exoplanet or Variable Star directly from four permanent campaign cards, with shared progress and credit history across surveys.
+- Large report histories load faster, and a failed refresh now tells you how to retry.
+
+### Asteroid / Comet Detection
+
+- Follow 3I/ATLAS among the planets in the illustrated Trajectory View tutorial, customize the plots and save a 3D animation.
+
+### Deep Stack
+
+- Follow the illustrated Deep Stack tutorial to align four exposures of NGC 7331, track signal and noise, and export a GIF or MP4.
 
 ## 0.1.2-beta.8
 

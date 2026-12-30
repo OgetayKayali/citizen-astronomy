@@ -106,8 +106,10 @@ class WorkerRun(QObject):
         self.deadline = self.started = self.due = self.next_claim = 0
         self.campaign = self.device = ""
         self.campaign_engine = ENGINE
+        self.campaign_engines = ()
 
-    def start(self, campaign, device, limit, cores, minutes, *, campaign_engine=None, has_prior_reports=False):
+    def start(self, campaign, device, limit, cores, minutes, *, campaign_engine=None, has_prior_reports=False,
+              campaign_engines=()):
         if self.active:
             return
         if not (0 <= limit <= 20 and 1 <= cores <= available_cpus() and 0 <= minutes <= 240):
@@ -115,6 +117,7 @@ class WorkerRun(QObject):
         self.reset()
         self.campaign, self.device = str(UUID(campaign)), str(UUID(device))
         self.campaign_engine = campaign_engine or ENGINE
+        self.campaign_engines = tuple(e for e in campaign_engines if e in SUPPORTED_ENGINES)
         self._has_prior_reports = has_prior_reports
         self.limit, self.cores = limit, cores
         self.started = monotonic()
@@ -195,7 +198,11 @@ class WorkerRun(QObject):
         self.percent = 0
         self.batch = ""
         body = {"device": self.device, "engine": ENGINE, "science_version": 1, "recovery_version": 1}
-        if SOLAR_ENGINE and self.campaign_engine == SOLAR_ENGINE:
+        if self.campaign_engine == ENGINE and self.campaign_engines:
+            body.update(engines=list(self.campaign_engines),
+                        hardware=["CPU", "GPU"] if self.gpu_available else ["CPU"],
+                        nea_version=int(NEA_ENGINE in self.campaign_engines))
+        elif SOLAR_ENGINE and self.campaign_engine == SOLAR_ENGINE:
             body.update(
                 engine=SOLAR_ENGINE,
                 engines=list(SUPPORTED_ENGINES),

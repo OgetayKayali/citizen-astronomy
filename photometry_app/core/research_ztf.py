@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import gzip
+import hashlib
 import json
 import time
 import numpy as np
@@ -95,7 +96,8 @@ def prepare(batch, paths, *, workers=3):
         background[j:j+128] = np.median([d[j:j+128] for d in frames], axis=0)
     for d in frames:
         d -= background
-    return frames, background, ref, {"max_wcs_interpolation_error_px": max(errors),
+    return frames, background, ref, {"mask_sha256": hashlib.sha256(np.packbits(mask)).hexdigest(),
+                                      "max_wcs_interpolation_error_px": max(errors),
                                       "common_valid_fraction": float(1-mask.mean()),
                                       "pixel_scale": float(ref_header["PIXSCALE"])}
 
@@ -173,6 +175,19 @@ def shuffle_rows(rows, times, seed):
             for i,j in enumerate(order)]
 
 
+def reduction_record(report, rows, threshold, limit):
+    """Keep reproducible comparison data in the local evidence, outside the wire report."""
+    digest = hashlib.sha256()
+    for frame in rows:
+        digest.update(len(frame).to_bytes(4,"big"))
+        digest.update(np.asarray([(p.x,p.y,p.local_snr) for p in frame],dtype="<f8").tobytes())
+    catalog_bytes = json.dumps(report,sort_keys=True,allow_nan=False,separators=(",",":")).encode()
+    return dict(profile="ztf-v2-line-filter-1",threshold=threshold,peak_limit=limit,
+                peaks_sha256=digest.hexdigest(),catalog_sha256=hashlib.sha256(catalog_bytes).hexdigest(),
+                saturated_frames=[i for i,f in enumerate(rows) if len(f)>=limit],
+                weakest_snr=[min((float(p.local_snr) for p in f),default=None) for f in rows])
+
+
 def analyse(batch, output, paths, benchmark=False, threshold=3.5, limit=3400, *,
             checkpoint=None, frame_workers=None):
     times = epochs(batch)
@@ -205,6 +220,7 @@ def analyse(batch, output, paths, benchmark=False, threshold=3.5, limit=3400, *,
             counts = [len(r) for r in rows]
             log(label, "peaks", counts)
             if label == "deep":
+                deep_rows = rows
                 settings.update(min_motion_px_per_hour=4/stats["pixel_scale"],
                                 max_motion_px_per_hour=115/stats["pixel_scale"])
             else:
@@ -245,5 +261,6 @@ def analyse(batch, output, paths, benchmark=False, threshold=3.5, limit=3400, *,
             "/", sum(v <= 20 for v in known.values()))
     render(tracks, frames, output)
     return dict(id=batch["id"], finished=True, processed=datetime.now(UTC).isoformat(),
+                reduction=reduction_record(report,deep_rows,threshold,limit),
                 coverage=sum(q["ok"] for q in report["queries"]), fwhm=fwhm, registration=stats,
                 references=known, metrics=metrics, tracks=tracks, seconds=time.monotonic()-started)

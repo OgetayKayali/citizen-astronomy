@@ -146,7 +146,7 @@ class CampaignPace:
             elapsed = now - history[0][0]
             gained = done - history[0][1]
             if campaign_finished(c):
-                c["estimate"] = "Finished"
+                c["estimate"] = "Caught up" if c.get("permanent") else "Finished"
             elif c.get("available") == 0 and c.get("leased"):
                 c["estimate"] = "All assigned"
             elif done == total:

@@ -361,7 +361,7 @@ def campaign_card(c, join, start, active_campaign, show_details, *, detail=False
     top.setSpacing(5)
     can_restart = c["joined"] and c["state"] == "open" and is_compat and "members" in c
     finished = campaign_finished(c)
-    if finished and not current:
+    if finished and not current and not c.get("permanent"):
         if detail and c["joined"]:
             leave = _button("Leave", lambda: join(c), "segment")
             leave.setEnabled(not active_campaign)
@@ -411,7 +411,7 @@ def campaign_card(c, join, start, active_campaign, show_details, *, detail=False
                 captions.append(_label(caption))
                 column.addWidget(captions[-1])
                 values.addLayout(column)
-        elif can_restart and not active_campaign and not finished:
+        elif can_restart and not active_campaign and (not finished or c.get("permanent")):
             top.addWidget(_button("Leave", lambda: join(c), "segment"))
     else:
         name.addWidget(_label(f"{units:,} batches"))
@@ -464,18 +464,21 @@ def campaign_card(c, join, start, active_campaign, show_details, *, detail=False
         box.addWidget(_label("Help look for asteroids in images from the Zwicky Transient Facility (ZTF). "
                              "Your computer looks for objects that move against the background stars.","bodyText"))
     if "members" in c:
-        rates = [f"Initial search {c['survey_rc']:,} RC"]
+        def rate(field, default=0):
+            values = c.get("rates", {}).get(field) or [c.get(field, default)]
+            return " / ".join(f"{n:,}" for n in values)
+        rates = [f"Initial search {rate('survey_rc')} RC"]
         if is_solar:
             if c["archive_mode"] != "off":
-                rates.append(f"Cross-observatory follow-up {c.get('tess_rc', 80):,} RC")
+                rates.append(f"Cross-observatory follow-up {rate('tess_rc', 80)} RC")
         elif is_tess:
             if c["archive_mode"] != "off":
-                rates.append(f"TESS follow-up {c.get('tess_rc', 50):,} RC")
+                rates.append(f"TESS follow-up {rate('tess_rc', 50)} RC")
         else:
             if c["archive_mode"]!="off":
-                rates.append(f"ZTF follow-up {c['ztf_rc']:,} RC")
+                rates.append(f"ZTF follow-up {rate('ztf_rc')} RC")
             if c["archive_mode"]=="both":
-                rates.append(f"Dark Energy Camera follow-up {c['decam_rc']:,} RC")
+                rates.append(f"Dark Energy Camera follow-up {rate('decam_rc')} RC")
         price = "Research credits per completed search   ·   "+"   ·   ".join(rates) if c["survey_rc"] else "Practice campaign without points"
         box.addWidget(_label(price,"joined"))
         box.addLayout(metrics([("Joined now",f"{c['members']:,}"),("People who submitted",f"{c['finished']:,}"),
@@ -515,7 +518,8 @@ def campaign_card(c, join, start, active_campaign, show_details, *, detail=False
             lay.addWidget(_label(f"Transit candidates   {c['pairs']:,}     ·     Unmatched leads   {c['fitted']:,}"
                                  f"     ·     Multi-sector confirmed   {c['refined']:,}","bodyText"))
         else:
-            lead_caption = "NEA candidates triaged" if is_nea else "Possible matches across two nights"
+            lead_caption = ("Asteroid leads" if c.get("permanent") else
+                            "NEA candidates triaged" if is_nea else "Possible matches across two nights")
             lay.addWidget(_label(f"{lead_caption}   {c['pairs']:,}     ·     First estimates of an orbit   {c['fitted']:,}"
                                  f"     ·     Orbits updated with more observations   {c['refined']:,}","bodyText"))
     if is_compat:

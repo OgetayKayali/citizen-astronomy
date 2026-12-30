@@ -10,7 +10,9 @@ From Home, start with [Research Network](research-network.html) to run a beta ca
 | [Asteroid / Comet Detection](moving-objects.html) | [Sky Explorer](sky-explorer.html) | [Galaxy Merger](galaxy-merger.html) |
 | [Measure a transit](exoplanet-transit.html) | [HR Diagram](hr-diagram.html) | [Cluster Flow](cluster-flow.html) |
 | | [Distance Map](distance-map.html) | [Binary Light Lab](binary-lab.html) |
-| | | [Aurora & Magnetosphere Lab](aurora-lab.html) |
+| | [Deep Stack](deep-stack.html) | [Aurora & Magnetosphere Lab](aurora-lab.html) |
+
+The [Deep Stack walkthrough](deep-stack.html#files) uses all four exposures in the SN2025rbs practice ZIP. Open the extracted `NGC 7331 practice` folder and choose **No** when asked whether the images are already aligned. The [preset](examples/ngc7331.astrostack.json), [GIF](examples/ngc7331-stack.gif) and [MP4](examples/ngc7331-stack.mp4) use the full frame. See also the [mode reference](../astrostack.md) and the [Andromeda example](https://www.ogetay.com/deep-stack/#tutorial).
 
 ## Publish
 

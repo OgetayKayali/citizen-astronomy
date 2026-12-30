@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="description" content="Find 3I/ATLAS in five telescope images and follow its motion against the stars.">
+<meta name="description" content="Find 3I/ATLAS in five telescope images, then follow its path through the Solar System in Trajectory View.">
 <title>Comet and asteroid detection | Citizen Astronomy</title>
 <link rel="stylesheet" href="tutorial.css?v=full-sequences"><script defer src="tutorial.js?v=observations-3"></script></head>
 <body><a class="skip" href="#main">Skip to tutorial</a>
@@ -14,7 +14,7 @@
 <nav class="crumbs" aria-label="Breadcrumb"><a href="index.html">Tutorials</a><span>/</span><span>Comet and asteroid detection</span></nav>
 <header class="guide-head"><h1>Comet and asteroid detection</h1><div class="guide-files"><div class="sequence-links"><a class="download-file" href="https://www.ogetay.com/citizen-astronomy-cast/datasets/3i-atlas-practice.zip" download>Download 3I/ATLAS practice set <small>ZIP · 418 MB</small></a><a class="download-file" href="https://www.ogetay.com/citizen-astronomy-cast/datasets/3i-atlas-full.zip" download>Download 3I/ATLAS full sequence <small>ZIP · 6.31 GB</small></a></div><span>The practice set contains the five exposures used in the walkthrough. To track the comet across the full night, extract the 76-frame sequence and open the 3I ATLAS full folder instead. <a href="#practice-files">See the file step</a>.</span></div></header>
 <div class="reader"><aside class="rail"><details class="step-menu" open><summary id="tasks">All steps in this guide</summary>
-<nav aria-label="Step index"><section class="step-group"><h3>Set up the example</h3><ol><li><a href="#launch">Open the moving-object workspace</a></li><li><a href="#practice-files">Unpack the five practice frames</a></li><li><a href="#settings-menu">Find the observing-site settings</a></li><li><a href="#site">Enter the telescope coordinates</a></li></ol></section><section class="step-group"><h3>Load frames and predict objects</h3><ol><li><a href="#open-folder">Open a folder and inspect it first</a></li><li><a href="#quick-open">Load a folder and search immediately</a></li><li><a href="#choose-folder">Choose the image directory</a></li><li><a href="#open-file">Open only one solved image</a></li><li><a href="#single-pick">Select the first exposure</a></li><li><a href="#generate">Generate known-object predictions</a></li></ol></section><section class="step-group"><h3>Check a known object</h3><ol><li><a href="#inspect">Locate 3I/ATLAS in the table</a></li><li><a href="#compare-asteroid">Inspect the main-belt asteroid (90) Antiope</a></li><li><a href="#center">Center the selected object</a></li><li><a href="#blink">Play the frames as a blink</a></li><li><a href="#blink-first">Compare frame 1 with frame 5</a></li><li><a href="#sky-view">Explore predicted sky motion</a></li></ol></section><section class="step-group"><h3>Measure the track</h3><ol><li><a href="#plots-open">Open the trajectory plots</a></li><li><a href="#plot-read">Read the five frame measurements</a></li><li><a href="#synthetic-open">Stack the images on the comet</a></li><li><a href="#stack-read">Check the stack and export it</a></li></ol></section><section class="step-group"><h3>Search for other movers</h3><ol><li><a href="#discover-open">Start a search for additional movers</a></li><li><a href="#discover-options">Run a quick practice scan</a></li><li><a href="#discover-results">Read the discovery results</a></li><li><a href="#discover-csv">Save a discovery summary</a></li></ol></section><section class="step-group"><h3>Save an image or animation</h3><ol><li><a href="#export-image">Export the current image</a></li><li><a href="#save-file">Name and save the still image</a></li><li><a href="#export-blink">Export a blink animation</a></li></ol></section><a class="reference" href="https://github.com/OgetayKayali/citizen-astronomy/blob/master/guides/asteroid_comet_detection.md">Full mode reference ↗</a></nav></details></aside>
+<nav aria-label="Step index"><section class="step-group"><h3>Set up the example</h3><ol><li><a href="#launch">Open the moving-object workspace</a></li><li><a href="#practice-files">Unpack the five practice frames</a></li><li><a href="#settings-menu">Find the observing-site settings</a></li><li><a href="#site">Enter the telescope coordinates</a></li></ol></section><section class="step-group"><h3>Load frames and predict objects</h3><ol><li><a href="#open-folder">Open a folder and inspect it first</a></li><li><a href="#quick-open">Load a folder and search immediately</a></li><li><a href="#choose-folder">Choose the image directory</a></li><li><a href="#open-file">Open only one solved image</a></li><li><a href="#single-pick">Select the first exposure</a></li><li><a href="#generate">Generate known-object predictions</a></li></ol></section><section class="step-group"><h3>Check a known object</h3><ol><li><a href="#inspect">Locate 3I/ATLAS in the table</a></li><li><a href="#compare-asteroid">Inspect the main-belt asteroid (90) Antiope</a></li><li><a href="#center">Center the selected object</a></li><li><a href="#blink">Play the frames as a blink</a></li><li><a href="#blink-first">Compare frame 1 with frame 5</a></li><li><a href="#sky-view">Explore predicted sky motion</a></li></ol></section><section class="step-group"><h3>Measure the track</h3><ol><li><a href="#plots-open">Open Plots for the measured track</a></li><li><a href="#plot-read">Read the five frame measurements</a></li><li><a href="#synthetic-open">Stack the images on the comet</a></li><li><a href="#stack-read">Check the stack and export it</a></li></ol></section><section class="step-group"><h3>Explore Trajectory View</h3><ol><li><a href="#trajectory-open">Open Trajectory View for 3I/ATLAS</a></li><li><a href="#trajectory-overview">Find the comet, Earth and the Sun</a></li><li><a href="#trajectory-time">Travel from the first frame to 19 December</a></li><li><a href="#trajectory-distance">When does the comet come closest to Earth?</a></li><li><a href="#trajectory-sky">Trace the path against the stars</a></li><li><a href="#trajectory-settings">Adjust labels, stars and info panels</a></li><li><a href="#trajectory-data">Jump to an exposure in the Data table</a></li><li><a href="#trajectory-follow">Keep Earth or the comet in the center</a></li><li><a href="#trajectory-span">Choose how much of the path to draw</a></li></ol></section><section class="step-group"><h3>Compare orbits and meteor streams</h3><ol><li><a href="#trajectory-objects">Add Antiope to the comet’s scene</a></li><li><a href="#trajectory-top">Why do two distant objects look so close?</a></li><li><a href="#trajectory-planets">Draw a year of planetary motion</a></li><li><a href="#trajectory-nearby">Search just outside the image</a></li><li><a href="#trajectory-lookup">Find Phaethon with Lookup</a></li><li><a href="#trajectory-stream">See where Earth meets the Geminids</a></li><li><a href="#trajectory-save">Save the 3D scene or a full pass</a></li></ol></section><section class="step-group"><h3>Search for other movers</h3><ol><li><a href="#discover-open">Start a search for additional movers</a></li><li><a href="#discover-options">Run a quick practice scan</a></li><li><a href="#discover-results">Read the discovery results</a></li><li><a href="#discover-csv">Save a discovery summary</a></li></ol></section><section class="step-group"><h3>Save an image or animation</h3><ol><li><a href="#export-image">Export the current image</a></li><li><a href="#save-file">Name and save the still image</a></li><li><a href="#export-blink">Export a blink animation</a></li></ol></section><a class="reference" href="https://github.com/OgetayKayali/citizen-astronomy/blob/master/guides/asteroid_comet_detection.md">Full mode reference ↗</a></nav></details></aside>
 <div class="lessons"><article class="lesson" id="launch" aria-labelledby="title-launch">
 
 <p class="overline">Set up the example <span aria-hidden="true">/</span> Step 01</p>
@@ -25,7 +25,7 @@
 <img src="images/moving-objects/launch.webp" loading="lazy" alt="The Asteroid / Comet Detection card is outlined in the middle of the launcher.">
 <span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
 <div class="checkpoint"><strong>What you should see</strong><p>The workspace shows an <strong>Open</strong> button and an empty object table. Start with five images for a short practice run, or use one image for a catalogue check.</p></div>
-<nav class="next" aria-label="Continue from Open the moving-object workspace"><a class="choice" href="#practice-files">Prepare five practice images <span aria-hidden="true">→</span></a><a class="choice" href="#settings-menu">Set the observing site <span aria-hidden="true">→</span></a><a class="choice" href="#open-file">Use a single image <span aria-hidden="true">→</span></a>
+<nav class="next" aria-label="Continue from Open the moving-object workspace"><a class="choice" href="#practice-files">Prepare five practice images <span aria-hidden="true">→</span></a><a class="choice" href="#settings-menu">Set the observing site <span aria-hidden="true">→</span></a><a class="choice" href="#open-file">Use a single image <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-open">Explore Trajectory View in 3D <span aria-hidden="true">→</span></a>
 <a class="back-topics" href="#tasks">Browse all steps</a></nav>
 </article><article class="lesson" id="practice-files" aria-labelledby="title-practice-files">
 
@@ -145,7 +145,7 @@
 <img src="images/moving-objects/inspect.webp" loading="lazy" alt="3I/ATLAS is selected, and the Inspector lists predicted position, measured offset and frame SNR.">
 <span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
 <div class="checkpoint"><strong>What you should see</strong><p>The selected row says <strong>Comet</strong> and <strong>interstellar</strong>. The first practice frame gave an offset of 0.33 pixel and SNR 9.82. Check more than one exposure before attributing a peak to the comet.</p></div>
-<nav class="next" aria-label="Continue from Locate 3I/ATLAS in the table"><a class="choice" href="#center">Find it in the image <span aria-hidden="true">→</span></a><a class="choice" href="#compare-asteroid">Compare a main-belt asteroid <span aria-hidden="true">→</span></a><a class="choice" href="#plots-open">Check positions across frames <span aria-hidden="true">→</span></a><a class="choice" href="#discover-open">Look for other movers <span aria-hidden="true">→</span></a>
+<nav class="next" aria-label="Continue from Locate 3I/ATLAS in the table"><a class="choice" href="#center">Find it in the image <span aria-hidden="true">→</span></a><a class="choice" href="#compare-asteroid">Compare a main-belt asteroid <span aria-hidden="true">→</span></a><a class="choice" href="#plots-open">Check positions across frames <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-open">Follow the comet in Trajectory View <span aria-hidden="true">→</span></a><a class="choice" href="#discover-open">Look for other movers <span aria-hidden="true">→</span></a>
 <a class="back-topics" href="#tasks">Browse all steps</a></nav>
 </article><article class="lesson" id="compare-asteroid" aria-labelledby="title-compare-asteroid">
 
@@ -157,7 +157,7 @@
 <img src="images/moving-objects/compare-asteroid.webp" loading="lazy" alt="The selected (90) Antiope row and Inspector tab are marked.">
 <span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
 <div class="checkpoint"><strong>What you should see</strong><p>Antiope moves about 24.8 arcseconds per hour here. It shifts less than 3I/ATLAS between these short practice exposures. The image controls now follow the asteroid you selected.</p></div>
-<nav class="next" aria-label="Continue from Inspect the main-belt asteroid (90) Antiope"><a class="choice" href="#center">Center this asteroid <span aria-hidden="true">→</span></a><a class="choice" href="#inspect">Switch back to 3I/ATLAS <span aria-hidden="true">→</span></a><a class="choice" href="#sky-view">Compare predicted sky motions <span aria-hidden="true">→</span></a>
+<nav class="next" aria-label="Continue from Inspect the main-belt asteroid (90) Antiope"><a class="choice" href="#center">Center this asteroid <span aria-hidden="true">→</span></a><a class="choice" href="#inspect">Switch back to 3I/ATLAS <span aria-hidden="true">→</span></a><a class="choice" href="#sky-view">Compare predicted sky motions <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-objects">See both objects in 3D <span aria-hidden="true">→</span></a>
 <a class="back-topics" href="#tasks">Browse all steps</a></nav>
 </article><article class="lesson" id="center" aria-labelledby="title-center">
 
@@ -207,19 +207,19 @@
 <img src="images/moving-objects/sky-view.webp" loading="lazy" alt="Sky View tab, Time slider, and Now button are marked above the predicted field.">
 <span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
 <div class="checkpoint"><strong>What you should see</strong><p>The time offset returns to UTC +0.0 h. Use <a href="#blink">Blink</a> to inspect motion recorded in your actual images.</p></div>
-<nav class="next" aria-label="Continue from Explore predicted sky motion"><a class="choice" href="#blink">Inspect the recorded motion <span aria-hidden="true">→</span></a><a class="choice" href="#compare-asteroid">Select the main-belt asteroid <span aria-hidden="true">→</span></a>
+<nav class="next" aria-label="Continue from Explore predicted sky motion"><a class="choice" href="#blink">Inspect the recorded motion <span aria-hidden="true">→</span></a><a class="choice" href="#compare-asteroid">Select the main-belt asteroid <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-open">Open the Sun-centered 3D view <span aria-hidden="true">→</span></a>
 <a class="back-topics" href="#tasks">Browse all steps</a></nav>
 </article><article class="lesson" id="plots-open" aria-labelledby="title-plots-open">
 
 <p class="overline">Measure the track <span aria-hidden="true">/</span> Step 17</p>
-<h2 tabindex="-1" id="title-plots-open">Open the trajectory plots</h2>
+<h2 tabindex="-1" id="title-plots-open">Open Plots for the measured track</h2>
 <p class="before"><strong>Start here</strong> A folder is loaded and an <a href="#inspect">object is selected</a>. Pause Blink if it is running.</p>
 <ol class="actions"><li>Click <strong>Plots</strong> in the top workflow row. Double-clicking the selected object row opens the same charts.</li></ol>
-<figure class="capture"><a class="enlarge" href="images/moving-objects/plots-open.webp" aria-label="Enlarge Screenshot for Open the trajectory plots">
+<figure class="capture"><a class="enlarge" href="images/moving-objects/plots-open.webp" aria-label="Enlarge Screenshot for Open Plots for the measured track">
 <img src="images/moving-objects/plots-open.webp" loading="lazy" alt="Plots is marked in the top toolbar above the selected comet row.">
 <span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
-<div class="checkpoint"><strong>What you should see</strong><p>A trajectory window opens with position plots, offset and signal-to-noise plots, and a measurement table.</p></div>
-<nav class="next" aria-label="Continue from Open the trajectory plots"><a class="choice" href="#plot-read">Read the five measurements <span aria-hidden="true">→</span></a>
+<div class="checkpoint"><strong>What you should see</strong><p>The charts compare predicted positions with peaks in your exposures. To explore the comet’s path around the Sun, open <a href="#trajectory-open">Trajectory View</a>.</p></div>
+<nav class="next" aria-label="Continue from Open Plots for the measured track"><a class="choice" href="#plot-read">Read the five measurements <span aria-hidden="true">→</span></a>
 <a class="back-topics" href="#tasks">Browse all steps</a></nav>
 </article><article class="lesson" id="plot-read" aria-labelledby="title-plot-read">
 
@@ -231,7 +231,7 @@
 <img src="images/moving-objects/plot-read.webp" loading="lazy" alt="All five measurement rows outlined under the trajectory, offset and SNR plots for 3I/ATLAS.">
 <span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
 <div class="checkpoint"><strong>What you should see</strong><p>Here all five frames have measurements and the offsets are approximately 0.3 to 1.1 pixels. Small offsets across several frames support the identification more strongly than a single close match.</p></div>
-<nav class="next" aria-label="Continue from Read the five frame measurements"><a class="choice" href="#synthetic-open">Combine the five exposures <span aria-hidden="true">→</span></a><a class="choice" href="#export-image">Save an image <span aria-hidden="true">→</span></a>
+<nav class="next" aria-label="Continue from Read the five frame measurements"><a class="choice" href="#synthetic-open">Combine the five exposures <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-open">Explore the orbit in Trajectory View <span aria-hidden="true">→</span></a><a class="choice" href="#export-image">Save an image <span aria-hidden="true">→</span></a>
 <a class="back-topics" href="#tasks">Browse all steps</a></nav>
 </article><article class="lesson" id="synthetic-open" aria-labelledby="title-synthetic-open">
 
@@ -255,11 +255,215 @@
 <img src="images/moving-objects/stack-read.webp" loading="lazy" alt="Actual stacked 3I/ATLAS preview with Overlays and Export Image marked.">
 <span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
 <div class="checkpoint"><strong>What you should see</strong><p>The five-frame practice run used 5 of 5 frames, measured a stacked SNR of 6.95 and placed the peak 1.00 pixel from the predicted center. Different settings or frames can change these measurements.</p></div>
-<nav class="next" aria-label="Continue from Check the stack and export it"><a class="choice" href="#plots-open">Compare the individual frame positions <span aria-hidden="true">→</span></a><a class="choice" href="#discover-open">Search for other movers <span aria-hidden="true">→</span></a>
+<nav class="next" aria-label="Continue from Check the stack and export it"><a class="choice" href="#plots-open">Compare the individual frame positions <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-open">Follow 3I/ATLAS around the Sun <span aria-hidden="true">→</span></a><a class="choice" href="#discover-open">Search for other movers <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="trajectory-open" aria-labelledby="title-trajectory-open">
+
+<p class="overline">Explore Trajectory View <span aria-hidden="true">/</span> Step 21</p>
+<h2 tabindex="-1" id="title-trajectory-open">Open Trajectory View for 3I/ATLAS</h2>
+<p class="before"><strong>Start here</strong> For the comet example, <a href="#generate">run Generate</a> on the practice folder and pause Blink. To start without images, open the <a href="#launch">workspace</a> and go straight to the second action. Both routes need internet access.</p>
+<ol class="actions"><li>Select <strong>3I/ATLAS</strong> in the object table. Use a single click. A double-click opens <a href="#plots-open">Plots</a>.</li><li>Click <strong>Trajectory View</strong> beside <strong>Align</strong>. Wait while CAst asks JPL Horizons for the positions of the comet and Earth.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/moving-objects/trajectory-open.webp" aria-label="Enlarge Screenshot for Open Trajectory View for 3I/ATLAS">
+<img src="images/moving-objects/trajectory-open.webp" loading="lazy" alt="The 3I/ATLAS row and Trajectory View button are numbered in the moving-object workspace.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>The <strong>3D View</strong> window opens. For the practice run, look for <strong>3I/ATLAS</strong>, <strong>Frames: 5</strong> and the date range at the top. Horizons supplies the paths. Use <a href="#plot-read">Plots</a> to check the measured peaks in your images.</p></div>
+<p class="before">You can also open <strong>Trajectory View</strong> with no object selected. The scene starts with Earth and the Sun. Use <a href="#trajectory-lookup">Lookup</a> to add a known object. An unmatched Discover candidate has no catalogue orbit to draw.</p>
+<nav class="next" aria-label="Continue from Open Trajectory View for 3I/ATLAS"><a class="choice" href="#trajectory-overview">Find Earth and the comet <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-objects">Compare 3I/ATLAS with Antiope <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-lookup">Explore without images <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="trajectory-overview" aria-labelledby="title-trajectory-overview">
+
+<p class="overline">Explore Trajectory View <span aria-hidden="true">/</span> Step 22</p>
+<h2 tabindex="-1" id="title-trajectory-overview">Find the comet, Earth and the Sun</h2>
+<p class="before"><strong>Start here</strong> <a href="#trajectory-open">Trajectory View</a> is open with 3I/ATLAS selected.</p>
+<ol class="actions"><li>Set <strong>Span</strong> to <strong>1y</strong>. This adds a year on each side of the five exposures.</li><li>Check <strong>Planets</strong>. Wait for Horizons to load the planetary paths, then click the circular arrow beside <strong>UTC</strong> to return to the first exposure.</li><li>Click the <strong>gear</strong> beside <strong>Camera</strong>. Under <strong>Info panels</strong>, select <strong>Heliocentric top-down</strong> and click <strong>Remove</strong>. Close the menu.</li><li>Choose <strong>Orbit Overview</strong> under <strong>Camera</strong>. Drag to rotate and scroll in toward the yellow Sun until you can distinguish Earth’s blue orbit and the turquoise path of 3I/ATLAS.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/moving-objects/trajectory-overview.webp" aria-label="Enlarge Screenshot for Find the comet, Earth and the Sun">
+<img src="images/moving-objects/trajectory-overview.webp" loading="lazy" alt="Orbit Overview with Span set to 1y and Planets checked. The path of 3I/ATLAS runs past the planetary orbits. Sky Track, Magnitude and Distance fill the right column.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>Follow the thin line from Earth to 3I/ATLAS. The dot in <strong>Sky Track</strong> shows where you would see the comet against the stars from Earth. The two plots below show its predicted <strong>Magnitude</strong> and its <strong>Distance</strong> from the Sun and Earth at the same time.</p></div>
+<p class="before">If the 3D area reports that OpenGL is unavailable, you can still use the <a href="#trajectory-sky">side plots</a>.</p>
+<nav class="next" aria-label="Continue from Find the comet, Earth and the Sun"><a class="choice" href="#trajectory-time">Play the path through December <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-sky">See the view from Earth <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-settings">Turn on labels and adjust the plots <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="trajectory-time" aria-labelledby="title-trajectory-time">
+
+<p class="overline">Explore Trajectory View <span aria-hidden="true">/</span> Step 23</p>
+<h2 tabindex="-1" id="title-trajectory-time">Travel from the first frame to 19 December</h2>
+<p class="before"><strong>Start here</strong> In the <a href="#trajectory-overview">3D window</a>, turn off <strong>Planets</strong> and set <strong>Span</strong> back to <strong>Local</strong>. Wait for the shorter timeline to load. The playback controls are on the right of the toolbar.</p>
+<ol class="actions"><li>Set <strong>Speed</strong> to <strong>7 d/s</strong>. One second of playback now covers seven days.</li><li>Click the triangle to play. Watch the markers move, then click again to pause.</li><li>Drag <strong>Time</strong> to <strong>Sample 39/61</strong>. For a precise time, enter <strong>2025-12-19 00:00:00</strong> in <strong>UTC</strong> and press Tab.</li><li>Click the circular arrow beside <strong>UTC</strong> to return to the first exposure.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/moving-objects/trajectory-time.webp" aria-label="Enlarge Screenshot for Travel from the first frame to 19 December">
+<img src="images/moving-objects/trajectory-time.webp" loading="lazy" alt="Playback controls with Speed, Play, the Time slider and return arrow numbered. Sample 39 of 61 falls on 19 December 2025.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>Sample 39 falls on 19 December. The arrow takes you back to 7 December at 09:01:30 UTC in this example. The 61 samples describe the path over the date range. The practice folder still contains five exposures.</p></div>
+<nav class="next" aria-label="Continue from Travel from the first frame to 19 December"><a class="choice" href="#trajectory-distance">Check when Earth is closest <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-follow">Ride with the comet <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-span">Change the date range <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="trajectory-distance" aria-labelledby="title-trajectory-distance">
+
+<p class="overline">Explore Trajectory View <span aria-hidden="true">/</span> Step 24</p>
+<h2 tabindex="-1" id="title-trajectory-distance">When does the comet come closest to Earth?</h2>
+<p class="before"><strong>Start here</strong> Use the <a href="#trajectory-time">Local timeline</a> for 3I/ATLAS alone. Drag a divider between plots to enlarge <strong>Distance</strong>.</p>
+<ol class="actions"><li>Hover over the purple <strong>Object-Earth</strong> curve near its lowest point. Read the date and the distances in AU. One astronomical unit is roughly the average Earth–Sun distance.</li><li>Click near 19 December to move the scene to that date. Compare the purple curve with the turquoise <strong>Object-Sun</strong> curve.</li><li>Look straight up at <strong>Literature magnitude over window</strong>. Click an earlier date on that plot and watch the markers move together. A smaller magnitude means a brighter object.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/moving-objects/trajectory-distance.webp" aria-label="Enlarge Screenshot for When does the comet come closest to Earth?">
+<img src="images/moving-objects/trajectory-distance.webp" loading="lazy" alt="The distance readout on 19 December shows Object-Sun at 2.280 AU and Object-Earth at 1.798 AU. The magnitude marker is near 15.8.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>Around 19 December, the comet is about <strong>1.80 AU from Earth</strong> and <strong>2.28 AU from the Sun</strong>. Its distance from Earth bottoms out while its distance from the Sun keeps increasing. The magnitude curve shows a prediction of fading brightness over this part of the path.</p></div>
+<p class="before">Horizons may have no magnitude series for a particular target. The brightness plot is independent of the light measured in your FITS files.</p>
+<nav class="next" aria-label="Continue from When does the comet come closest to Earth?"><a class="choice" href="#trajectory-sky">Trace its position among the stars <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-data">Check the distances at each exposure <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-save">Export the timeline <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="trajectory-sky" aria-labelledby="title-trajectory-sky">
+
+<p class="overline">Explore Trajectory View <span aria-hidden="true">/</span> Step 25</p>
+<h2 tabindex="-1" id="title-trajectory-sky">Trace the path against the stars</h2>
+<p class="before"><strong>Start here</strong> For this comparison, use <strong>Local</strong> with <strong>Planets</strong> off. If you hid the top-down plot in <a href="#trajectory-overview">Orbit Overview</a>, open the gear menu and click <strong>Reset Layout</strong>. Click the arrow beside <strong>UTC</strong> to return to the first frame.</p>
+<ol class="actions"><li>Read the time and sky coordinates next to the turquoise dot. RA and Dec are right ascension and declination, the two coordinates that locate the comet on the sky.</li><li>Click farther along the turquoise line in <strong>Sky Track</strong>. Watch <strong>UTC</strong> change and find the new positions of Earth and the comet above.</li><li>Compare the axes. The upper plot shows distances from the Sun along two axes in AU. The lower plot shows angular offsets on the sky in degrees.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/moving-objects/trajectory-sky.webp" aria-label="Enlarge Screenshot for Trace the path against the stars">
+<img src="images/moving-objects/trajectory-sky.webp" loading="lazy" alt="A Sun-centered plot above a star chart. On 7 December 3I/ATLAS lies along a track between the labels for Regulus and Spica.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>At the first exposure the marker is near <strong>RA 11h 38m, Dec +2.60°</strong>. The two paths have different shapes because Sky Track shows the direction from a moving Earth.</p></div>
+<nav class="next" aria-label="Continue from Trace the path against the stars"><a class="choice" href="#trajectory-settings">Adjust the star field and panels <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-follow">Change the camera <span aria-hidden="true">→</span></a><a class="choice" href="#sky-view">Return to the field’s Sky View tab <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="trajectory-settings" aria-labelledby="title-trajectory-settings">
+
+<p class="overline">Explore Trajectory View <span aria-hidden="true">/</span> Step 26</p>
+<h2 tabindex="-1" id="title-trajectory-settings">Adjust labels, stars and info panels</h2>
+<p class="before"><strong>Start here</strong> Click the <strong>gear</strong> beside <strong>Camera</strong> in <a href="#trajectory-overview">Trajectory View</a>. Enlarge the screenshot to read the whole menu.</p>
+<ol class="actions"><li>Turn on <strong>Show Labels</strong>. Try <strong>Show Sample Points</strong> to see the positions used to draw each arc. Set the label <strong>Size</strong> or change the <strong>Asteroids</strong> and <strong>Comets</strong> colors if needed.</li><li>Under <strong>Sky Track</strong>, try <strong>Entire Sky</strong> for context, then <strong>Fit Trajectory</strong> to frame the visible paths. Lower <strong>Star density</strong> or clear <strong>Constellation lines</strong> if the field looks crowded.</li><li>Under <strong>Info panels</strong>, choose <strong>Data</strong> in the <strong>Add</strong> list and click <strong>Add Panel</strong>. Close the menu to see the table.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/moving-objects/trajectory-settings.webp" aria-label="Enlarge Screenshot for Adjust labels, stars and info panels">
+<img src="images/moving-objects/trajectory-settings.webp" loading="lazy" alt="Display settings with Fit Trajectory and Add Panel outlined. Data is selected below the four visible info panels.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>A table appears below the plots. Drag the dividers to give it more space. In the gear menu, select a panel and use <strong>Move Up</strong>, <strong>Move Down</strong> or <strong>Remove</strong> to change the layout. <strong>Reset Layout</strong> restores the original four plots.</p></div>
+<nav class="next" aria-label="Continue from Adjust labels, stars and info panels"><a class="choice" href="#trajectory-data">Jump to the fifth exposure <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-sky">Read Sky Track <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-stream">Explore the meteor controls <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="trajectory-data" aria-labelledby="title-trajectory-data">
+
+<p class="overline">Explore Trajectory View <span aria-hidden="true">/</span> Step 27</p>
+<h2 tabindex="-1" id="title-trajectory-data">Jump to an exposure in the Data table</h2>
+<p class="before"><strong>Start here</strong> <a href="#trajectory-settings">Add the Data panel</a> while the five practice frames are loaded and 3I/ATLAS is the only target.</p>
+<ol class="actions"><li>Drag the divider left to see the full table, or scroll horizontally. Widen <strong>UTC</strong> by dragging its header edge.</li><li>Click <strong>F1</strong>, then <strong>F5</strong>. Check the toolbar time each time you select a row.</li><li>Read <strong>Sun Dist</strong> and <strong>Earth Dist</strong> at the right. The X, Y and Z columns give the positions of the comet and Earth relative to the Sun, in AU.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/moving-objects/trajectory-data.webp" aria-label="Enlarge Screenshot for Jump to an exposure in the Data table">
+<img src="images/moving-objects/trajectory-data.webp" loading="lazy" alt="Five frame times and position vectors with F5 selected. The last two columns show distances from the Sun and Earth.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>F5 moves the clock to <strong>09:10:47 UTC</strong>. Only about nine minutes separate the first and last frames. The distances round to <strong>1.960 AU</strong> and <strong>1.850 AU</strong> throughout, even though the <a href="#blink">comet moves against the stars</a>.</p></div>
+<nav class="next" aria-label="Continue from Jump to an exposure in the Data table"><a class="choice" href="#trajectory-follow">Follow the comet or Earth <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-objects">Add Antiope to the scene <span aria-hidden="true">→</span></a><a class="choice" href="#plot-read">Compare the measured pixels <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="trajectory-follow" aria-labelledby="title-trajectory-follow">
+
+<p class="overline">Explore Trajectory View <span aria-hidden="true">/</span> Step 28</p>
+<h2 tabindex="-1" id="title-trajectory-follow">Keep Earth or the comet in the center</h2>
+<p class="before"><strong>Start here</strong> Return to the <a href="#trajectory-time">first observation</a> with only 3I/ATLAS visible. Use the buttons above the picture to compare the cameras.</p>
+<ol class="actions"><li>Choose <strong>Camera → Object Follow</strong>. Scroll out if necessary to bring Earth into view, then press <strong>Play</strong>.</li><li>Pause, return to the same time and switch to <strong>Earth Follow</strong>. Play again and watch which body stays centered.</li><li>Choose <strong>Orbit Overview</strong> to return to a wider view around the Sun.</li></ol>
+<figure class="capture"><div class="frame-switch" role="group" aria-label="Compare screenshots" hidden><button type="button">Object Follow</button><button type="button">Earth Follow</button></div><a class="enlarge" href="images/moving-objects/trajectory-follow.webp" aria-label="Enlarge Object Follow for Keep Earth or the comet in the center">
+<img src="images/moving-objects/trajectory-follow.webp" loading="lazy" alt="Object Follow centers 3I/ATLAS with Earth and the Sun to its right.">
+<span class="zoom-label">Object Follow · Enlarge screenshot <span aria-hidden="true">↗</span></span></a><a class="enlarge" href="images/moving-objects/trajectory-earth.webp" aria-label="Enlarge Earth Follow for Keep Earth or the comet in the center">
+<img src="images/moving-objects/trajectory-earth.webp" loading="lazy" alt="Earth Follow centers Earth at the same instant, with 3I/ATLAS to the left.">
+<span class="zoom-label">Earth Follow · Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>Object Follow keeps the comet at the center as Earth moves across the scene. Earth Follow keeps Earth centered. Changing the camera leaves the date and the distances unchanged.</p></div>
+<nav class="next" aria-label="Continue from Keep Earth or the comet in the center"><a class="choice" href="#trajectory-objects">Compare two paths in 3D <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-span">Set the dates <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-save">Save a moving view <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="trajectory-span" aria-labelledby="title-trajectory-span">
+
+<p class="overline">Explore Trajectory View <span aria-hidden="true">/</span> Step 29</p>
+<h2 tabindex="-1" id="title-trajectory-span">Choose how much of the path to draw</h2>
+<p class="before"><strong>Start here</strong> Pause <a href="#trajectory-time">playback</a>. Find <strong>Span</strong> at the left end of the toolbar.</p>
+<ol class="actions"><li>Check the window dates in the top line. <strong>Local</strong> adds 45 days before the first observation and 45 days after the last.</li><li>To set your own dates, choose <strong>Custom</strong>. Enter <strong>2025-10-23</strong> in <strong>From</strong> and <strong>2026-01-21</strong> in <strong>To</strong>, then click <strong>Apply</strong>. Dates start at midnight UTC.</li><li>Wait for Horizons to reload. Switch back to <strong>Local</strong> for the practice examples, or try <strong>+/-90d</strong>, <strong>+/-180d</strong>, <strong>1y</strong> or <strong>5y</strong> for longer arcs.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/moving-objects/trajectory-span.webp" aria-label="Enlarge Screenshot for Choose how much of the path to draw">
+<img src="images/moving-objects/trajectory-span.webp" loading="lazy" alt="The Custom span controls show From 2025-10-23, To 2026-01-21 and Apply.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>The window dates and sample count reflect the chosen range. The selected objects stay in the scene. Increasing Span requests more of the path, while Speed changes how quickly you travel along it.</p></div>
+<nav class="next" aria-label="Continue from Choose how much of the path to draw"><a class="choice" href="#trajectory-objects">Add an asteroid <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-planets">See longer planetary arcs <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-save">Export a single pass <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="trajectory-objects" aria-labelledby="title-trajectory-objects">
+
+<p class="overline">Compare orbits and meteor streams <span aria-hidden="true">/</span> Step 30</p>
+<h2 tabindex="-1" id="title-trajectory-objects">Add Antiope to the comet’s scene</h2>
+<p class="before"><strong>Start here</strong> <a href="#trajectory-open">Open Trajectory View</a> with 3I/ATLAS from the practice field. Leave <strong>Span</strong> at <strong>Local</strong>.</p>
+<ol class="actions"><li>Open <strong>Objects</strong> beside the gear. Keep <strong>3I/ATLAS</strong> checked and select <strong>(90) Antiope</strong>. Wait for Horizons to load the second path.</li><li>Reopen <strong>Objects</strong>. Clear Antiope to isolate the comet, then check it again. Watch the first number on the button change.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/moving-objects/trajectory-objects.webp" aria-label="Enlarge Screenshot for Add Antiope to the comet’s scene">
+<img src="images/moving-objects/trajectory-objects.webp" loading="lazy" alt="Objects menu with 3I/ATLAS and (90) Antiope checked. The button reads Objects (2/50).">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p><strong>Objects (2/50)</strong> means two of the 50 available objects are visible in this example. Both appear in the same telescope field. Look at the orange and turquoise arcs to see how far apart they are in space.</p></div>
+<p class="before">You can also select both rows in the main table with <strong>Ctrl-click</strong> before opening Trajectory View. Use <strong>Shift-click</strong> for a range of rows.</p>
+<nav class="next" aria-label="Continue from Add Antiope to the comet’s scene"><a class="choice" href="#trajectory-top">Look from above and from the side <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-nearby">Search beyond the image <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-lookup">Add a body by name <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="trajectory-top" aria-labelledby="title-trajectory-top">
+
+<p class="overline">Compare orbits and meteor streams <span aria-hidden="true">/</span> Step 31</p>
+<h2 tabindex="-1" id="title-trajectory-top">Why do two distant objects look so close?</h2>
+<p class="before"><strong>Start here</strong> Show <a href="#trajectory-objects">3I/ATLAS and Antiope</a> together. Return to the first observation with the arrow beside <strong>UTC</strong>.</p>
+<ol class="actions"><li>Turn on <strong>Periods</strong>. Compare the entries for Earth, Antiope and the comet.</li><li>Select <strong>Camera → Top-Down</strong>. Trace the line from Earth through 3I/ATLAS and imagine extending it toward Antiope. Switch to <strong>Side View</strong> at the same time.</li></ol>
+<figure class="capture"><div class="frame-switch" role="group" aria-label="Compare screenshots" hidden><button type="button">Top-Down</button><button type="button">Side View</button></div><a class="enlarge" href="images/moving-objects/trajectory-top.webp" aria-label="Enlarge Top-Down for Why do two distant objects look so close?">
+<img src="images/moving-objects/trajectory-top.webp" loading="lazy" alt="Top-Down shows 3I/ATLAS between Earth and distant Antiope along nearly the same direction. The period panel lists 5.57 years for Antiope.">
+<span class="zoom-label">Top-Down · Enlarge screenshot <span aria-hidden="true">↗</span></span></a><a class="enlarge" href="images/moving-objects/trajectory-side.webp" aria-label="Enlarge Side View for Why do two distant objects look so close?">
+<img src="images/moving-objects/trajectory-side.webp" loading="lazy" alt="Side View places Antiope, 3I/ATLAS and Earth almost directly above one another, to the right of the Sun.">
+<span class="zoom-label">Side View · Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>In the top view, the asteroid sits much farther along nearly the same line of sight. From the side the markers almost overlap. The orbital periods tell another part of the story. Antiope takes about <strong>5.57 years</strong> to go around the Sun. Interstellar 3I/ATLAS has an <strong>open trajectory</strong>, with no repeating orbital period.</p></div>
+<nav class="next" aria-label="Continue from Why do two distant objects look so close?"><a class="choice" href="#trajectory-planets">Add the planetary orbits <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-nearby">Find another asteroid <span aria-hidden="true">→</span></a><a class="choice" href="#compare-asteroid">Compare the motion in the images <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="trajectory-planets" aria-labelledby="title-trajectory-planets">
+
+<p class="overline">Compare orbits and meteor streams <span aria-hidden="true">/</span> Step 32</p>
+<h2 tabindex="-1" id="title-trajectory-planets">Draw a year of planetary motion</h2>
+<p class="before"><strong>Start here</strong> Start with <a href="#trajectory-objects">both objects visible</a>. Select <strong>Orbit Overview</strong> and set <a href="#trajectory-span">Span</a> to <strong>+/-180d</strong>. Allow time for the longer paths to load.</p>
+<ol class="actions"><li>Check <strong>Planets</strong>. Wait for the planet data, then scroll in toward the Sun until you can separate Mercury, Venus, Earth and Mars.</li><li>Turn on <strong>Periods</strong>. Compare the orbital periods of Mercury and Jupiter with the roughly 360 days in the window. Rotate the view to separate overlapping labels.</li><li>Set <strong>Speed</strong> to <strong>30 d/s</strong> and play. Follow Mercury for a few seconds, then look at Jupiter.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/moving-objects/trajectory-planets.webp" aria-label="Enlarge Screenshot for Draw a year of planetary motion">
+<img src="images/moving-objects/trajectory-planets.webp" loading="lazy" alt="A 360-day window shows the inner orbits, the arcs of Mars, Jupiter and Antiope, and the long turquoise path of 3I/ATLAS. Mercury’s period is 88 days and Jupiter’s is about 12 years.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>The same time span draws several circuits for Mercury, almost a full circle for Earth and only a short arc for Jupiter. Zoom out to find the outer planets. The list gives their periods even when they are outside your current view.</p></div>
+<nav class="next" aria-label="Continue from Draw a year of planetary motion"><a class="choice" href="#trajectory-nearby">Search around the practice image <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-lookup">Find Phaethon <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-save">Export an orbit animation <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="trajectory-nearby" aria-labelledby="title-trajectory-nearby">
+
+<p class="overline">Compare orbits and meteor streams <span aria-hidden="true">/</span> Step 33</p>
+<h2 tabindex="-1" id="title-trajectory-nearby">Search just outside the image</h2>
+<p class="before"><strong>Start here</strong> <a href="#trajectory-open">Open Trajectory View</a> from the practice field. Turn off <strong>Planets</strong> and return to <strong>Local</strong> for a shorter search example.</p>
+<ol class="actions"><li>Open <strong>Objects</strong> and go to the bottom of the list. Choose <strong>Nearby Search…</strong>.</li><li>Set <strong>Radius</strong> to <strong>3.0 deg</strong> and <strong>Max predicted mag</strong> to <strong>16.0 mag</strong>. Click <strong>Search Nearby</strong>.</li><li>Read <strong>Distance</strong> and <strong>In Image</strong>. Select an object such as <strong>(65) Cybele</strong> and click <strong>Add Selected</strong> to draw its path. Use <strong>Objects</strong> to hide it afterward.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/moving-objects/trajectory-nearby.webp" aria-label="Enlarge Screenshot for Search just outside the image">
+<img src="images/moving-objects/trajectory-nearby.webp" loading="lazy" alt="Nearby Field Search shows four rows outside the image, including Cybele at 2.24 degrees and Siwa at 2.76 degrees.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>This search returned four additional objects. Cybele was 2.24° from the center of the field and outside the image. Here Distance is an angle on the sky. Adding a path to the scene does not establish a detection in the exposure.</p></div>
+<p class="before">Results can change with the catalogue. If the list is empty, increase the radius or raise the magnitude limit to include fainter objects.</p>
+<nav class="next" aria-label="Continue from Search just outside the image"><a class="choice" href="#trajectory-lookup">Search by name instead <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-objects">Choose which paths to show <span aria-hidden="true">→</span></a><a class="choice" href="#discover-open">Search the actual images for movers <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="trajectory-lookup" aria-labelledby="title-trajectory-lookup">
+
+<p class="overline">Compare orbits and meteor streams <span aria-hidden="true">/</span> Step 34</p>
+<h2 tabindex="-1" id="title-trajectory-lookup">Find Phaethon with Lookup</h2>
+<p class="before"><strong>Start here</strong> Open <strong>Trajectory View</strong> with an internet connection. You can start from the <a href="#launch">empty workspace</a> with no files or use the practice scene.</p>
+<ol class="actions"><li>Click <strong>Lookup</strong> beside <strong>Objects</strong>. In <strong>Object Lookup</strong>, enter <strong>Phaethon</strong> in <strong>Name</strong> and click <strong>Lookup</strong>. You can also search by designation or keyword.</li><li>Select <strong>3200 Phaethon (1983 TB)</strong> and click <strong>Add Selected</strong>. Wait for its path to load.</li><li>Open <strong>Objects</strong> and leave just Phaethon checked. Turn off <strong>Planets</strong> and <strong>Periods</strong> for a clear view.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/moving-objects/trajectory-lookup.webp" aria-label="Enlarge Screenshot for Find Phaethon with Lookup">
+<img src="images/moving-objects/trajectory-lookup.webp" loading="lazy" alt="The Object Lookup window shows Phaethon in the Name field, the selected asteroid 3200 Phaethon and the Add Selected button.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>Phaethon appears in the scene and <strong>Meteor Stream</strong> becomes available. The example says <strong>Outside field</strong> because Phaethon lies far from the practice image. Starting without files gives you a different observing date.</p></div>
+<nav class="next" aria-label="Continue from Find Phaethon with Lookup"><a class="choice" href="#trajectory-stream">Reveal the Geminids <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-nearby">Search around a field <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-span">Choose dates for another object <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="trajectory-stream" aria-labelledby="title-trajectory-stream">
+
+<p class="overline">Compare orbits and meteor streams <span aria-hidden="true">/</span> Step 35</p>
+<h2 tabindex="-1" id="title-trajectory-stream">See where Earth meets the Geminids</h2>
+<p class="before"><strong>Start here</strong> Show <a href="#trajectory-lookup">3200 Phaethon</a> in <strong>Orbit Overview</strong>. <strong>Meteor Stream</strong> is enabled only for recognized shower parents. It may already be checked.</p>
+<ol class="actions"><li>Clear <strong>Meteor Stream</strong>. Locate orange Phaethon and the blue arc of Earth. Now check <strong>Meteor Stream</strong> and zoom out until the whole loop fits.</li><li>Rotate the view to inspect the highlighted region near Earth’s orbit. Compare the two screenshots below at the same time and camera angle.</li><li>Open the <a href="#trajectory-settings">gear menu</a>. Try <strong>Point density</strong> and <strong>Trail thickness</strong>. Switch <strong>Orbit guide line</strong> and <strong>Glow</strong> off to see the particles alone. Use <strong>Animate debris</strong> and <strong>Drift speed</strong> to explore their motion.</li></ol>
+<figure class="capture"><div class="frame-switch" role="group" aria-label="Compare screenshots" hidden><button type="button">Geminids on</button><button type="button">Stream off</button></div><a class="enlarge" href="images/moving-objects/trajectory-stream.webp" aria-label="Enlarge Geminids on for See where Earth meets the Geminids">
+<img src="images/moving-objects/trajectory-stream.webp" loading="lazy" alt="The Geminids stream forms a loop around the Sun, with a highlighted region by Earth’s path and Phaethon near the opposite end.">
+<span class="zoom-label">Geminids on · Enlarge screenshot <span aria-hidden="true">↗</span></span></a><a class="enlarge" href="images/moving-objects/trajectory-parent.webp" aria-label="Enlarge Stream off for See where Earth meets the Geminids">
+<img src="images/moving-objects/trajectory-parent.webp" loading="lazy" alt="At the same time with Meteor Stream off, Phaethon and Earth remain visible without the debris loop.">
+<span class="zoom-label">Stream off · Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>The bright loop illustrates debris distributed along Phaethon’s orbit. Earth can pass through that debris while the asteroid itself is far away. The dots illustrate the Geminids and cannot predict individual meteors or shower strength.</p></div>
+<p class="before">For a second example, use <strong>Lookup</strong> to find <strong>109P/Swift-Tuttle</strong>, the parent comet of the Perseids.</p>
+<nav class="next" aria-label="Continue from See where Earth meets the Geminids"><a class="choice" href="#trajectory-save">Save a picture or movie <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-lookup">Try another shower parent <span aria-hidden="true">→</span></a><a class="choice" href="#discover-open">Return to the image search <span aria-hidden="true">→</span></a>
+<a class="back-topics" href="#tasks">Browse all steps</a></nav>
+</article><article class="lesson" id="trajectory-save" aria-labelledby="title-trajectory-save">
+
+<p class="overline">Compare orbits and meteor streams <span aria-hidden="true">/</span> Step 36</p>
+<h2 tabindex="-1" id="title-trajectory-save">Save the 3D scene or a full pass</h2>
+<p class="before"><strong>Start here</strong> Pause <a href="#trajectory-open">Trajectory View</a> and frame the scene. To match the example, use 3I/ATLAS alone, <strong>Orbit Overview</strong>, <strong>Local</strong> and <strong>30 d/s</strong>.</p>
+<ol class="actions"><li>Click <strong>Save</strong> beside <strong>Lookup</strong> in the 3D window. Choose <strong>Trajectory view only</strong> for the scene or <strong>Trajectory view + info panel</strong> to include the plots.</li><li>Choose <strong>PNG</strong> or <strong>JPG</strong> for the current instant. For a movie, select <strong>GIF</strong> or <strong>MP4</strong>. Set <strong>Camera motion</strong> to <strong>Fixed</strong> for the example, <strong>Slow orbit</strong> for a rotating view or <strong>Object chase</strong> to follow the target.</li><li>Check the estimated size and duration. Click <strong>Save</strong>, pick a destination and filename, then click <strong>Save</strong> again. Wait for the export to finish and open the file.</li></ol>
+<figure class="capture"><a class="enlarge" href="images/moving-objects/trajectory-save.webp" aria-label="Enlarge Screenshot for Save the 3D scene or a full pass">
+<img src="images/moving-objects/trajectory-save.webp" loading="lazy" alt="Save Trajectory View set to include the info panel and export a fixed-camera GIF at 30 days per second, with 45 frames over three seconds.">
+<span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
+<div class="checkpoint"><strong>What you should see</strong><p>The GIF below covers the whole Local window in about three seconds. Watch the comet pass through the scene as the plot markers move. For a longer movie, lower <strong>Speed</strong> before opening Save.</p><a class="sample" href="examples/3i-atlas-trajectory.gif">Watch the 3I/ATLAS trajectory with its plots (GIF, 3.3 MB) ↗</a></div>
+<nav class="next" aria-label="Continue from Save the 3D scene or a full pass"><a class="choice" href="#trajectory-span">Change the movie dates <span aria-hidden="true">→</span></a><a class="choice" href="#export-blink">Save a blink of the real exposures <span aria-hidden="true">→</span></a><a class="choice" href="#discover-open">Look for other movers <span aria-hidden="true">→</span></a>
 <a class="back-topics" href="#tasks">Browse all steps</a></nav>
 </article><article class="lesson" id="discover-open" aria-labelledby="title-discover-open">
 
-<p class="overline">Search for other movers <span aria-hidden="true">/</span> Step 21</p>
+<p class="overline">Search for other movers <span aria-hidden="true">/</span> Step 37</p>
 <h2 tabindex="-1" id="title-discover-open">Start a search for additional movers</h2>
 <p class="before"><strong>Start here</strong> <a href="#generate">Generate has finished</a> for your folder. Use at least three solved frames for the default search. Let any blink preload finish.</p>
 <ol class="actions"><li>Click <strong>Discover</strong> in the workflow row. If CAst offers an earlier result, choose <strong>Run New Scan</strong> for a fresh search or <strong>Restore Last Result</strong> to review it.</li><li>If the button is disabled, hover over it for the missing requirement. For a mixed folder, select a single filter/exposure group. The practice folder has only one group.</li></ol>
@@ -271,7 +475,7 @@
 <a class="back-topics" href="#tasks">Browse all steps</a></nav>
 </article><article class="lesson" id="discover-options" aria-labelledby="title-discover-options">
 
-<p class="overline">Search for other movers <span aria-hidden="true">/</span> Step 22</p>
+<p class="overline">Search for other movers <span aria-hidden="true">/</span> Step 38</p>
 <h2 tabindex="-1" id="title-discover-options">Run a quick practice scan</h2>
 <p class="before"><strong>Start here</strong> The <a href="#discover-open">Discover Pipeline dialog</a> is open for the five-frame practice folder.</p>
 <ol class="actions"><li>Set <strong>Preset</strong> to <strong>Fast scan</strong>.</li><li>Set <strong>Alignment</strong> to <strong>Already aligned</strong>. These example exposures were registered to the same star grid. For a different sequence with drifting stars, choose <strong>Align first</strong>.</li><li>Set <strong>Working Binning</strong> to <strong>4x4</strong>. This combines neighboring pixels for a smaller working image.</li><li>Clear <strong>If no candidates are found, retry automatically with the detailed full-resolution search</strong> for this short practice scan.</li><li>Click <strong>Run Discover</strong>. Leave the progress window open until the batch finishes. If you enabled a final synthetic sweep separately, choose <strong>No</strong> at its prompt to inspect residual-only results.</li></ol>
@@ -283,7 +487,7 @@
 <a class="back-topics" href="#tasks">Browse all steps</a></nav>
 </article><article class="lesson" id="discover-results" aria-labelledby="title-discover-results">
 
-<p class="overline">Search for other movers <span aria-hidden="true">/</span> Step 23</p>
+<p class="overline">Search for other movers <span aria-hidden="true">/</span> Step 39</p>
 <h2 tabindex="-1" id="title-discover-results">Read the discovery results</h2>
 <p class="before"><strong>Start here</strong> A <a href="#discover-options">Discover scan</a> has completed, or you restored a previous scan for the same group.</p>
 <ol class="actions"><li>Click <strong>Known Recovered</strong> to see catalogue objects the independent motion search linked across frames. The adjacent <strong>Known Missed</strong> tab lists predictions it did not recover.</li><li>Click <strong>Potential Discoveries</strong> to review stronger unmatched tracks. Use the number in parentheses to see whether there are any rows to inspect.</li><li>Click <strong>Borderline Review</strong> to see less consistent tracks. Follow up any interesting row by checking its position in the original images across several frames.</li></ol>
@@ -295,7 +499,7 @@
 <a class="back-topics" href="#tasks">Browse all steps</a></nav>
 </article><article class="lesson" id="discover-csv" aria-labelledby="title-discover-csv">
 
-<p class="overline">Search for other movers <span aria-hidden="true">/</span> Step 24</p>
+<p class="overline">Search for other movers <span aria-hidden="true">/</span> Step 40</p>
 <h2 tabindex="-1" id="title-discover-csv">Save a discovery summary</h2>
 <p class="before"><strong>Start here</strong> The <a href="#discover-results">Discover Results window</a> is open.</p>
 <ol class="actions"><li>Click <strong>Export…</strong> in the results window.</li><li>Choose <strong>Summary CSV…</strong>. Pick a folder, give the file a name, and click <strong>Save</strong>. Use <strong>Benchmark CSV…</strong> for individual known-object recovery rows or <strong>Candidate Review CSV…</strong> for candidate rows.</li></ol>
@@ -307,7 +511,7 @@
 <a class="back-topics" href="#tasks">Browse all steps</a></nav>
 </article><article class="lesson" id="export-image" aria-labelledby="title-export-image">
 
-<p class="overline">Save an image or animation <span aria-hidden="true">/</span> Step 25</p>
+<p class="overline">Save an image or animation <span aria-hidden="true">/</span> Step 41</p>
 <h2 tabindex="-1" id="title-export-image">Export the current image</h2>
 <p class="before"><strong>Start here</strong> The <a href="#generate">source image</a> is open. Select and <a href="#center">center</a> the object if you want a marked close-up.</p>
 <ol class="actions"><li>Click <strong>Export</strong> on the image toolbar.</li><li>Choose <strong>Image…</strong>. The current framing, stretch and visible overlays determine how the exported view looks.</li></ol>
@@ -319,7 +523,7 @@
 <a class="back-topics" href="#tasks">Browse all steps</a></nav>
 </article><article class="lesson" id="save-file" aria-labelledby="title-save-file">
 
-<p class="overline">Save an image or animation <span aria-hidden="true">/</span> Step 26</p>
+<p class="overline">Save an image or animation <span aria-hidden="true">/</span> Step 42</p>
 <h2 tabindex="-1" id="title-save-file">Name and save the still image</h2>
 <p class="before"><strong>Start here</strong> You chose <a href="#export-image">Export → Image…</a> in the image toolbar.</p>
 <ol class="actions"><li>In the save dialog, choose a destination folder. In <strong>File name</strong> type <strong>3I-ATLAS-frame-01.png</strong>. Leave <strong>PNG Files</strong> selected.</li><li>Click <strong>Save</strong>. Open that PNG in your image viewer and compare the visible star field and marker with the app.</li></ol>
@@ -331,7 +535,7 @@
 <a class="back-topics" href="#tasks">Browse all steps</a></nav>
 </article><article class="lesson" id="export-blink" aria-labelledby="title-export-blink">
 
-<p class="overline">Save an image or animation <span aria-hidden="true">/</span> Step 27</p>
+<p class="overline">Save an image or animation <span aria-hidden="true">/</span> Step 43</p>
 <h2 tabindex="-1" id="title-export-blink">Export a blink animation</h2>
 <p class="before"><strong>Start here</strong> A <a href="#choose-folder">sequence</a> of at least two frames is loaded. Choose the framing, target marker and tracking state you want to share.</p>
 <ol class="actions"><li>Click <strong>Export</strong> on the image toolbar.</li><li>Choose <strong>Blink…</strong>. Select <strong>Animated GIF Files</strong> for a looping image or <strong>MP4 Video Files</strong> for a video. Pick a folder, enter a filename such as <strong>3I-ATLAS-blink.gif</strong>, then click <strong>Save</strong>.</li><li>Wait for export to finish. Open the saved file and check that the star field or the tracked target moves as you intended.</li></ol>
@@ -339,7 +543,7 @@
 <img src="images/moving-objects/export-blink.webp" loading="lazy" alt="Export menu with Blink highlighted between Image and Trail.">
 <span class="zoom-label">Enlarge screenshot <span aria-hidden="true">↗</span></span></a></figure>
 <div class="checkpoint"><strong>What you should see</strong><p>The five-frame example exported as an animated GIF. A still frame can be saved separately from the same menu.</p><a class="sample" href="examples/3i-atlas-blink.gif">View the five-frame blink animation ↗</a></div>
-<nav class="next" aria-label="Continue from Export a blink animation"><a class="choice" href="#blink">Adjust how the blink plays <span aria-hidden="true">→</span></a><a class="choice" href="#export-image">Save a still image <span aria-hidden="true">→</span></a>
+<nav class="next" aria-label="Continue from Export a blink animation"><a class="choice" href="#blink">Adjust how the blink plays <span aria-hidden="true">→</span></a><a class="choice" href="#export-image">Save a still image <span aria-hidden="true">→</span></a><a class="choice" href="#trajectory-save">Export a 3D trajectory instead <span aria-hidden="true">→</span></a>
 <a class="back-topics" href="#tasks">Browse all steps</a></nav>
 </article></div></div>
 </main><dialog aria-labelledby="viewer-title"><div class="viewer-head"><strong id="viewer-title">Screenshot</strong>

@@ -63,6 +63,8 @@ def _request(action, target, token):
                      QNetworkRequest.RedirectPolicy.ManualRedirectPolicy)
     req.setRawHeader(b"Content-Type", b"application/json")
     req.setRawHeader(b"Accept", b"application/json")
+    if action == "catalog":
+        req.setRawHeader(b"X-CAst-Campaigns", b"1")
     if action not in _PUBLIC:
         req.setRawHeader(b"Authorization", b"Bearer " + token)
     return req, method.encode("ascii")

@@ -25,7 +25,7 @@ OBSERVING = {
         "hero": "3i-atlas-motion.webp",
         "hero_alt": "Two exposures of the same field nine minutes apart. The marked comet shifts down and to the right while the star at the right edge stays in place.",
         "headline": "Find a moving object",
-        "description": "Locate a predicted comet in a star field, then follow its motion from one exposure to the next.",
+        "description": "Find a comet in five exposures, then compare its path with an asteroid’s in Trajectory View.",
         "own": "To follow with your own images, use separate, time-stamped exposures of the same field through one filter. Plate-solved images let CAst place the predicted objects on the sky. The list of objects depends on where and when you observed.",
         "reference": "asteroid_comet_detection",
     },
@@ -64,6 +64,10 @@ SKY_GUIDES = {
     "distance-map": (
         "Distance Map", "Explore the depth of the M46 field",
         "Use Gaia distances to separate nearby stars from more distant stars along the same line of sight.",
+    ),
+    "deep-stack": (
+        "Deep Stack", "Stack four exposures of NGC 7331",
+        "Align the galaxy images, track signal and noise, and export the growing stack as a GIF or MP4.",
     ),
 }
 
@@ -108,12 +112,14 @@ PACKS = {
 }
 GUIDE_PACKS = {"photometry":"ae-uma-practice", "moving-objects":"3i-atlas-practice",
                "exoplanet-transit":"hat-p-32b",
-               **{key:"m46" for key in SKY_GUIDES}, "sky-atlas":"lagoon-overlay"}
+               **{key:"m46" for key in ("sky-explorer", "hr-diagram", "distance-map")},
+               "sky-atlas":"lagoon-overlay", "deep-stack":"sn2025rbs-practice"}
 FULL_PACKS = {"photometry":"ae-uma-full", "moving-objects":"3i-atlas-full"}
 FILE_STEPS = {"photometry":"choose-folder", "moving-objects":"practice-files", "sky-explorer":"open-file",
-              "exoplanet-transit":"choose-folder",
+              "exoplanet-transit":"choose-folder", "deep-stack":"files",
               "sky-atlas":"choose-image", "hr-diagram":"choose-file", "distance-map":"choose"}
 PACK_HELP = {
+    "deep-stack":"Extract the SN2025rbs ZIP and open **NGC 7331 practice** for four five-minute exposures. You can also [compare the first and last frames](#result) without downloading the ZIP.",
     "exoplanet-transit":"Extract the ZIP to follow along in CAst, or [explore the measured curve](#residuals) here without downloading the images.",
     "photometry":"Choose the 24-frame practice set for a quick run or the 158-frame sequence to reproduce the full night. Extract your ZIP and open its folder in CAst.",
     "moving-objects":"The practice set contains the five exposures used in the walkthrough. To track the comet across the full night, extract the 76-frame sequence and open the 3I ATLAS full folder instead.",
@@ -213,7 +219,8 @@ def article(course, step, group, number):
     example = ""
     if "example" in step:
         artifact = step["example"]
-        example = f'<a class="sample" href="examples/{escape(artifact["file"])}">{escape(artifact["label"])} ↗</a>'
+        download_attr = " download" if artifact.get("download") else ""
+        example = f'<a class="sample" href="examples/{escape(artifact["file"])}"{download_attr}>{escape(artifact["label"])} ↗</a>'
     notes = "".join(f'<p class="before">{inline(note)}</p>\n' for note in step.get("notes", []))
     upcoming = f'<p class="checkpoint" style="margin-bottom:1.25rem">{inline(step["upcoming"])}</p>\n' if "upcoming" in step else ""
     position = escape(step["unnumbered"]) if "unnumbered" in step else f"Step {number:02}"
@@ -231,8 +238,12 @@ def article(course, step, group, number):
 
 
 def course_page(key, data, steps):
-    reference_file = (OBSERVING[key]["reference"] if key in OBSERVING else SIMULATIONS[key][3]
-                      if key in SIMULATIONS else key.replace("-", "_"))
+    if key in OBSERVING:
+        reference_file = OBSERVING[key]["reference"]
+    elif key in SIMULATIONS:
+        reference_file = SIMULATIONS[key][3]
+    else:
+        reference_file = "astrostack" if key == "deep-stack" else key.replace("-", "_")
     reference = f"{REFERENCE_ROOT}{reference_file}.md"
     reference_label = "Full mode reference"
     if key == "research-network":
@@ -274,12 +285,16 @@ def course_page(key, data, steps):
 
 
 def course_card(key, field, headline, description, detail):
+    href = f"{key}.html"
+    image = "deep-stack.png" if key == "deep-stack" else f"{key}.webp"
     packs = (mapping[key] for mapping in (FULL_PACKS, GUIDE_PACKS) if key in mapping)
     resource = ''.join(f'<div class="tile-resource">{download(pack)}</div>' for pack in packs)
     if key == "exoplanet-transit":
         resource += '<div class="tile-resource"><a href="exoplanet-transit.html#residuals">Explore the interactive light curve →</a></div>'
-    return f"""<article class="guide-tile"><a class="course-card" href="{key}.html">
-<img class="card-art art-{key}" src="images/cards/{key}.webp?v=2" loading="lazy" alt="">
+    elif key == "moving-objects":
+        resource += '<div class="tile-resource"><a href="moving-objects.html#trajectory-open">Explore Trajectory View in 3D →</a></div>'
+    return f"""<article class="guide-tile"><a class="course-card" href="{escape(href)}">
+<img class="card-art art-{key}" src="images/cards/{escape(image)}?v=2" loading="lazy" alt="">
 <div class="card-copy"><p class="overline">{escape(field)}</p><h3>{escape(headline)}</h3><p>{escape(description)}</p>
 <div class="card-bottom"><span>{escape(detail)}</span><b>Open guide →</b></div></div></a>{resource}</article>"""
 
@@ -299,7 +314,10 @@ def dataset_library():
             contents += " · 6 h 07 min. Reference.csv includes the transit fit and residuals."
         if key=="m46":
             contents += " for Sky Explorer, HR Diagram, and Distance Map."
-        rows.append(f'<li><div><strong>{name}</strong><p>{contents}</p><a href="{url}">{label} →</a></div>{download(key)}</li>')
+        links = f'<a href="{url}">{label} →</a>'
+        if key == "sn2025rbs-practice":
+            links += ' <a href="deep-stack.html#files">Stack the four exposures →</a>'
+        rows.append(f'<li><div><strong>{name}</strong><p>{contents}</p>{links}</div>{download(key)}</li>')
     return '<section class="wrap chooser library" id="datasets"><h2>Example datasets</h2><p>Download a ZIP and extract it before opening the files in CAst. Each guide shows which file or folder to select.</p><ul>'+''.join(rows)+'</ul></section>'
 
 def home_page(step_counts):

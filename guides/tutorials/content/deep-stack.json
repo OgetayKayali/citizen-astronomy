@@ -1,0 +1,570 @@
+{
+  "title": "Deep Stack",
+  "intro": "Align four exposures of NGC 7331, measure signal and noise, and watch a five-minute image become a twenty-minute stack in a GIF or MP4.",
+  "dataset": "Four 300-second FITS images in the NGC 7331 practice folder from the SN2025rbs ZIP.",
+  "outcome": "Export a cumulative stacking movie with a live chart and reuse your layout on another sequence.",
+  "groups": [
+    {
+      "title": "Open the galaxy images",
+      "steps": [
+        {
+          "id": "launcher",
+          "title": "Enter Deep Stack",
+          "requires": "Start Citizen Astronomy (CAst). You’ll turn four five-minute exposures of NGC 7331 into a four-second movie.",
+          "actions": [
+            "On the Home screen, find **Explore & Process** and click **Deep Stack**. If you’re already working in another mode, choose **Mode → Deep Stack**.",
+            "Look for **Open**, **Stack**, **Crop** and **Display** above the workspace. Each frame of the finished movie will show the average of all the exposures added so far."
+          ],
+          "check": "**Open** is available. **Stack** stays dim until you load a folder.",
+          "image": "launcher.webp",
+          "alt": "Deep Stack highlighted at the right end of the Explore & Process row, next to Distance Map.",
+          "links": [
+            {
+              "id": "files",
+              "label": "Get the practice images"
+            },
+            {
+              "id": "open",
+              "label": "I have a folder ready"
+            },
+            {
+              "id": "result",
+              "label": "See the finished stack"
+            }
+          ]
+        },
+        {
+          "id": "files",
+          "title": "Unpack the four exposures",
+          "requires": "Use **Download SN2025rbs** at the top of this guide. The ZIP takes its name from a supernova in the field. Here you’ll measure the galaxy’s bright center.",
+          "actions": [
+            "Extract the ZIP to a folder where you can save files. Open **NGC 7331 practice** in your file manager.",
+            "Sort by **Name**. Look for two files dated **20250731** and two dated **20251117**. The **300.0s** in each name means five minutes of exposure.",
+            "Keep all four files together. CAst reads them in filename order, so the July pair comes first even though the November frame numbers start again at 0001."
+          ],
+          "check": "Four **.fit** files sit directly inside **NGC 7331 practice**. Together they give 20 minutes of exposure.",
+          "image": "files.webp",
+          "alt": "The four NGC 7331 FITS files in filename order, with July frames 0004 and 0005 followed by November frames 0001 and 0002.",
+          "links": [
+            {
+              "id": "open",
+              "label": "Open the folder in CAst"
+            }
+          ],
+          "notes": [
+            "For your own sequence, group exposures of the same field and filter. Use images with a sky coordinate solution in every frame, or use images already registered to the same pixel grid. [Check how alignment works](#align)."
+          ]
+        },
+        {
+          "id": "open",
+          "title": "Start the folder picker",
+          "requires": "Return to Deep Stack. If you already have a layout you want to keep, [save a preset](#preset) before opening another folder.",
+          "actions": [
+            "Click **Open** at the upper left. You can also choose **File → Open Folder** or press **Ctrl+Shift+O**.",
+            "Navigate to the location where you extracted the ZIP."
+          ],
+          "check": "CAst asks for a Deep Stack image folder. The dialog may show just folders even when the images are present.",
+          "image": "open.webp",
+          "alt": "Open highlighted on the Deep Stack toolbar before any frames are loaded.",
+          "links": [
+            {
+              "id": "choose",
+              "label": "Select NGC 7331 practice"
+            }
+          ]
+        },
+        {
+          "id": "choose",
+          "title": "Select the folder containing the images",
+          "requires": "Find the extracted **NGC 7331 practice** folder in the picker.",
+          "actions": [
+            "Select **NGC 7331 practice** itself. CAst reads files at this level only and skips subfolders.",
+            "Confirm with **Choose** or **Select Folder**, depending on your operating system. Wait for the first exposure to load."
+          ],
+          "check": "The galaxy appears in a field of stars. If CAst reports no supported images, [check where the four files are](#files) and open their immediate folder.",
+          "image": "choose.webp",
+          "alt": "The directory field reads NGC 7331 practice beside the highlighted Choose button.",
+          "links": [
+            {
+              "id": "reference",
+              "label": "Check the preview"
+            }
+          ]
+        },
+        {
+          "id": "reference",
+          "title": "Read the first frame",
+          "requires": "Look at the image pane and the two counters at its upper right.",
+          "actions": [
+            "Check that the toolbar reports **Frames: 4**. This is the number of source files CAst found.",
+            "Find the bright, tilted galaxy near the middle. This first image sets the grid for alignment and the position of any crop or labels.",
+            "Read **1/4** and **Integration 00h05m** on the **Stack SNR** card. The single yellow dot is the first measurement of the signal-to-noise ratio (SNR). The curve grows during export."
+          ],
+          "check": "Four images are loaded and the preview shows one five-minute exposure. If the count is wrong, [check the selected folder](#choose).",
+          "image": "reference.webp",
+          "alt": "First NGC 7331 exposure with Frames: 4 above the image and the initial one-point Stack SNR chart showing 1/4.",
+          "links": [
+            {
+              "id": "display",
+              "label": "Inspect the galaxy"
+            },
+            {
+              "id": "preset",
+              "label": "Use the example layout"
+            },
+            {
+              "id": "stack",
+              "label": "Export with the default chart"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Choose what to measure",
+      "steps": [
+        {
+          "id": "display",
+          "title": "Inspect the center of NGC 7331",
+          "requires": "The first exposure is visible. Use the view controls to find the galaxy and a patch of sky nearby.",
+          "actions": [
+            "Choose the **Hand** above the image. Point at the galaxy and roll the mouse wheel to zoom. Drag to pan.",
+            "Open **Display** and choose **Auto Stretch**. Look for the bright central oval and the fainter disk extending to either side.",
+            "Use **Reset View** to fit the full field again. If you experimented with **Curves** or **Invert**, use **Reset Display** and reselect **Auto Stretch** for this example."
+          ],
+          "check": "The full star field fits in the pane. The movie uses your stretch, curves and inversion. To change which part of the field it includes, use **Crop**.",
+          "image": "display.webp",
+          "alt": "Display menu with Auto Stretch and Reset View highlighted beside Curves, Invert and Reset Display.",
+          "links": [
+            {
+              "id": "crop",
+              "label": "Try a crop and reset it"
+            },
+            {
+              "id": "signal",
+              "label": "Keep the full frame"
+            }
+          ]
+        },
+        {
+          "id": "crop",
+          "title": "Try a tighter field, then reset it",
+          "requires": "This step is optional. Set the crop before positioning your labels and measuring regions.",
+          "actions": [
+            "Click **Crop** and drag a wide rectangle around the galaxy. Leave room for some dark sky and a few bright stars.",
+            "Release to apply the crop. Compare the two views below. A crop limits the area CAst uses for alignment, measurement and export. A chart near the original edge can fall outside the new frame.",
+            "Click **Reset** where the **Crop** button was. The rest of this example uses the full 1024 × 864 image."
+          ],
+          "check": "The button reads **Crop** again and the original field returns. On other datasets, keeping a crop can help when the exposures overlap only near the center.",
+          "image": "crop.webp",
+          "alt": "An amber crop rectangle surrounds the galaxy and nearby stars before the mouse button is released.",
+          "links": [
+            {
+              "id": "signal",
+              "label": "Mark the galaxy core"
+            }
+          ],
+          "imageLabel": "Draw the crop",
+          "comparison": {
+            "label": "After release",
+            "image": "cropped.webp",
+            "alt": "The smaller field fills the preview and the Crop button now reads Reset."
+          }
+        },
+        {
+          "id": "signal",
+          "title": "Mark the galaxy’s signal",
+          "requires": "Fit the full field, then look for the pair of **S** and **B** buttons above the image.",
+          "actions": [
+            "Click **S** on the top toolbar. The **S** under **Functions** on the left has a different job. It places a value label.",
+            "Drag a small horizontal rectangle around the bright nucleus. Aim for about twice as much width as height, with the brightest part in the middle.",
+            "If the box includes a bright foreground star, select **S** again and redraw it."
+          ],
+          "check": "A green box encloses the nucleus. **Signal region** appears in **Layers**. CAst still uses whole-image statistics until you add the background box.",
+          "image": "signal.webp",
+          "alt": "The top S tool is highlighted and a narrow green rectangle covers the bright core of NGC 7331.",
+          "links": [
+            {
+              "id": "background",
+              "label": "Measure nearby sky"
+            }
+          ]
+        },
+        {
+          "id": "background",
+          "title": "Sample the background sky",
+          "requires": "Keep the green box over the nucleus. Find a dark gap between the stars above and to its right.",
+          "actions": [
+            "Click **B** beside **S** on the top toolbar. Drag a small rectangle in the gap, clear of the galaxy’s faint disk and any obvious stars.",
+            "Look under **Layers** for both **Signal region** and **Background region**. Redraw **B** if it crosses a star.",
+            "Check the first point on **Stack SNR**. CAst subtracts the median sky level from the mean in the green box. It divides that signal by the noise estimated from pixel variations in the orange box."
+          ],
+          "check": "Both rectangles remain visible and will appear in the movie. The example starts near **46.5** with the supplied preset. Moving either box can change that value.",
+          "image": "background.webp",
+          "alt": "The B tool is selected and an orange background rectangle lies above and right of the green signal rectangle.",
+          "links": [
+            {
+              "id": "resize",
+              "label": "Make the chart easier to read"
+            },
+            {
+              "id": "preset",
+              "label": "Match the exact regions"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Build the overlay",
+      "steps": [
+        {
+          "id": "resize",
+          "title": "Enlarge the Stack SNR chart",
+          "requires": "Find the small chart at the upper right. If you hid it, click **Show Info** below **Layers**.",
+          "actions": [
+            "Choose the **Mouse** arrow beside the Hand tool. Click the **Stack SNR** card so its corner handles appear.",
+            "Drag the lower-left handle down and left until the chart spans about a third of the image width. Keep it clear of the orange sky box.",
+            "Drag inside the card to reposition it. Leave a small margin at the top and right so the whole card fits in the movie."
+          ],
+          "check": "The chart, integration time and frame count are readable together. The galaxy and both measurement boxes are still visible.",
+          "image": "resize.webp",
+          "alt": "The Mouse tool is active and corner handles surround the enlarged Stack SNR card above the orange sky box.",
+          "links": [
+            {
+              "id": "plot",
+              "label": "Check the plot axes"
+            }
+          ]
+        },
+        {
+          "id": "plot",
+          "title": "Choose what the curve shows",
+          "requires": "Select **Plot: Stack SNR** in **Layers** and find **Plot Properties** on the left.",
+          "actions": [
+            "Under **Data**, keep **Title** as **Stack SNR**. Set **X metric** to **Frame count** and **Y metric** to **SNR**.",
+            "Leave the axis labels blank to use CAst’s captions. The horizontal axis will count exposures. The vertical axis will show how clearly the galaxy core stands out against the sky noise.",
+            "To explore another measurement, try **Noise** for the Y metric, then restore **SNR**. The first point alone won’t show a trend."
+          ],
+          "check": "The chart reads **Stacked frames** along the bottom and **SNR** on the left. Its footer still shows the integration time and count.",
+          "image": "plot.webp",
+          "alt": "Plot Properties with Frame count selected for X metric and SNR selected for Y metric.",
+          "links": [
+            {
+              "id": "values",
+              "label": "Show live signal and noise"
+            },
+            {
+              "id": "stack",
+              "label": "Export just the chart and regions"
+            }
+          ],
+          "notes": [
+            "For a second chart, choose the **Plot** icon beside **T** and drag a rectangle. Only the original card includes the integration and frame counter. **Hide Info** hides that card in both the preview and the export."
+          ]
+        },
+        {
+          "id": "values",
+          "title": "Place two live measurements",
+          "requires": "Use **Functions** on the left, below Plot Properties. These labels update each time CAst adds an exposure to the movie.",
+          "actions": [
+            "Click **S** under **Functions**. Leave **Prefix** blank and choose a light color, **17 pt** and **Regular**. Click once near the lower-left corner, leaving space for another line.",
+            "Click **N**, use the same settings and click on a line below the signal. Keep both lines inside the image.",
+            "Use the **Mouse** arrow to move either label if they overlap. Check the two new entries in **Layers**."
+          ],
+          "check": "With the example regions, **Signal** starts near 2,657 and **Noise** near 57. The labels use scientific notation, so **5.708e+01** means 57.08.",
+          "image": "values.webp",
+          "alt": "The Functions S and N buttons and the resulting Signal and Noise values at the lower left of the preview.",
+          "links": [
+            {
+              "id": "text",
+              "label": "Label the galaxy"
+            }
+          ]
+        },
+        {
+          "id": "text",
+          "title": "Give the movie a title",
+          "requires": "Choose a quiet area in the upper left, opposite the chart.",
+          "actions": [
+            "Select **T** on the toolbar. Set a light text color, **24 pt** and **Bold** in **Properties**. The example uses Segoe UI.",
+            "Click once near the upper-left corner without dragging. In **Add Text Layer**, enter **NGC 7331** and click **OK**.",
+            "Use the **Mouse** arrow to move the title. If you mistyped it, remove that text layer and place it again."
+          ],
+          "check": "The title appears on the image and **Text: NGC 7331** appears in **Layers**. The title stays fixed as the numbers change.",
+          "image": "text.webp",
+          "alt": "The T tool selected with light text, Segoe UI, 24 pt and Bold.",
+          "links": [
+            {
+              "id": "circle",
+              "label": "Try a temporary annotation"
+            },
+            {
+              "id": "preset",
+              "label": "Save this layout"
+            }
+          ],
+          "imageLabel": "Text settings",
+          "comparison": {
+            "label": "Enter the title",
+            "image": "text-entry.webp",
+            "alt": "The text field contains NGC 7331 above the OK and Cancel buttons."
+          }
+        },
+        {
+          "id": "circle",
+          "title": "Try a temporary circle",
+          "requires": "This optional exercise shows how to change an annotation without disturbing the measurement boxes.",
+          "actions": [
+            "Select **Circle** on the toolbar. Press just below the galaxy and drag outward from the center of the circle. Release when it is about the width of the green box.",
+            "Use the **Mouse** arrow to move the circle and its edge handle to adjust the radius. The **Stroke**, **Fill** and **Opacity** controls change how much sky it covers."
+          ],
+          "check": "A separate **Circle** layer appears. Your green and orange regions still define the SNR measurement.",
+          "image": "circle.webp",
+          "alt": "A small dark circle below the nucleus, with the Circle tool highlighted and both measurement regions still visible.",
+          "links": [
+            {
+              "id": "layers",
+              "label": "Remove the test circle"
+            }
+          ]
+        },
+        {
+          "id": "layers",
+          "title": "Keep only the annotations you need",
+          "requires": "Look under **Layers**. The frontmost overlay appears at the top, followed by the other overlays and then the measurement regions.",
+          "actions": [
+            "Select **Circle**. Use **Down** or **Up** to change which layer would appear in front if two annotations overlap.",
+            "With **Circle** still selected, click **Remove**. Leave **Signal region** and **Background region** in place."
+          ],
+          "check": "The circle disappears. Four overlays remain above the two regions, one each for the title, noise, signal and plot.",
+          "image": "layers.webp",
+          "alt": "Circle selected in Layers with Remove highlighted above Save Preset and Load Preset.",
+          "links": [
+            {
+              "id": "preset",
+              "label": "Save the layout"
+            }
+          ]
+        },
+        {
+          "id": "preset",
+          "title": "Save or load the NGC 7331 preset",
+          "requires": "Open the [practice folder](#choose) first. If you took the shortcut from the preview, go straight to **Load Preset** below.",
+          "actions": [
+            "To keep your own work, click **Save Preset** under **Layers**. Give it a distinct name such as **my-galaxy.astrostack.json**.",
+            "To match the example exactly, download the preset below. Click **Load Preset**, select **ngc7331.astrostack.json** and confirm **Yes** to replace the current layers and crop.",
+            "Check the regions after loading. CAst scales the positions to the image. If you use a different field, [redraw the boxes](#signal) over your own target and sky."
+          ],
+          "check": "The example restores four overlays and both measurement regions on the full frame. The preset stores the layout. Keep your original images for the stack.",
+          "notes": [
+            "Opening the guide from disk? You can load **ngc7331.astrostack.json** directly from the **examples** folder beside this tutorial."
+          ],
+          "image": "preset.webp",
+          "alt": "Save Preset and Load Preset highlighted underneath four overlays and two measurement regions.",
+          "links": [
+            {
+              "id": "layout",
+              "label": "Check the restored preview"
+            },
+            {
+              "id": "signal",
+              "label": "Draw the regions by hand"
+            }
+          ],
+          "example": {
+            "file": "ngc7331.astrostack.json",
+            "label": "Download the NGC 7331 preset",
+            "download": true
+          }
+        },
+        {
+          "id": "layout",
+          "title": "Check the whole frame",
+          "requires": "Choose **Hand** and use **Display → Reset View** to see the full composition.",
+          "actions": [
+            "Look for **NGC 7331** at the upper left, **Stack SNR** at the upper right and **Signal** and **Noise** near the lower left.",
+            "Confirm that the green rectangle covers the nucleus and the orange rectangle covers sky. Check that the chart footer and both labels are inside the image.",
+            "Use **Display → Auto Stretch** for the example and leave **Invert** off."
+          ],
+          "check": "The preview still shows **1/4**. The chart and live numbers will update as CAst builds the movie.",
+          "image": "layout.webp",
+          "alt": "The full Deep Stack workspace after loading the preset, including all four layers and the two measurement boxes.",
+          "links": [
+            {
+              "id": "stack",
+              "label": "Start the stack"
+            },
+            {
+              "id": "resize",
+              "label": "Reposition the chart"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Align, export and compare",
+      "steps": [
+        {
+          "id": "stack",
+          "title": "Start the cumulative stack",
+          "requires": "Check that the toolbar shows **Frames: 4**. You can export with just the default chart or with the [example layout](#layout).",
+          "actions": [
+            "Click **Stack** beside **Open**.",
+            "Read the alignment question before answering. It asks whether another program has already put the stars at the same pixel positions in every exposure."
+          ],
+          "check": "The **Deep Stack Alignment** dialog opens. If **Stack** is dim, [open the image folder](#open) first.",
+          "image": "stack.webp",
+          "alt": "The enabled Stack button highlighted between Open and Crop above the loaded preview.",
+          "links": [
+            {
+              "id": "align",
+              "label": "Choose the alignment method"
+            }
+          ]
+        },
+        {
+          "id": "align",
+          "title": "Choose No for the practice images",
+          "requires": "The dialog asks **Is this an already aligned dataset?** The four practice files are plate-solved. Each has a map between pixels and sky coordinates, called a World Coordinate System (WCS).",
+          "actions": [
+            "For **NGC 7331 practice**, click **No**. This tells CAst to use each image’s WCS to line up the stars with the first exposure before averaging the images.",
+            "For your own files, choose **Yes** only if they already share the same pixel grid and dimensions. Equal image sizes alone don’t tell you whether a star lands on the same pixel.",
+            "Choose **Cancel** if you need to check your originals. If the images still need alignment and any lack a usable WCS, plate-solve them first."
+          ],
+          "check": "After **No** or **Yes**, CAst opens the animation settings. It will process the exposures after you choose where to save the movie.",
+          "image": "align.webp",
+          "alt": "Deep Stack Alignment asks whether the dataset is already aligned, with No highlighted to align the frames first.",
+          "links": [
+            {
+              "id": "gif",
+              "label": "Set up a looping GIF"
+            },
+            {
+              "id": "mp4",
+              "label": "Make an MP4 instead"
+            }
+          ]
+        },
+        {
+          "id": "gif",
+          "title": "Give each exposure one second",
+          "requires": "Use **GIF** for a short animation that repeats while you inspect the chart.",
+          "actions": [
+            "Keep **Fast mode** checked and choose **GIF** under **Format**.",
+            "Set **Frame Time** to **1000 ms**. The linked **Frame Rate** should read **1.00 fps**. This controls playback speed. Each original exposure still contributes five minutes of light.",
+            "Set **Output size** to **100%** and check **Loop forever**. Read the summary above **Export**."
+          ],
+          "check": "The summary shows four stack frames, four GIF frames and **4.00 s** per pass. Leave the dialog open until you’re ready to save.",
+          "image": "gif.webp",
+          "alt": "The GIF settings show Fast mode, 1 fps, 1000 ms, 100% output size and Loop forever.",
+          "links": [
+            {
+              "id": "save",
+              "label": "Save the GIF"
+            },
+            {
+              "id": "mp4",
+              "label": "Compare MP4 settings"
+            }
+          ],
+          "notes": [
+            "On longer sequences, **Fast mode** still stacks every exposure. It writes and measures up to 60 evenly spaced stages, including the first and last. Turn it off if you need a point for every exposure."
+          ]
+        },
+        {
+          "id": "mp4",
+          "title": "Make a video instead",
+          "requires": "Choose this path for an MP4 you can pause and scrub in a player. To make a second file after saving the GIF, click **Stack** again and repeat the [alignment choice](#align).",
+          "actions": [
+            "Change **Format** to **MP4**. Keep **Fast mode** on for the four images.",
+            "Set **Frame Rate** to **1.00 fps** and **Output size** to **100%**. Check that **Frame Time** reads **1000 ms**.",
+            "Use the player’s repeat control if you want to loop the video. The **Loop forever** checkbox belongs to GIF export."
+          ],
+          "check": "The summary shows **4 MP4 frame(s)** and **4.00 s** per pass. The example below uses these settings.",
+          "image": "mp4.webp",
+          "alt": "The MP4 format highlighted in the export dialog, with a four-second duration and no GIF loop option.",
+          "links": [
+            {
+              "id": "save",
+              "label": "Save the MP4"
+            },
+            {
+              "id": "gif",
+              "label": "Switch back to GIF"
+            }
+          ],
+          "example": {
+            "file": "ngc7331-stack.mp4",
+            "label": "Play the example MP4 (879 KB)"
+          }
+        },
+        {
+          "id": "save",
+          "title": "Export the animation",
+          "requires": "Make sure the extracted folder is writable and has room for temporary aligned files.",
+          "actions": [
+            "Click **Export**. In **Export Deep Stack Animation**, choose a destination and enter **ngc7331-stack.gif** or **ngc7331-stack.mp4** to match your format.",
+            "Click **Save**. Wait while CAst aligns the exposures, averages them in sequence and writes the animation.",
+            "After CAst reports the export is complete, open the saved file. The workspace can still show the first exposure."
+          ],
+          "check": "The movie runs from **1/4** to **4/4** in four seconds. If stars double or drift, [check alignment](#align). If the integration time is missing on your own files, check the **EXPTIME** header or exposure in each filename.",
+          "image": "save.webp",
+          "alt": "The export dialog shows ngc7331-stack.gif, Animated GIF as the file type and the Save button.",
+          "links": [
+            {
+              "id": "result",
+              "label": "Compare the first and final frames"
+            },
+            {
+              "id": "align",
+              "label": "Review alignment"
+            }
+          ]
+        },
+        {
+          "id": "result",
+          "title": "Compare five minutes with twenty",
+          "requires": "Use the two buttons below to switch between the first exposure and the completed stack. Enlarge either image and choose **Actual size** to inspect the grain.",
+          "actions": [
+            "Watch a star near the galaxy as you switch. It should stay in place. Then compare the speckled sky around the orange box and the faint outer disk.",
+            "Read the chart footer. **1/4** and **00h05m** become **4/4** and **00h20m**. The last picture averages all four exposures.",
+            "With the example preset, the signal falls slightly from about **2,657** to **2,511** while the noise drops from **57.1** to **23.1**. That larger drop in noise explains why the signal-to-noise ratio rises from **46.5** to **108.5**."
+          ],
+          "check": "The background looks smoother and the chart climbs. Your exact values depend on where you placed the boxes. Try moving the sky box and exporting again to see how it affects the curve.",
+          "image": "stack-1.webp",
+          "alt": "The first five-minute exposure shows a grainy sky, one yellow point and 1/4 on the chart.",
+          "links": [
+            {
+              "id": "background",
+              "label": "Try another sky region"
+            },
+            {
+              "id": "mp4",
+              "label": "Make the video version"
+            },
+            {
+              "id": "launcher",
+              "label": "Start again"
+            }
+          ],
+          "imageLabel": "1 exposure · 5 min",
+          "comparison": {
+            "label": "4 exposures · 20 min",
+            "image": "stack-4.webp",
+            "alt": "The stack of four frames has a smoother background and an SNR curve ending near 108.5 at 20 minutes."
+          },
+          "example": {
+            "file": "ngc7331-stack.gif",
+            "label": "Watch the four-frame GIF (2.4 MB)"
+          },
+          "notes": [
+            "The two nights are combined here to show how stacking works. To study changes in the field between July and November, keep each night separate.",
+            "For a longer sequence with a different galaxy, see the [Andromeda example](https://www.ogetay.com/deep-stack/#tutorial)."
+          ]
+        }
+      ]
+    }
+  ]
+}

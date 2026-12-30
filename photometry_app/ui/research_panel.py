@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 
 from photometry_app.core.research_gpu import GpuCapability, cached_gpu_capability
 from photometry_app.ui.launcher_navigation import launcher_content_width
-from photometry_app.ui.research_art import CampaignArt, campaign_groups, campaign_family
+from photometry_app.ui.research_art import CampaignArt, campaign_family
 from photometry_app.ui.research_community import (
     _button, _label, _scroll, clear_rows, Community, campaign_card, campaign_headings, compatible,
     personal_summary, ResearchColumns, ROW_WIDTH, WIDE_STYLE, WIDE_WIDTH,
@@ -450,7 +450,8 @@ class ResearchNetworkPanel(QDialog):
         self.worker = WorkerPage(self.run, self._persist, gpu=self._gpu)
         self.worker.register_and_start.connect(self._prepare_start)
         self.worker.summary.details.connect(self._show_details)
-        self.worker.details_button.clicked.connect(lambda: self._show_details(self.worker.campaign.currentData()))
+        self.worker.details_button.clicked.connect(lambda: self._show_details(
+            self.run.campaign if self.run.active else self.worker.campaign.currentData()))
         self.pace = CampaignPace(self.worker.load.store)
         self.worker.minimize.clicked.connect(self.showMinimized)
         self.worker.add_device.clicked.connect(self._register_device)
@@ -497,7 +498,6 @@ class ResearchNetworkPanel(QDialog):
         instructions.addWidget(self.policy_hint)
         layout.addLayout(instructions)
         self.results = _CampaignList()
-        self._expanded_families = set()
         self.list_area = _scroll(self.results)
         layout.addWidget(self.list_area, 1)
         self.dock = SessionDock(self.worker, self.show_worker)
@@ -1030,6 +1030,8 @@ class ResearchNetworkPanel(QDialog):
                 self._message(_MESSAGES["pending"])
             elif action == "logout":
                 self._disconnected(reason)
+            elif action == "catalog" and reason == "service":
+                self._message("Couldn’t load campaigns and report history. Select Refresh to try again.", error=True)
             else:
                 self._message(_MESSAGES.get(reason, _MESSAGES["service"]), error=True)
             return
@@ -1121,7 +1123,7 @@ class ResearchNetworkPanel(QDialog):
                 if data["id"] != self._target or data["joined"] is not (action == "join"):
                     raise ValueError()
                 selected["joined"] = data["joined"]
-                if selected["state"] == "paused" and action == "leave":
+                if selected["state"] == "paused" and action == "leave" and not selected.get("permanent"):
                     self._campaigns.remove(selected)
                 self._message("Campaign joined." if action == "join" else "You left the campaign.")
                 self.worker.update_memberships(self._campaigns)
@@ -1423,31 +1425,6 @@ class ResearchNetworkPanel(QDialog):
                              detail=detail, gpu=self._gpu.available,
                              gpu_note=self._gpu.summary if self._gpu.available else self._gpu.reason)
 
-    def _family_card(self, name, surveys, expanded):
-        card = QFrame()
-        card.setObjectName("campaignGroup")
-        box = QHBoxLayout(card)
-        art = CampaignArt(surveys[0])
-        art.setFixedSize(94, 64)
-        box.addWidget(art)
-        details = QVBoxLayout()
-        details.addWidget(_label(name, "campaignTitle"))
-        count = sum(s["state"] == "open" for s in surveys)
-        joined = sum(s["joined"] for s in surveys)
-        details.addWidget(_label(f"{len(surveys)} surveys  ·  {count} open  ·  {joined} joined"
-                                 if len(surveys) > 1 else surveys[0]["title"]))
-        box.addLayout(details, 1)
-        def toggle():
-            if expanded:
-                self._expanded_families.discard(name)
-            else:
-                self._expanded_families.add(name)
-            self._render()
-        button = _button("Hide surveys  −" if expanded else "View surveys  +", toggle, "link")
-        button.setAccessibleName(button.text() + " for " + name)
-        box.addWidget(button)
-        return card
-
     def _render(self) -> None:
         if self.overview is not None:
             self.overview.sync_catalog(self._campaigns, self._snapshot.get("totals") or {})
@@ -1455,7 +1432,7 @@ class ResearchNetworkPanel(QDialog):
         cards = []
         self.campaign_hint.setVisible(not self.run.active)
         self.policy_hint.setVisible(not self.run.active)
-        count = len(campaign_groups(c for c in self._campaigns if c["joined"]))
+        count = sum(c["joined"] for c in self._campaigns)
         self.joined_only.setText(f"Joined ({count})")
         query = self.search.text().strip().casefold()
         matching = []
@@ -1467,13 +1444,7 @@ class ResearchNetworkPanel(QDialog):
             if self.compatible_only.isChecked() and not compatible(campaign, gpu=self._gpu.available):
                 continue
             matching.append(campaign)
-        for name, surveys in campaign_groups(matching).items():
-            if campaign_family(surveys[0]) and not query and len(self._campaigns) > 1:
-                expanded = name in self._expanded_families
-                cards.append(self._family_card(name, surveys, expanded))
-                if not expanded:
-                    continue
-            cards.extend(self._card(survey) for survey in surveys)
+        cards.extend(self._card(c) for c in matching)
         if not cards and self._loaded:
             if query or self.compatible_only.isChecked():
                 empty = "No matching campaigns. Try a different name or filter."
@@ -1894,6 +1865,7 @@ class WorkerPage(QWidget):
         self.run.start(cid, self.device.currentData(),
                        self.batch_limit.value(), self.run.policy[0], self.minutes.value(),
                        campaign_engine=campaign.get("engine_version") or ENGINE,
+                       campaign_engines=campaign.get("engines", ()),
                        has_prior_reports=campaign.get("my_reports", 0) > 0)
 
     def check_summary(self):
@@ -1936,8 +1908,8 @@ class WorkerPage(QWidget):
             if run.active:
                 self.activity_button.setChecked(True)
             self.more.setChecked(False)
-        self.active_campaign.setText(self.campaign.currentText() or "Research worker")
-        campaign = self._campaigns_by_id.get(self.campaign.currentData(), {})
+        campaign = self._campaigns_by_id.get(run.campaign if run.active else self.campaign.currentData(), {})
+        self.active_campaign.setText(campaign.get("title") or self.campaign.currentText() or "Research worker")
         checking = run.checking_for_work
         self.details_button.setVisible("members" in campaign)
         self.summary.sync(campaign, checking_for_work=checking)
@@ -1960,7 +1932,7 @@ class WorkerPage(QWidget):
         self.finish.setEnabled(run.active and not run.reason and run.pending != "release")
         self.finish.setChecked(run.finish_after_batch)
         self.finish.setText("Undo finish" if run.finish_after_batch else "Finish after this batch")
-        events = run.activity if run.campaign == self.campaign.currentData() else ()
+        events = run.activity if run.active or run.campaign == self.campaign.currentData() else ()
         has_activity = run.active or bool(events)
         self.activity_button.setEnabled(has_activity)
         if not has_activity:
@@ -1993,7 +1965,7 @@ class WorkerPage(QWidget):
         self.pause.setEnabled(bool(run.active and (run.job or run.next_claim) and not run.reason))
         self.stop.setEnabled(run.active and not run.reason)
         self.add_device.setEnabled(ready and self.device.count() < 8)
-        last_stage = run.stage if run.campaign == self.campaign.currentData() else ""
+        last_stage = run.stage if run.active or run.campaign == self.campaign.currentData() else ""
         self.bar.setValue(run.percent)
         self.bar.setVisible(bool(run.job or run.pending == "submit" or
                                  (not run.active and last_stage and run.completed and run.percent)))
@@ -2072,7 +2044,7 @@ class WorkerPage(QWidget):
         self.start.setEnabled(not detail)
         self.start.setText(("Check for work" if self.batch_limit.value() else "Watch for new work")
                            if finished else "Start")
-        self.status.setText(last_stage or ("Finished" if finished else
+        self.status.setText(last_stage or (("Caught up" if campaign.get("permanent") else "Finished") if finished else
                             "Ready to start" if not detail else "Set up your worker"))
         self._fit_heading()
         if self.start.isEnabled() and not self.device.currentData():

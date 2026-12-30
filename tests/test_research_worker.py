@@ -187,6 +187,24 @@ class TestWorker(unittest.TestCase):
         self.reply("claim", self.lease)
         return self.run_state.job
 
+    def test_unified_asteroid_negotiates_both_engines_under_one_id(self):
+        engines=[research_job.ENGINE,research_job.NEA_ENGINE]
+        row=dict(self.row, title="Asteroid", engine_version=research_job.ENGINE,
+                 engines=engines,permanent=True)
+        self.worker.update_memberships([row])
+        self.worker.batch_limit.setValue(2)
+        self.worker.start.click()
+        for _ in range(2):
+            action,fields=self.calls[-1]
+            self.assertEqual((action,fields["id"]),("claim",row["id"]))
+            self.assertEqual(fields["body"]["engines"],engines)
+            self.assertEqual(fields["body"]["nea_version"],1)
+            self.reply("claim",assignment(row["id"]))
+            self.run_state.job.done.emit(REPORT)
+            self.reply("submit",dict(verdict="pending"))
+        self.assertFalse(self.run_state.active)
+        self.assertEqual(self.run_state.completed,2)
+
     def test_negotiated_scheduling_avoids_busy_archive_after_confirmed_return(self):
         run = self.run_state
         self.panel.refresh.click()
