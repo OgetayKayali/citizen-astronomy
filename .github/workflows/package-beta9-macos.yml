@@ -1,0 +1,139 @@
+name: Stage tested beta.9 package on macOS
+
+on:
+  push:
+    branches: [release/beta.9-packages]
+    paths: [.github/workflows/package-beta9-macos.yml]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 75
+    env:
+      RELEASE_TAG: v0.1.2-beta.9
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          ref: efd94cb621a3f76b192ff47e56d1667b5a5a99e7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Restore unchanged public textures and Moon tiles from beta.8
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/base.zip" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.1.2-beta.8/CitizenAstronomy.CAst-0.1.2-beta.8-beta-full.nupkg"
+          echo "2bf1696b0c8b9bb5ed2b3c5521a59ff0c7e26d5e703a94d5d28f5e32b3e7e838  $RUNNER_TEMP/base.zip" | shasum -a 256 -c -
+          python - <<'PY'
+          import os, shutil, zipfile
+          from pathlib import Path
+          with zipfile.ZipFile(Path(os.environ["RUNNER_TEMP"]) / "base.zip") as package:
+              for member in package.namelist():
+                  key = member.removeprefix("lib/app/_internal/")
+                  if key.endswith("/") or key == member:
+                      continue
+                  if key.startswith(("assets/moon_tiles/", "textures/milky_way_tiles_32k_padded_lzw_benchmark/")) or key in ("textures/moon_lroc_color_16bit_srgb_8k.tif", "textures/moon_ldem_16.tif"):
+                      dest = Path(key).resolve()
+                      assert dest.is_relative_to(Path.cwd())
+                      dest.parent.mkdir(parents=True, exist_ok=True)
+                      with package.open(member) as src, dest.open("xb") as out:
+                          shutil.copyfileobj(src, out)
+          PY
+
+      - name: Check tag matches app version
+        run: |
+          set -euo pipefail
+          app_version="$(python -c 'import re, pathlib; print(re.search(r"APP_VERSION\s*=\s*\"([^\"]+)\"", pathlib.Path("photometry_app/app_metadata.py").read_text()).group(1))')"
+          if [[ "v$app_version" != "$RELEASE_TAG" ]]; then
+            echo "Tag $RELEASE_TAG does not match APP_VERSION $app_version." >&2
+            exit 1
+          fi
+          echo "APP_VERSION=$app_version" >> "$GITHUB_ENV"
+
+      - name: Build app
+        run: |
+          set -euo pipefail
+          python -m venv .venv
+          .venv/bin/python -m pip install -U pip
+          chmod +x packaging/build_macos_unsigned.sh
+          PYTHON_BIN="$GITHUB_WORKSPACE/.venv/bin/python" ./packaging/build_macos_unsigned.sh
+
+      - name: Smoke test packaged app
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          set -euo pipefail
+          "_tmp_macos_unsigned_dist/Citizen Astronomy.app/Contents/MacOS/CitizenAstronomy" \
+            --packaged-format-smoke \
+            --packaged-format-smoke-fixtures packaging/fixtures
+          .venv/bin/python scripts/check_packaged_research.py \
+            --exe "_tmp_macos_unsigned_dist/Citizen Astronomy.app/Contents/MacOS/CitizenAstronomy"
+
+          unzip -tq packaging/dist/macos-unsigned/CitizenAstronomy-macos-unsigned.zip
+
+      - name: Verify clean install and replacement of the prior Apple Silicon bundle
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          set -euo pipefail
+          zip=packaging/dist/macos-unsigned/CitizenAstronomy-macos-unsigned.zip
+          shasum -a 256 "$zip"
+          base="$RUNNER_TEMP/previous-mac.zip"
+          curl -fsSL --retry 3 -o "$base" "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.1.2-beta.8/CitizenAstronomy-macos-arm64-unsigned.zip"
+          echo "f357f2051e412edcdba3f93c57812f66592ec8ef46b33f7dce0d3337556c2f6b  $base" | shasum -a 256 -c -
+          lab="$(mktemp -d "$RUNNER_TEMP/upgrade.XXXXXX")"
+          export HOME="$lab/profile"
+          mkdir -p "$HOME" "$lab/Applications"
+          app="$lab/Applications/Citizen Astronomy.app"
+          check_version() {
+            "$app/Contents/MacOS/CitizenAstronomy" --about-dialog-smoke > "$lab/about.json"
+            python - "$lab/about.json" "$1" <<'PY'
+          import json,sys
+          from pathlib import Path
+          data=Path(sys.argv[1]).read_text()
+          info=json.JSONDecoder().raw_decode(data[data.index("{"):])[0]
+          assert info.get("success") and info["version"]==sys.argv[2], info
+          print("Verified version",sys.argv[2])
+          PY
+          }
+          ditto -x -k "$base" "$lab/Applications"
+          check_version 0.1.2-beta.8
+          prefs="$HOME/.citizen-photometry/settings.json"
+          progress="$HOME/Library/Application Support/CitizenAstronomy/Research/upgrade-fixture/submission.json"
+          mkdir -p "$(dirname "$prefs")" "$(dirname "$progress")"
+          echo '{"theme":"nord","updater_validation_sentinel":"beta9"}' >"$prefs"
+          echo '{"fixture":true,"reports":7}' >"$progress"
+          shasum -a 256 "$prefs" "$progress" >"$lab/preserved"
+          mv "$app" "$lab/previous.app"
+          ditto -x -k "$zip" "$lab/Applications"
+          check_version 0.1.2-beta.9
+          shasum -a 256 -c "$lab/preserved"
+          .venv/bin/python scripts/check_packaged_research.py --exe "$app/Contents/MacOS/CitizenAstronomy"
+          export HOME="$lab/clean"
+          mkdir -p "$HOME"
+          check_version 0.1.2-beta.9
+
+          mv "$zip" packaging/dist/macos-unsigned/CitizenAstronomy-macos-arm64-unsigned.zip
+
+      - name: Verify the draft and stage only tested artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "efd94cb621a3f76b192ff47e56d1667b5a5a99e7"
+          test "$(gh api repos/$GITHUB_REPOSITORY/releases/503720674 --jq '[.draft,.tag_name,.target_commitish]|join(" ")')" = "true v0.1.2-beta.9 efd94cb621a3f76b192ff47e56d1667b5a5a99e7"
+          python - packaging/dist/macos-unsigned/CitizenAstronomy-macos-arm64-unsigned.zip <<'PY'
+          import hashlib, sys
+          from pathlib import Path
+          for f in map(Path,sys.argv[1:]):
+              assert 0 < f.stat().st_size < 2**31
+              with f.open("rb") as stream:
+                  print("TESTED_FILE",f.name,f.stat().st_size,hashlib.file_digest(stream,"sha256").hexdigest())
+          PY
+          gh release upload v0.1.2-beta.9 packaging/dist/macos-unsigned/CitizenAstronomy-macos-arm64-unsigned.zip
