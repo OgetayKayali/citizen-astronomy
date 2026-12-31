@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -13,6 +14,8 @@ from PySide6.QtCore import QLockFile, QObject, QStandardPaths, Signal
 from photometry_app.core.research_cache import ArchiveCache
 from photometry_app.core.research_storage import INCOMPLETE, RESULTS, StorageLimits, is_link, results_size
 
+MARK_UUID_RE = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+RECONCILE_CHUNK = 200
 MARKER = ".cast-batch"
 
 
@@ -221,7 +224,7 @@ def discard_confirmed(assignment, engine, *, sent_report=None, manifest=None, hi
         if not isinstance(assignment, str) or str(UUID(assignment)) != assignment or not solar or not tess:
             return False
         asteroid = codec is not None and engine in codec.ASTEROID_ENGINES
-        if asteroid and (history is not None or not receipt):
+        if asteroid and not receipt:
             return False
         if not asteroid and engine not in (*solar.SOLAR_ENGINES, tess.EB_ENGINE, tess.TESS_ENGINE, tess.TESS_FOLLOWUP):
             return False
@@ -234,18 +237,25 @@ def discard_confirmed(assignment, engine, *, sent_report=None, manifest=None, hi
         cache = json.loads(submission.read_bytes())
         report = cache["report"]
         science = report["science"]
-        if history is not None:
-            # Older history includes summaries, so require a report that also
-            # embeds the server assignment ID and can be rebuilt in full below.
-            if (history["verdict"] not in ("accepted", "pending") or history["id"] != assignment
-                    or history["engine_version"] != engine or science["assignment"] != assignment
-                    or history["batch_key"] != science["id"]
-                    or any(history[k] != report[k] for k in ("tracks", "unmatched", "coverage"))):
-                return False
-        elif manifest is None or report != sent_report:
-            return False
         record = json.loads(evidence.read_bytes())
         unit, result = record["manifest"], record["result"]
+        if history is not None:
+            if (history["verdict"] not in ("accepted", "pending") or history["id"] != assignment
+                    or history["engine_version"] != engine
+                    or any(history[k] != report[k] for k in ("tracks", "unmatched", "coverage"))):
+                return False
+            if receipt is not None:
+                # Server reconciliation supplies a cryptographic digest of the stored report.
+                if (codec is None or receipt != codec.report_digest(report)
+                        or history["batch_key"] != unit["id"]):
+                    return False
+            else:
+                # Older history includes summaries, so require a report that also
+                # embeds the server assignment ID and can be rebuilt in full below.
+                if science["assignment"] != assignment or history["batch_key"] != science["id"]:
+                    return False
+        elif manifest is None or report != sent_report:
+            return False
         if (record["engine"] != engine or (not asteroid and (result["engine"] != engine or science["engine"] != engine))
                 or result["id"] != unit["id"] or (manifest is not None and unit != manifest)
                 or cache["fingerprint"] != hashlib.sha256(json.dumps(unit, sort_keys=True).encode()).hexdigest()):
@@ -292,11 +302,70 @@ def discard_confirmed(assignment, engine, *, sent_report=None, manifest=None, hi
         return False
 
 
+def local_result_ids(folder=RESULTS) -> list[str]:
+    """List local submitted assignment directories eligible for server confirmation checks."""
+    ids = []
+    try:
+        _ordinary(folder, directory=True)
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if not MARK_UUID_RE.fullmatch(entry.name):
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                    if is_link(info) or not stat.S_ISDIR(info.st_mode):
+                        continue
+                    path = Path(entry.path)
+                    if (path / INCOMPLETE).exists():
+                        continue
+                    if (path / "submission.json").is_file() and (path / "evidence.json").is_file():
+                        ids.append(entry.name)
+                except OSError:
+                    continue
+    except OSError:
+        return []
+    ids.sort()
+    return ids
+
+
 def reconcile_history(rows):
     """Retry cleanup only for assignments explicitly returned by the member API."""
+    removed = 0
     for row in rows:
         if isinstance(row, dict) and isinstance(row.get("id"), str):
-            discard_confirmed(row["id"], row.get("engine_version"), history=row)
+            receipt = row.get("report_sha256")
+            if not isinstance(receipt, str):
+                receipt = None
+            if discard_confirmed(row["id"], row.get("engine_version"), history=row, receipt=receipt):
+                removed += 1
+    return removed
+
+
+class ReconcileScan(QObject):
+    """Enumerate local submitted assignment IDs away from the GUI thread."""
+    finished = Signal(int, list)
+
+    def __init__(self, generation: int, folder=None):
+        super().__init__()
+        self.generation = generation
+        self.folder = folder
+
+    def run(self):
+        ids = local_result_ids() if self.folder is None else local_result_ids(self.folder)
+        self.finished.emit(self.generation, ids)
+
+
+class ReconcileClean(QObject):
+    """Verify and discard one server-confirmed chunk away from the GUI thread."""
+    finished = Signal(int, int)
+
+    def __init__(self, generation: int, rows):
+        super().__init__()
+        self.generation = generation
+        self.rows = list(rows)
+
+    def run(self):
+        self.finished.emit(self.generation, reconcile_history(self.rows))
 
 
 def inspect_batch(record, usage, *, clear, owner=None):

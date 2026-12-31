@@ -330,3 +330,62 @@ os._exit(0)  # No destructors, cleanup handlers or explicit unlock.
         storage.cleanup_on_startup()
         self.assertFalse(dest.exists())
         self.assertFalse(batch.record.exists())
+
+    def test_local_result_ids_and_receipt_reconcile_for_tess_and_solar(self):
+        tess = research_job.tess_protocol
+        codec = research_job.nea_protocol
+        aid = str(uuid4())
+        folder = self.results / aid
+        folder.mkdir(parents=True)
+        tile_hash = "b" * 64
+        unit = dict(
+            id="tess_s0055_c4_d1_x0000_y0000", sector=55, camera=4, ccd=1, part="",
+            x0=0, x1=32, y0=0, y1=32, ra=10.0, dec=-20.0,
+            stars=[
+                [123456, 10.0, -20.0, 11.0, 1.0, 5800, 0.05, 1],
+                [123457, 10.01, -20.01, 11.5, 1.0, 5600, 0.02, 0],
+                [123458, 10.02, -20.02, 12.0, 1.0, 5400, 0.01, 0],
+            ],
+        )
+        result = dict(
+            id=unit["id"], engine=tess.TESS_ENGINE, tile_sha256=tile_hash,
+            sector=55, camera=4, ccd=1, n_cadences_total=100, n_cadences_good=98,
+            span_days=25.0, stars_catalog=3, stars_measured=3,
+            median_red_ppm=120.0, jitter_rms_px=0.05, inverted_hits=0, candidates=[],
+        )
+        report = dict(
+            coverage=3, tracks=0, unmatched=0, shuffled=0, sample=[],
+            science=dict(
+                version=3, engine=tess.TESS_ENGINE, tile_sha256=tile_hash,
+                sector=55, camera=4, ccd=1, n_cadences_total=100, n_cadences_good=98,
+                span_days=25.0, stars_catalog=3, stars_measured=3,
+                median_red_ppm=120.0, jitter_rms_px=0.05, inverted_hits=0, candidates=[],
+            ),
+        )
+        record = dict(manifest=unit, result=result, engine=tess.TESS_ENGINE, sha256={"tile": tile_hash})
+        (folder / "evidence.json").write_text(json.dumps(record))
+        cache = dict(report=report, fingerprint=hashlib.sha256(json.dumps(unit, sort_keys=True).encode()).hexdigest())
+        (folder / "submission.json").write_text(json.dumps(cache))
+        # Incomplete and non-UUID folders must never be listed.
+        incomplete = self.results / str(uuid4())
+        incomplete.mkdir()
+        (incomplete / "evidence.json").write_text("{}")
+        (incomplete / "submission.json").write_text("{}")
+        (incomplete / INCOMPLETE).write_text("0" * 32)
+        (self.results / "not-a-uuid").mkdir()
+
+        self.assertEqual(storage.local_result_ids(self.results), [aid])
+        row = dict(
+            id=aid, engine_version=tess.TESS_ENGINE, batch_key=unit["id"],
+            verdict="accepted", tracks=0, unmatched=0, coverage=3,
+        )
+        # Without cryptographic receipt, TESS diff (no assignment in science) stays protected.
+        self.assertEqual(storage.reconcile_history([row]), 0)
+        self.assertTrue(folder.exists())
+        # Wrong receipt must not delete.
+        self.assertEqual(storage.reconcile_history([dict(row, report_sha256="0" * 64)]), 0)
+        self.assertTrue(folder.exists())
+        # Exact server receipt cleans the confirmed folder cleanly.
+        digest = codec.report_digest(report)
+        self.assertEqual(storage.reconcile_history([dict(row, report_sha256=digest)]), 1)
+        self.assertFalse(folder.exists())

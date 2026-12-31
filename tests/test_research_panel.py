@@ -1161,3 +1161,70 @@ class TestResearchPanel(unittest.TestCase):
         self.assertIn("Refresh", self.panel.notice.text())
         self.assertNotIn("account", self.panel.notice.text().lower())
         self.assertFalse(self.connection.closed)
+
+    def test_old_results_reconcile_in_background_and_unblock_start(self):
+        from photometry_app.core.research_storage import GB
+        from photometry_app.ui import research_panel as panel_mod
+
+        aid1, aid2 = str(uuid4()), str(uuid4())
+        did = str(uuid4())
+        camp = dict(campaign("Variable Star", joined=True), engine_version="cast-tess-eb-v1")
+        sizes = [5 * GB + 1000]
+
+        def fake_reconcile(rows):
+            if rows:
+                sizes[0] = 500_000_000
+                return len(rows)
+            return 0
+
+        self.panel._persist = True
+        with patch.object(panel_mod, "results_size", side_effect=lambda *a, **k: sizes[0]), \
+             patch("photometry_app.ui.research_storage.local_result_ids", return_value=[aid1, aid2]), \
+             patch("photometry_app.ui.research_storage.reconcile_history", side_effect=fake_reconcile), \
+             patch.object(panel_mod, "RECONCILE_CHUNK", 1):
+            self.panel.email.setText("test@example.org")
+            self.panel.password.setText("test member password")
+            self.panel.submit.click()
+            self.connection.response.emit("login", {"name": "Observer", "email": "test@example.org"})
+            self.connection.response.emit("catalog", {
+                "campaigns": [camp],
+                "devices": [{"id": did, "label": "My PC"}],
+                "engines": ["cast-tess-eb-v1"],
+            })
+            # Wait for background scan to queue chunk #1 and send reconcile.
+            for _ in range(50):
+                self.app.processEvents()
+                if self.connection.calls and self.connection.calls[-1][0] == "reconcile":
+                    break
+                QTest.qWait(10)
+            self.assertEqual(self.connection.calls[-1], ("reconcile", {"body": {"assignments": [aid1]}}))
+            self.assertTrue(self.panel._pages.isEnabled())
+
+            # Clicking Start while still over the 5 GB limit defers start cleanly instead of failing.
+            self.panel.worker.device.setCurrentIndex(0)
+            self.panel.worker._start()
+            self.assertEqual(self.panel._start_after_reconcile, camp["id"])
+            self.assertIn("Clearing confirmed old results", self.panel.notice.text())
+            self.assertFalse(self.panel.run.active)
+
+            # Server confirms chunk #1 -> cleanup frees space below 5 GB -> Start launches automatically.
+            self.connection.response.emit("reconcile", {"confirmed": [{"id": aid1, "engine_version": "cast-tess-eb-v1"}]})
+            for _ in range(80):
+                self.app.processEvents()
+                if self.panel.run.active:
+                    break
+                QTest.qWait(10)
+            self.assertTrue(self.panel.run.active)
+            self.assertEqual(self.panel._start_after_reconcile, "")
+            self.assertEqual(self.connection.calls[-1][0], "claim")
+            self.panel.run.reset()
+            self.panel._pending = ""
+
+            # Chunk #2 failing with 404/service degrades silently with zero error banner.
+            self.panel._reconcile_timer.stop()
+            self.panel._pump_reconcile()
+            self.assertEqual(self.connection.calls[-1], ("reconcile", {"body": {"assignments": [aid2]}}))
+            self.connection.response.emit("reconcile", {"error": "service"})
+            self.app.processEvents()
+            self.assertTrue(self.panel._reconcile_done)
+            self.assertEqual(self.panel.notice.text(), "")

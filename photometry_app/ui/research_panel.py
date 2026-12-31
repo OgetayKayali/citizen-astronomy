@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from photometry_app.core.research_gpu import GpuCapability, cached_gpu_capability
+from photometry_app.core.research_storage import GB, results_size
 from photometry_app.ui.launcher_navigation import launcher_content_width
 from photometry_app.ui.research_art import CampaignArt, campaign_family
 from photometry_app.ui.research_community import (
@@ -35,7 +36,9 @@ from photometry_app.ui.research_session import ActivityLog, CampaignSummary, Ses
 from photometry_app.ui.research_visuals import SessionBar
 from photometry_app.ui.research_language import observations, report_summary, research_finding, stage_text
 from photometry_app.ui.research_run import POLL_SECONDS, WorkerRun, seconds_left
-from photometry_app.ui.research_storage import cleanup_on_startup, reconcile_history
+from photometry_app.ui.research_storage import (
+    RECONCILE_CHUNK, ReconcileClean, ReconcileScan, cleanup_on_startup, reconcile_history,
+)
 from photometry_app.ui.research_job import ENGINE, SUPPORTED_ENGINES, WORKER_UNAVAILABLE
 
 
@@ -288,7 +291,17 @@ class ResearchNetworkPanel(QDialog):
         self._vault_warning = ""
         self._autostart = ""
         self._queued_worker = None
+        self._queued_action = None
         self._refresh_later = False
+        self._reconcile_queue: list[list[str]] = []
+        self._reconcile_started = False
+        self._reconcile_done = False
+        self._reconcile_gen = 0
+        self._reconcile_scan = None
+        self._reconcile_clean = None
+        self._start_after_reconcile = ""
+        self._reconcile_timer = QTimer(self, singleShot=True, interval=350)
+        self._reconcile_timer.timeout.connect(self._pump_reconcile)
         self._was_running = self._was_checking = False
         self._connection = connection if connection is not None else ResearchConnection(self)
         self._connection.response.connect(self._received)
@@ -469,7 +482,8 @@ class ResearchNetworkPanel(QDialog):
         self.browse_page = browse
         self.tabs.addTab(browse, "Campaigns")
         self.tabs.tabBar().setCursor(Qt.CursorShape.PointingHandCursor)
-        self.worker = WorkerPage(self.run, self._persist, gpu=self._gpu)
+        self.worker = WorkerPage(self.run, self._persist, gpu=self._gpu,
+                                 before_start=self._defer_start_for_cleanup)
         self.worker.register_and_start.connect(self._prepare_start)
         self.worker.summary.details.connect(self._show_details)
         self.worker.details_button.clicked.connect(lambda: self._show_details(
@@ -980,10 +994,14 @@ class ResearchNetworkPanel(QDialog):
                 self._queued_worker = (action, fields)
             elif action == "catalog":
                 self._refresh_later = True
+            elif action == "reconcile":
+                return
+            elif self._pending == "reconcile":
+                self._queued_action = (action, fields)
             else:
                 self._message("The network is busy. Try again in a moment.", error=True)
             return
-        if self.run.active and action not in (*self.run.operations, "catalog", "community"):
+        if self.run.active and action not in (*self.run.operations, "catalog", "community", "reconcile"):
             return
         if action == "catalog":
             pages = self._journal_pages if self._requested_pages is None else self._requested_pages
@@ -993,6 +1011,9 @@ class ResearchNetworkPanel(QDialog):
         if action in self.run.operations:
             self._message()
             self._connection.request(action, **fields)
+            return
+        if action == "reconcile":
+            self._connection.request("reconcile", **fields)
             return
         if not self.run.active:
             self._pages.setEnabled(False)
@@ -1013,9 +1034,16 @@ class ResearchNetworkPanel(QDialog):
             next_action, fields = self._queued_worker
             self._queued_worker = None
             self._send(next_action, **fields)
+        if not self._pending and self._queued_action:
+            next_action, fields = self._queued_action
+            self._queued_action = None
+            self._send(next_action, **fields)
         if not self._pending and self._refresh_later:
             self._refresh_later = False
             self._send("catalog")
+        if (not self._pending and self._reconcile_queue
+                and self._reconcile_clean is None and not self._reconcile_timer.isActive()):
+            self._reconcile_timer.start(100 if self._start_after_reconcile else 350)
         self.tray.sync()
 
     def _handle_response(self, action: str, data: dict) -> None:
@@ -1027,9 +1055,23 @@ class ResearchNetworkPanel(QDialog):
         password_to_save, self._save_after_login = self._save_after_login, None
         used_saved, self._used_saved = self._used_saved, False
         self._pages.setEnabled(True)
-        self._message()
+        if action != "reconcile" or not self._start_after_reconcile:
+            self._message()
         if "error" in data and data["error"] == "expired":
             self._disconnected("expired")
+            return
+        if action == "reconcile":
+            if "error" in data or not isinstance(data.get("confirmed"), list):
+                self._finish_reconcile()
+                return
+            rows = data["confirmed"]
+            if rows:
+                worker = ReconcileClean(self._reconcile_gen, rows)
+                self._reconcile_clean = worker
+                worker.finished.connect(self._reconcile_chunk_done)
+                QThreadPool.globalInstance().start(worker.run)
+            else:
+                self._reconcile_chunk_done(self._reconcile_gen, 0)
             return
         if action in self.run.operations:
             error = _worker_error_message(action, data.get("error", "service")) if "error" in data else ""
@@ -1116,6 +1158,8 @@ class ResearchNetworkPanel(QDialog):
                         rows.extend(data.get("history", []))
                     if rows:
                         QThreadPool.globalInstance().start(partial(reconcile_history, rows))
+                if self._persist and not self._reconcile_started:
+                    self._begin_reconcile()
                 if self._requested_pages is not None:
                     returning = len(self._requested_pages) < len(self._journal_pages)
                     self.journal.selection = self._journal_pages[-1][1] if returning else None
@@ -1167,11 +1211,83 @@ class ResearchNetworkPanel(QDialog):
         except (KeyError, TypeError, ValueError, StopIteration, AttributeError, OverflowError, OSError):
             self._disconnected("protocol")
 
+    def _begin_reconcile(self):
+        if not self._persist or self._reconcile_started:
+            return
+        self._reconcile_started = True
+        scanner = ReconcileScan(self._reconcile_gen)
+        self._reconcile_scan = scanner
+        scanner.finished.connect(self._reconcile_ids_ready)
+        QThreadPool.globalInstance().start(scanner.run)
+
+    def _reconcile_ids_ready(self, generation: int, ids: list):
+        if generation != self._reconcile_gen:
+            return
+        self._reconcile_scan = None
+        if not ids:
+            self._finish_reconcile()
+            return
+        self._reconcile_queue = [
+            ids[i:i + RECONCILE_CHUNK] for i in range(0, len(ids), RECONCILE_CHUNK)
+        ]
+        self._pump_reconcile()
+
+    def _pump_reconcile(self):
+        if (self._pending or not self._reconcile_queue
+                or self._reconcile_clean is not None or self._pages.currentIndex() != 1):
+            return
+        chunk = self._reconcile_queue.pop(0)
+        self._send("reconcile", body={"assignments": chunk})
+
+    def _reconcile_chunk_done(self, generation: int, removed: int):
+        if generation != self._reconcile_gen:
+            return
+        self._reconcile_clean = None
+        if removed > 0 and self.worker.load.advanced.isChecked():
+            self.worker.load._scan_storage()
+        if self._start_after_reconcile and results_size() < self.run.storage.results * GB:
+            pending_campaign = self._start_after_reconcile
+            self._start_after_reconcile = ""
+            self._message()
+            self._start_selected(pending_campaign, skip_reconcile=True)
+        if self._reconcile_queue:
+            self._reconcile_timer.start(100 if self._start_after_reconcile else 350)
+        else:
+            self._finish_reconcile()
+
+    def _finish_reconcile(self):
+        self._reconcile_timer.stop()
+        self._reconcile_queue.clear()
+        self._reconcile_scan = None
+        self._reconcile_clean = None
+        self._reconcile_done = True
+        if self._start_after_reconcile:
+            pending_campaign = self._start_after_reconcile
+            self._start_after_reconcile = ""
+            self._message()
+            self._start_selected(pending_campaign, skip_reconcile=True)
+        elif self._autostart and not self._pending:
+            self._start_selected(self._autostart)
+
+    def _defer_start_for_cleanup(self, campaign: str) -> bool:
+        if not self._persist or not campaign or self._reconcile_done:
+            return False
+        if results_size() < self.run.storage.results * GB:
+            return False
+        self._start_after_reconcile = campaign
+        self._message("Clearing confirmed old results…")
+        if not self._reconcile_started:
+            self._begin_reconcile()
+        else:
+            self._reconcile_timer.stop()
+            self._pump_reconcile()
+        return True
+
     def _prepare_start(self, campaign):
         if self.run.active and self.run.campaign == campaign:
             self.show_worker()
             return
-        if self.run.active or self._pending or not campaign:
+        if self.run.active or (self._pending and self._pending != "reconcile") or not campaign:
             return
         if not ENGINE or not self.worker.engine_ready():
             self._message(WORKER_UNAVAILABLE if not ENGINE else "Refresh the campaign list and try again.", error=True)
@@ -1184,11 +1300,11 @@ class ResearchNetworkPanel(QDialog):
         else:
             self._start_selected(campaign)
 
-    def _start_selected(self, campaign):
+    def _start_selected(self, campaign, *, skip_reconcile=False):
         self._autostart = ""
         self.worker.campaign.setCurrentIndex(self.worker.campaign.findData(campaign))
         if self.worker.campaign.currentData() and self.worker.device.currentData() and self.worker.start.isEnabled():
-            self.worker._start()
+            self.worker._start(skip_reconcile=skip_reconcile)
         else:
             self._message("Check the campaign and device in Worker before starting.", error=True)
 
@@ -1484,7 +1600,7 @@ class ResearchNetworkPanel(QDialog):
         self.results.set_cards(cards)
 
     def _membership(self, campaign: dict) -> None:
-        if self.run.active or self._pending:
+        if self.run.active or (self._pending and self._pending != "reconcile"):
             return
         if campaign["joined"]:
             box = QMessageBox(self)
@@ -1544,8 +1660,17 @@ class ResearchNetworkPanel(QDialog):
         self._save_after_login = None
         self._used_saved = False
         self._queued_worker = None
+        self._queued_action = None
         self._refresh_later = False
         self._autostart = ""
+        self._reconcile_gen += 1
+        self._reconcile_timer.stop()
+        self._reconcile_queue.clear()
+        self._reconcile_scan = None
+        self._reconcile_clean = None
+        self._reconcile_started = False
+        self._reconcile_done = False
+        self._start_after_reconcile = ""
         if self._name_dialog is not None:
             self._name_dialog.reject()
         self._set_attribution(None)
@@ -1585,10 +1710,11 @@ class ResearchNetworkPanel(QDialog):
 class WorkerPage(QWidget):
     register_and_start = Signal(str)
 
-    def __init__(self, run: WorkerRun, persist=False, *, gpu: GpuCapability | None = None):
+    def __init__(self, run: WorkerRun, persist=False, *, gpu: GpuCapability | None = None, before_start=None):
         super().__init__()
         self.run = run
         self._gpu = gpu or GpuCapability(False)
+        self._before_start = before_start
         self._campaigns_by_id: dict[str, dict] = {}
         self._heading_size = self._spacious = None
         self.run.changed.connect(self.show_progress)
@@ -1878,17 +2004,19 @@ class WorkerPage(QWidget):
     def selected_lease(self):
         return next((a for a in self.leases if a["device_id"] == self.device.currentData()), None)
 
-    def _start(self):
+    def _start(self, *, skip_reconcile=False):
         if not self.start.isEnabled() or self.run.active:
             return
         if not self.device.currentData():
             self.register_and_start.emit(self.campaign.currentData())
             return
+        cid = self.campaign.currentData()
+        if not skip_reconcile and self._before_start and self._before_start(cid):
+            return
         self.remember(self.device.currentData())
         if self.load.store is not None:
             # A removable drive may have reappeared since startup.
             QThreadPool.globalInstance().start(cleanup_on_startup)
-        cid = self.campaign.currentData()
         campaign = self._campaigns_by_id.get(cid, {})
         self.run.start(cid, self.device.currentData(),
                        self.batch_limit.value(), self.run.policy[0], self.minutes.value(),

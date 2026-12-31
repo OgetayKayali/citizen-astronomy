@@ -46,6 +46,7 @@ _ROUTES = {
     "catalog": ("GET", "work/catalog"),
     "device": ("POST", "work/devices"),
     "community": ("POST", "work/community"),
+    "reconcile": ("POST", "work/reconcile"),
     "join": ("POST", "work/campaigns/{id}/join"),
     "leave": ("POST", "work/campaigns/{id}/leave"),
     "claim": ("POST", "work/claim/{id}"),
