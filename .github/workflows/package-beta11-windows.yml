@@ -1,0 +1,225 @@
+name: Stage tested beta.11 package on Windows
+on:
+  push:
+    branches: [release/beta.11-packages]
+    paths: [.github/workflows/package-beta11-windows.yml]
+
+permissions:
+  contents: write
+
+jobs:
+  upgrade:
+    runs-on: windows-2025
+    timeout-minutes: 65
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PIP_NO_CACHE_DIR: "1"
+      VPK_TELEMETRY_OPTOUT: "1"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          ref: e1182c6e213250477a676f887e4dec0e72c61ec0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the published beta.10 on this disposable runner
+        shell: pwsh
+        run: |
+          $root = "$env:LOCALAPPDATA\CitizenAstronomy.CAst"
+          if (Test-Path $root) { throw 'Expected a fresh runner' }
+          $setup = "$env:RUNNER_TEMP\beta10.exe"
+          curl.exe -fsSL --retry 3 -o $setup "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v0.1.2-beta.10/CitizenAstronomy.CAst-beta-Setup.exe"
+          if ((Get-FileHash $setup).Hash -ne '5e1203b955fe13d26a35e463cba460c90dbcbe9d3ed26aee74e9f2f20d1f503b') { throw 'Setup mismatch' }
+          $installer = Start-Process $setup -ArgumentList '--silent' -WindowStyle Hidden -PassThru
+          if (!$installer.WaitForExit(300000) -or $installer.ExitCode) { throw 'Install failed' }
+          Remove-Item -LiteralPath $setup
+          Start-Sleep -Seconds 8
+          Get-Process CitizenAstronomyAlphaReview -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$root\*" } | Stop-Process
+          $old = Get-Item "$root\packages\*-full.nupkg"
+          if ((Get-FileHash $old).Hash -ne 'dafd03708d6b4d0ce9f8e79f34f96be4ab82d5f35462b8c8d5d98e0b59c4025f') { throw 'Base mismatch' }
+          New-Item -ItemType Directory -Path packages
+          Copy-Item $old.FullName -Destination packages
+          $data = (Get-ChildItem $root -Filter 'moon_ldem_16.tif' -File -Recurse | Select-Object -First 1).Directory.Parent.FullName
+          foreach ($item in 'textures\moon_ldem_16.tif','textures\moon_lroc_color_16bit_srgb_8k.tif') {
+            Copy-Item "$data\$item" -Destination $item
+          }
+          foreach ($item in 'textures\milky_way_tiles_32k_padded_lzw_benchmark','assets\moon_tiles') {
+            New-Item -ItemType Junction -Path $item -Target "$data\$item"
+          }
+          Get-PSDrive -PSProvider FileSystem
+      - name: Build the unsigned desktop from the public source
+        run: |
+          python -m venv .venv
+          .venv\Scripts\python -m pip install -e . pytest pyinstaller
+          if ($LASTEXITCODE) { exit 1 }
+          .venv\Scripts\python -m pytest -q tests/test_research_resilience.py tests/test_release_update_contract.py tests/test_research_panel.py tests/test_research_progress.py tests/test_app_updates.py tests/test_research_storage.py
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Freeze the desktop
+        run: |
+          .venv\Scripts\python -m PyInstaller --noconfirm --clean CitizenAstronomyAlphaReview.spec
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Package the local upgrade
+        run: |
+          dotnet tool install --tool-path .tools vpk --version 1.2.0
+          if ($LASTEXITCODE) { exit 1 }
+          @'
+          from pathlib import Path
+          body=Path("version.md").read_text("utf8").split("## 0.1.2-beta.11\n",1)[1].split("\n## ",1)[0].strip()
+          assert body.count("### ") == 1
+          Path("notes.md").write_text("This Windows beta is unsigned. Windows may display an unknown publisher warning.\n\n"+body+"\n", encoding="utf8")
+          '@ | python -
+          if ($LASTEXITCODE) { throw 'Release notes missing' }
+          .tools\vpk pack --outputDir packages --channel beta --runtime win-x64 --packId CitizenAstronomy.CAst --packVersion 0.1.2-beta.11 --packDir dist/CitizenAstronomyAlphaReview --packAuthors Ogetay --packTitle 'Citizen Astronomy (CAst)' --releaseNotes notes.md --delta BestSize --icon assets/citizen_astronomy.ico --mainExe CitizenAstronomyAlphaReview.exe --aumid CitizenAstronomy.CAst --shortcuts StartMenuRoot --noPortable true
+          if ($LASTEXITCODE) { exit 1 }
+          Get-ChildItem packages
+          @'
+          import json
+          from pathlib import Path
+          f=Path("packages/releases.beta.json")
+          feed=json.loads(f.read_bytes())
+          current=[a for a in feed["Assets"] if a["Version"]=="0.1.2-beta.11"]
+          assert sorted(a["Type"] for a in current)==["Delta","Full"]
+          assert "### Research Network" in next(a for a in current if a["Type"]=="Full")["NotesMarkdown"]
+          feed["Assets"]=current
+          f.write_bytes(json.dumps(feed,indent=2).encode()+bytes([10]))
+          '@ | python -
+          if ($LASTEXITCODE) { throw 'Invalid beta feed' }
+          python scripts/alpha_update_feed.py packages 0.1.2-beta.11
+          if ($LASTEXITCODE) { throw 'Invalid legacy feed' }
+      - name: Check interrupted patch recovery, update and retained settings
+        run: |
+          $root = "$env:LOCALAPPDATA\CitizenAstronomy.CAst"
+          $updater = "$root\Update.exe"
+          $app = "$root\CitizenAstronomyAlphaReview.exe"
+          $base = (Get-Item "$root\packages\*-full.nupkg").FullName
+          $full = Get-Item 'packages\*beta.11-beta-full.nupkg'
+          $delta = Get-Item 'packages\*beta.11-beta-delta.nupkg'
+          $target = "$root\packages\$($full.Name)"
+          $settings = "$env:LOCALAPPDATA\CitizenPhotometry\settings.json"
+          New-Item -Force -ItemType Directory (Split-Path $settings) | Out-Null
+          '{"theme":"nord","updater_validation_sentinel":"beta11"}' | Set-Content $settings -Encoding utf8
+          $progress = "$env:LOCALAPPDATA\CitizenAstronomy\Research\upgrade-fixture\submission.json"
+          New-Item -Force -ItemType Directory (Split-Path $progress) | Out-Null
+          '{"fixture":true,"reports":7}' | Set-Content $progress
+          $before = (Get-FileHash $progress).Hash
+          .venv\Scripts\python -c "from photometry_app.ui.research_login import MemberVault; v=MemberVault(); assert not v.email(); v.save('runner@example.invalid','fixture-only'); assert v.email()=='runner@example.invalid'"
+          if ($LASTEXITCODE) { throw 'Test profile could not be saved' }
+          function Get-InstalledExecutable {
+            $exe = Get-ChildItem $root -File -Recurse -Filter CitizenAstronomyAlphaReview.exe |
+              Where-Object { Test-Path (Join-Path $_.DirectoryName '_internal') } |
+              Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+            if (!$exe) { throw 'Installed application missing' }
+            return $exe.FullName
+          }
+          function Check-Version([string]$expected) {
+            $exe = Get-InstalledExecutable
+          @'
+          import json, subprocess, sys
+          from pathlib import Path
+          exe, expected = sys.argv[1:]
+          p = subprocess.run([exe, "--about-dialog-smoke"], cwd=Path(exe).parent,
+                             capture_output=True, text=True, timeout=90, check=True)
+          for offset, char in enumerate(p.stdout):
+              if char != "{":
+                  continue
+              try:
+                  item, _ = json.JSONDecoder().raw_decode(p.stdout[offset:])
+              except ValueError:
+                  continue
+              if item.get("success") is True and item.get("version") == expected:
+                  print("Verified", expected)
+                  break
+          else:
+              raise ValueError((expected, p.stdout[-400:], p.stderr[-400:]))
+          '@ | python - $exe $expected
+            if ($LASTEXITCODE) { throw "Expected $expected" }
+          }
+          Check-Version '0.1.2-beta.10'
+          $bad = "$env:RUNNER_TEMP\truncated.nupkg"
+          $inputStream = $delta.OpenRead()
+          $buffer = [byte[]]::new(1024)
+          [void]$inputStream.Read($buffer,0,1024)
+          $inputStream.Dispose()
+          [IO.File]::WriteAllBytes($bad,$buffer)
+          $fail = Start-Process $updater -ArgumentList @('--silent','patch','--old',$base,'--delta',$bad,'--output',"$env:RUNNER_TEMP\invalid.nupkg") -WindowStyle Hidden -PassThru -Wait
+          if ($fail.ExitCode -eq 0) { throw 'Incomplete patch was accepted' }
+          Check-Version '0.1.2-beta.10'
+          $patch = Start-Process $updater -ArgumentList @('--silent','patch','--old',$base,'--delta',$delta.FullName,'--output',$target) -WindowStyle Hidden -PassThru -Wait
+          if ($patch.ExitCode) { throw 'Delta reconstruction failed' }
+          $feed = (Get-Content packages/releases.beta.json -Raw | ConvertFrom-Json).Assets
+          foreach ($package in $full,$delta) {
+            $metadata = @($feed | Where-Object FileName -eq $package.Name)
+            if ($metadata.Count -ne 1 -or $metadata[0].SHA256 -ne (Get-FileHash $package).Hash) { throw 'Feed mismatch' }
+          }
+          # The native updater changes ZIP compression and order. Require identical extracted files.
+          @'
+          import hashlib, sys, zipfile
+          def payload(path):
+              files = {}
+              with zipfile.ZipFile(path) as archive:
+                  for item in archive.infolist():
+                      if item.is_dir():
+                          continue
+                      if item.filename in files:
+                          raise ValueError("Repeated path")
+                      with archive.open(item) as stream:
+                          files[item.filename] = hashlib.file_digest(stream, "sha256").digest()
+              return files
+          expected = payload(sys.argv[1])
+          if not expected or payload(sys.argv[2]) != expected:
+              raise ValueError("Package content differs")
+          print(len(expected), "file hashes verified")
+          '@ | python - $full.FullName $target
+          if ($LASTEXITCODE) { throw 'Reconstructed payload mismatch' }
+          $apply = Start-Process $updater -ArgumentList @('--silent','apply','--norestart','--package',$target) -WindowStyle Hidden -PassThru -Wait
+          if ($apply.ExitCode) { throw 'Upgrade failed' }
+          Check-Version '0.1.2-beta.11'
+          if ((Get-Content $settings -Raw | ConvertFrom-Json).updater_validation_sentinel -ne 'beta11') { throw 'Settings missing' }
+          $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Citizen Astronomy (CAst).lnk"
+          $linkTarget = (New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath
+          if (!(Test-Path $link) -or $linkTarget -notin @($app,(Get-InstalledExecutable))) { throw "Shortcut mismatch $linkTarget" }
+          # Velopack 1.2.0 records major.minor.patch here. About must match the full prerelease above.
+          $entry = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\CitizenAstronomy.CAst'
+          Write-Output "Uninstall entry $($entry.DisplayName) $($entry.DisplayVersion)"
+          if ($entry.DisplayName -ne 'Citizen Astronomy (CAst)' -or $entry.DisplayVersion -ne '0.1.2') { throw 'Registration mismatch' }
+          if ($entry.InstallLocation.TrimEnd('\') -ne $root.TrimEnd('\') -or $entry.UninstallString -notlike "*$updater*--uninstall*") { throw 'Uninstall command mismatch' }
+          .venv\Scripts\python scripts/check_packaged_research.py --exe (Get-InstalledExecutable)
+
+          if ($LASTEXITCODE) { throw 'Packaged research checks failed' }
+          if ((Get-FileHash $progress).Hash -ne $before) { throw 'Lost local report' }
+          .venv\Scripts\python -c "from photometry_app.ui.research_login import MemberVault; v=MemberVault(); assert v.email()=='runner@example.invalid' and v.password(v.email())=='fixture-only'; v.forget('runner@example.invalid')"
+          if ($LASTEXITCODE) { throw 'Saved test profile did not survive the upgrade' }
+          Get-FileHash packages\*beta.11*.nupkg,packages\*Setup.exe | Format-List
+          # Only the disposable runner's test installation is used here.
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Needs an isolated runner' }
+          $remove = Start-Process $updater -ArgumentList @('--silent','--uninstall') -WindowStyle Hidden -PassThru -Wait
+          if ($remove.ExitCode) { throw 'Test uninstall failed' }
+          Start-Sleep -Seconds 10
+          if (Test-Path $app) { throw 'Previous executable still installed' }
+          $setup = (Get-Item 'packages\*Setup.exe').FullName
+          $install = Start-Process -FilePath $setup -ArgumentList '--silent' -WindowStyle Hidden -PassThru
+          if (!$install.WaitForExit(300000) -or $install.ExitCode) { throw 'Fresh installation failed' }
+          Start-Sleep -Seconds 8
+          Get-Process CitizenAstronomyAlphaReview -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$root\*" } | Stop-Process
+          Check-Version '0.1.2-beta.11'
+
+          if ($LASTEXITCODE) { throw 'Fresh application version check failed' }
+
+      - name: Verify the draft and stage only tested artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "e1182c6e213250477a676f887e4dec0e72c61ec0"
+          test "$(gh api repos/$GITHUB_REPOSITORY/releases/504995088 --jq '[.draft,.tag_name,.target_commitish]|join(" ")')" = "true v0.1.2-beta.11 e1182c6e213250477a676f887e4dec0e72c61ec0"
+          python - packages/CitizenAstronomy.CAst-beta-Setup.exe packages/CitizenAstronomy.CAst-0.1.2-beta.11-beta-full.nupkg packages/CitizenAstronomy.CAst-0.1.2-beta.11-beta-delta.nupkg packages/releases.beta.json packages/releases.alpha.json <<'PY'
+          import hashlib, sys
+          from pathlib import Path
+          for f in map(Path,sys.argv[1:]):
+              assert 0 < f.stat().st_size < 2**31
+              with f.open("rb") as stream:
+                  print("TESTED_FILE",f.name,f.stat().st_size,hashlib.file_digest(stream,"sha256").hexdigest())
+          PY
+          gh release upload v0.1.2-beta.11 packages/CitizenAstronomy.CAst-beta-Setup.exe packages/CitizenAstronomy.CAst-0.1.2-beta.11-beta-full.nupkg packages/CitizenAstronomy.CAst-0.1.2-beta.11-beta-delta.nupkg packages/releases.beta.json packages/releases.alpha.json
