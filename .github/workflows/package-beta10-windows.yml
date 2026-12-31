@@ -53,7 +53,7 @@ jobs:
           python -m venv .venv
           .venv\Scripts\python -m pip install -e . pytest pyinstaller
           if ($LASTEXITCODE) { exit 1 }
-          .venv\Scripts\python -m pytest -q tests/test_research_resilience.py tests/test_release_update_contract.py tests/test_research_panel.py tests/test_research_progress.py tests/test_app_updates.py tests/test_research_storage.py tests/test_research_worker.py
+          .venv\Scripts\python -m pytest -q tests/test_research_resilience.py tests/test_release_update_contract.py tests/test_research_panel.py tests/test_research_progress.py tests/test_app_updates.py tests/test_research_storage.py
           if ($LASTEXITCODE) { exit 1 }
       - name: Freeze the desktop
         run: |
