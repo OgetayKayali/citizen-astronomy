@@ -189,16 +189,17 @@ def reduction_record(report, rows, threshold, limit):
 
 
 def analyse(batch, output, paths, benchmark=False, threshold=3.5, limit=3400, *,
-            checkpoint=None, frame_workers=None):
+            checkpoint=None, frame_workers=None, catalog_source=None):
     times = epochs(batch)
+    lookup = catalog_source or catalog
     started = time.monotonic()
     with ThreadPoolExecutor(max_workers=1) as pool:
         # Interactive checkpoints must be quiescent, including catalog traffic.
         if checkpoint is None:
-            future = pool.submit(catalog, batch, output)
+            future = pool.submit(lookup, batch, output)
         else:
             checkpoint("Checking SkyBoT coverage", 50)
-            report = catalog(batch, output)
+            report = lookup(batch, output)
             checkpoint("Aligning images", 58)
         frames, bg, ref, stats = prepare(batch, paths, workers=frame_workers() if frame_workers else 3)
         stats["prepare_seconds"] = time.monotonic()-started

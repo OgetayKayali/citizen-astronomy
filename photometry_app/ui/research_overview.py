@@ -10,7 +10,7 @@ from photometry_app.ui.research_community import (
 )
 from photometry_app.ui.research_language import research_finding, stage_text
 from photometry_app.ui.research_progress import campaign_for_display, completed_batches, pace_hint, percent
-from photometry_app.ui.research_visuals import BatchProgress
+from photometry_app.ui.research_visuals import BatchProgress, NeedMeter
 
 
 _STORIES = {
@@ -368,7 +368,9 @@ class ResearchOverview(QWidget):
             return
         rows = self._available
         columns = 2 if len(rows) == 4 and self._columns == 3 else self._columns
-        key = self._wide, columns, [(c["id"], c["title"], campaign_kind(c), "members" in c) for c in rows]
+        key = self._wide, columns, [(c["id"], c["title"], campaign_kind(c), "members" in c,
+                                     c.get("need_level", 0), c.get("need_label", ""), c.get("need_reason", ""))
+                                    for c in rows]
         if self._shelf_key == key:
             return
         self._shelf_key = key
@@ -386,6 +388,18 @@ class ResearchOverview(QWidget):
             art.setFixedSize(116 if self._wide else 76, 94 if self._wide else 64)
             line.addWidget(art)
             line.setSpacing(12)
-            line.addWidget(_label(title, "campaignTitle"), 1)
+            if row.get("need_level") and row.get("need_label"):
+                meta = QVBoxLayout()
+                meta.setContentsMargins(0, 0, 0, 0)
+                meta.setSpacing(4)
+                meta.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+                meta.addWidget(_label(title, "campaignTitle"))
+                meta.addWidget(
+                    NeedMeter(row["need_level"], row["need_label"], row.get("need_reason", ""), compact=True),
+                    0, Qt.AlignmentFlag.AlignLeft,
+                )
+                line.addLayout(meta, 1)
+            else:
+                line.addWidget(_label(title, "campaignTitle"), 1)
             card.box.addLayout(line)
             self.cards.addWidget(card, *divmod(i, columns))

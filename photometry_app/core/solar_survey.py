@@ -889,9 +889,13 @@ def _refine_and_vet_candidate(
     return result
 
 
-def _deduplicate_candidates(cands: list[dict[str, Any]], min_sep_px: float = 10.0) -> list[dict[str, Any]]:
+def _deduplicate_candidates(
+    cands: list[dict[str, Any]], min_sep_px: float = 10.0, *, prefer_grid: bool = False,
+) -> list[dict[str, Any]]:
     """Keep highest-scoring non-overlapping trajectories."""
-    ordered = sorted(cands, key=lambda c: (c["quality"], c["full_score"], c["held_score"]), reverse=True)
+    ordered = sorted(cands, key=lambda c: (
+        c["quality"], prefer_grid and "proposal" not in c, c["full_score"], c["held_score"],
+    ), reverse=True)
     kept: list[dict[str, Any]] = []
     for c in ordered:
         duplicate = False
@@ -906,6 +910,33 @@ def _deduplicate_candidates(cands: list[dict[str, Any]], min_sep_px: float = 10.
     return kept
 
 
+def _native_candidates(prep, times_s, *, include_masked, build_cutouts):
+    """Native C2 proposals passing the original spatial and trajectory gates."""
+    from photometry_app.core.solar_peak_tracks import peak_seeds
+    trial = dict(prep, times_s=times_s)
+    candidates = []
+    for masked in ((False, True) if include_masked else (False,)):
+        seeds = peak_seeds(prep, times_s, limit=64 if masked else 96, masked=masked)
+        for seed in seeds:
+            c = _refine_and_vet_candidate(
+                seed, trial, curved_inner=True, cap=3.5, build_cutouts=build_cutouts,
+            )
+            if c is not None and c["quality"] and c["controls_as_strong"] == 0:
+                c["proposal"] = "native_mask" if masked else "native_edge"
+                candidates.append(c)
+    return candidates
+
+
+def _merge_native_candidates(grid, extra, *, mask_aware):
+    if not mask_aware:
+        return _deduplicate_candidates(grid + extra)
+    from photometry_app.core.solar_peak_tracks import passes_supplement_checks
+    # A new proposal must never displace a quality-passing grid result, even
+    # when the 64-row output limit is reached.
+    additions = [c for c in extra if passes_supplement_checks(c)]
+    return _deduplicate_candidates(grid + additions, prefer_grid=True)
+
+
 def _search_pass(
     prep: dict[str, Any],
     times_s: np.ndarray,
@@ -913,6 +944,8 @@ def _search_pass(
     backend: str = "auto",
     gpu_pace=None,
     max_seeds: int = 80,
+    supplement: bool = False,
+    mask_aware: bool = False,
     coarse_mode: bool = True,
     build_cutouts: bool = True,
     checkpoint: Callable[[str, int], None] | None = None,
@@ -1072,16 +1105,41 @@ def _search_pass(
         if c is not None and (c["quality"] or c["full_score"] >= 6.0):
             vetted.append(c)
 
-    dedup = _deduplicate_candidates(vetted)
+    if (supplement or mask_aware) and spec.code == "soho_c2" and len(usable_idx) == n:
+        extra = _native_candidates(prep, times_s, include_masked=mask_aware, build_cutouts=build_cutouts)
+        dedup = _merge_native_candidates(vetted, extra, mask_aware=mask_aware)
+    else:
+        dedup = _deduplicate_candidates(vetted)
     meta = {
         "backend": str(res["backend"]),
         "coarse_factor": cf,
         "n_velocities": int(len(vel)),
         "grid_hash": grid_hash,
         "raw_seeds": len(raw_seeds),
+        "usable_frames": len(usable_idx),
         "search_s": round(float(res["elapsed_s"]), 3),
     }
     return dedup, meta
+
+
+def _mask_control_permutations(times_s, file_ids, count=1):
+    """Break temporal order while keeping tracker and vetter on one pivot.
+
+    The native vetter measures time from the first exposure plus half the
+    span. Keep the first timestamp fixed and derange the remaining epochs.
+    """
+    rng = np.random.default_rng(int(hashlib.sha256("".join(file_ids).encode()).hexdigest()[:16], 16))
+    result = []
+    idx = np.arange(len(times_s))
+    for _ in range(5000):
+        p = np.r_[0, rng.permutation(idx[1:])]
+        if np.any(p[1:] == idx[1:]) or abs(np.corrcoef(times_s, times_s[p])[0, 1]) > .25:
+            continue
+        if p.tolist() not in result:
+            result.append(p.tolist())
+        if len(result) == count:
+            return result
+    raise InsufficientSolarData("No sufficiently disordered timestamp control for this cadence")
 
 
 def _deranged_times(times_s: np.ndarray, seed_text: str) -> np.ndarray:
@@ -1103,12 +1161,26 @@ def _deranged_times(times_s: np.ndarray, seed_text: str) -> np.ndarray:
     return times_s[best_perm]
 
 
+def _lasco_positions(frames, points):
+    """NRL reports native 1024 detector coordinates at exposure start."""
+    positions = []
+    for i, _, _, x, y, *_ in points:
+        frame = frames[i]
+        factor = frame["bin_factor"]
+        if tuple(dim * factor for dim in frame["shape"]) != (1024, 1024):
+            continue
+        t = (frame["mid_jd"] - 2440587.5)*86400 - frame["exptime_s"]/2
+        positions.append((t, (x+.5)*factor-.5, (y+.5)*factor-.5))
+    return positions
+
+
 def _screen_candidates(
     candidates: list[dict[str, Any]],
     prep: dict[str, Any],
     *,
     known_catalog: Sequence[dict[str, Any]] | None = None,
     skybot_enabled: bool = False,
+    supplement: bool = False,
 ) -> tuple[int, list[dict[str, Any]]]:
     """Screen candidates against offline planets, known Sungrazers/reports, and optional SkyBoT."""
     frames = prep["frames"]
@@ -1136,15 +1208,21 @@ def _screen_candidates(
             continue
 
         # 2. Offline Sungrazer confirmed + reported + Chang 54 catalog check
+        track = None
+        if supplement and spec.code in ("soho_c2", "soho_c3"):
+            track = _lasco_positions(frames, c["points"])
         sg = cat.match_known_sungrazer(
             c["epoch_jd_utc"], c["ra_deg"], c["dec_deg"],
             x_px=c["x_px"], y_px=c["y_px"], instrument=spec.code,
-            catalog=known_catalog,
+            catalog=known_catalog, track=track,
         )
         if sg is not None:
             c["status"] = sg["status"]
             c["name"] = sg["name"]
-            continue
+            if track is not None:
+                c["catalog_match"] = sg
+            if track is None or sg["status"] != "possible_known_comet":
+                continue
 
         if c["quality"]:
             skybot_queue.append(c)
@@ -1187,13 +1265,20 @@ def analyse_solar_batch(
     skybot_enabled: bool = False,
     known_catalog: Sequence[dict[str, Any]] | None = None,
     run_shuffled: bool = True,
+    supplement: bool = False,
+    mask_aware: bool = False,
     checkpoint: Callable[[str, int], None] | None = None,
     preview_dir: Path | None = None,
     on_preview: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """Execute full blind multi-observatory solar comet & asteroid search on one work unit."""
+    """Execute a blind survey. Opt in to native recovery and position matching
+    for local research only. mask_aware includes both native passes with
+    stricter checks. Existing network units retain their replay contract.
+    """
     t0 = time.perf_counter()
     instrument = str(batch["instrument"])
+    if mask_aware and instrument != "soho_c2":
+        raise ValueError("Mask-aware recovery requires LASCO C2")
     if instrument not in inst.INSTRUMENTS:
         raise ValueError(f"Unsupported solar instrument: {instrument}")
     if len(paths) < 5:
@@ -1221,6 +1306,7 @@ def analyse_solar_batch(
     candidates, search_meta = _search_pass(
         prep, prep["times_s"], backend=backend, gpu_pace=gpu_pace,
         max_seeds=180, coarse_mode=True, build_cutouts=True, checkpoint=checkpoint,
+        supplement=supplement, mask_aware=mask_aware,
     )
 
     raw_shuffled = 0
@@ -1229,10 +1315,16 @@ def analyse_solar_batch(
         if checkpoint:
             checkpoint("Running time-shuffled false-alarm control", 82)
         seed_text = f"{batch.get('id', 'solar')}|{'|'.join(hashes or [Path(p).name for p in paths])}"
-        shuf_t = _deranged_times(prep["times_s"], seed_text)
+        if mask_aware:
+            file_ids = hashes or [Path(p).name for p in paths]
+            perm = _mask_control_permutations(prep["times_s"], file_ids)[0]
+            shuf_t = prep["times_s"][perm]
+        else:
+            shuf_t = _deranged_times(prep["times_s"], seed_text)
         shuf_cands, _ = _search_pass(
             prep, shuf_t, backend=search_meta["backend"], gpu_pace=gpu_pace,
-            max_seeds=48, coarse_mode=True, build_cutouts=False,
+            max_seeds=180 if mask_aware else 48, coarse_mode=True, build_cutouts=False,
+            supplement=supplement, mask_aware=mask_aware,
         )
         raw_shuffled = len(shuf_cands)
         quality_shuffled = sum(1 for c in shuf_cands if c["quality"])
@@ -1241,6 +1333,7 @@ def analyse_solar_batch(
         checkpoint("Screening planets, Sungrazers and catalogs", 91)
     coverage, screened = _screen_candidates(
         candidates, prep, known_catalog=known_catalog, skybot_enabled=skybot_enabled,
+        supplement=supplement or mask_aware,
     )
     # Strip private cutout arrays into a separate local-evidence map so wire payloads stay compact
     cutouts = {}
@@ -1273,7 +1366,7 @@ def analyse_solar_batch(
             pass
 
     return {
-        "engine": PIPELINE_VERSION,
+        "engine": PIPELINE_VERSION + ("-mask" if mask_aware else "-native" if supplement else ""),
         "id": str(batch.get("id") or ""),
         "instrument": instrument,
         "observatory": ref["spec"].observatory,

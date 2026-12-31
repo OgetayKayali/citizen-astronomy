@@ -20,11 +20,15 @@ MAX_INLINE_IMAGES = 24
 _THUMB_CACHE_MAX = 36
 
 
-def _rounded_thumbnail(path: str, *, highlight: bool = False, blink_count: int = 0) -> QImage | None:
+def _preview_image(path, images):
+    return QImage.fromData(images[path], "PNG") if path in images else QImage(path)
+
+
+def _rounded_thumbnail(path: str, *, highlight: bool = False, blink_count: int = 0, images=None) -> QImage | None:
     """Load a local preview PNG and frame it cleanly with rounded corners and an optional Blink badge."""
-    if not path or not Path(path).is_file():
+    if not path:
         return None
-    src = QImage(path)
+    src = _preview_image(path, images or {})
     if src.isNull():
         return None
     max_w = 244 if src.width() > src.height() * 1.3 else 156
@@ -72,7 +76,8 @@ class SolarPreviewDialog(QDialog):
     def __init__(self, media: dict, parent=None):
         super().__init__(parent)
         self.media = dict(media)
-        self._frames = [p for p in (media.get("frames") or []) if Path(p).is_file()]
+        self._frames = [p for p in (media.get("frames") or [])
+                        if p in media.get("images", {}) or Path(p).is_file()]
         self._labels = list(media.get("frame_labels") or [])
         self._mode = "blink" if len(self._frames) > 1 else "still"
         self._idx = 0
@@ -163,7 +168,7 @@ class SolarPreviewDialog(QDialog):
     def _load(self, path: str) -> QImage | None:
         img = self._img_cache.get(path)
         if img is None:
-            img = QImage(path)
+            img = _preview_image(path, self.media.get("images", {}))
             if img.isNull():
                 return None
             self._img_cache[path] = img
@@ -444,7 +449,7 @@ class ActivityLog(QWidget):
         if key in self._thumb_cache:
             self._thumb_cache.move_to_end(key)
             return self._thumb_cache[key]
-        img = _rounded_thumbnail(path, highlight=highlight, blink_count=blink_n)
+        img = _rounded_thumbnail(path, highlight=highlight, blink_count=blink_n, images=media.get("images"))
         if img is None:
             return None
         self._thumb_cache[key] = img

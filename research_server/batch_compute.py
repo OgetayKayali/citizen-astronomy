@@ -7,6 +7,7 @@ from uuid import UUID
 
 from photometry_app.core.research_storage import RESULTS as OUTPUT, prepare_results
 if __package__:
+    from . import nea_work as codec
     from .ztf_work import ENGINE, RECOVERY, validate_report
     from .nea_work import (NEA_ENGINE, NEA_FOLLOWUP, OC_ENGINE, OC_FOLLOWUP, SOLAR_ENGINE, SOLAR_FOLLOWUP,
                            TESS_ENGINE, TESS_FOLLOWUP, expand_any, is_nea_followup, is_nea_manifest,
@@ -16,6 +17,7 @@ if __package__:
     from .tess_work import (EB_ENGINE, EB_VERSION, eb_report, is_tess_followup, is_tess_manifest,
                             tess_candidate_in_range, tess_followup_in_range, validate_tess_report)
 else:
+    import nea_work as codec
     from ztf_work import ENGINE, RECOVERY, validate_report
     from nea_work import (NEA_ENGINE, NEA_FOLLOWUP, OC_ENGINE, OC_FOLLOWUP, SOLAR_ENGINE, SOLAR_FOLLOWUP,
                           TESS_ENGINE, TESS_FOLLOWUP, expand_any, is_nea_followup, is_nea_manifest,
@@ -219,8 +221,25 @@ def _saved_tess_report(path, unit, batch, engine):
     return tess_report(result, followup=followup)
 
 
+def replay_asteroid(report, *, scratch=None, checkpoint=None):
+    """Repeat an original submission with verified archive frames and no live catalog lookups.
+
+    Use a fresh workspace so neither a prior submission nor a newer catalog
+    cache can substitute for computation. Returns a fresh science report.
+    """
+    replay = report["replay"]
+    unit, engine, assignment = replay["manifest"], replay["engine"], replay["assignment"]
+    codec.validate_any_report(report, len(unit["frames"]), engine=engine, science=True,
+                              unit=unit, assignment=assignment)
+    catalog = codec.replay_catalog(report, unit, engine, assignment)
+    lease = dict(id=assignment, manifest=unit, engine_version=engine, science_version=report["science"]["version"])
+    with tempfile.TemporaryDirectory(dir=scratch) as root:
+        return compute(lease, Path(root), scratch=scratch, checkpoint=checkpoint,
+                       _replay=(report["science"]["hashes"], catalog))
+
+
 def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None, gpu_pace=None,
-            oc_provider=None, on_preview=None, usage=None):
+            oc_provider=None, on_preview=None, usage=None, _replay=None):
     import requests
     from photometry_app.core import research_images as store
 
@@ -265,10 +284,14 @@ def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None
     destination = output / assignment
     saved = destination / "submission.json"
     expected_n = len(batch["targets"]) if oc else (len(batch["stars"]) if tess else len(batch["frames"]))
+    record_replay = (lease.get("asteroid_replay_version") == 1 and science
+                     and resolved_engine in codec.ASTEROID_ENGINES)
     if saved.exists():
         cache = json.loads(saved.read_text(encoding="utf8"))
         if cache["fingerprint"] != fingerprint:
             raise ValueError("Local assignment differs from server manifest")
+        if not record_replay:
+            cache["report"].pop("replay", None)
         return validate_any_report(cache["report"], expected_n, engine=resolved_engine, science=science,
                                    unit=unit, assignment=assignment)
     output.mkdir(parents=True, exist_ok=True)
@@ -315,6 +338,22 @@ def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None
         store.write_json(saved, dict(fingerprint=fingerprint, report=report), storage=storage)
         return report
     paths, hashes = [], {}
+    screening = None
+
+    def catalog_source(*args):
+        nonlocal screening
+        if _replay is not None:
+            if _replay[1] is None:
+                raise ValueError("Replay unexpectedly requires a catalog")
+            return _replay[1]
+        if nea:
+            screening = nea_pipeline._skybot_cone(*args)
+        else:
+            from photometry_app.core.research_ztf import catalog
+            screening = catalog(*args)
+        return screening
+
+    source = catalog_source if record_replay or _replay is not None else None
     with tempfile.TemporaryDirectory(prefix="cast-fields-", dir=scratch) as temp, Archive() as session:
         session.headers["User-Agent"]="CAst-Asteroid-Comet-Discovery/2.0 (+https://github.com/OgetayKayali/citizen-astronomy/issues)"
         session.archive_cache = store.ArchiveCache(output, storage)
@@ -391,6 +430,8 @@ def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None
                     hashes[path.name]=decam_cutout(session,frame,path,before_write=guard)
                 else:
                     hashes[path.name] = store.download(url, path, session, before_write=guard, **download_options)
+                if _replay is not None and hashes[path.name] != _replay[0][i]:
+                    raise ValueError(f"Archive frame {i + 1} has changed since submission")
                 used += path.stat().st_size
                 paths.append(path)
             if storage:
@@ -414,7 +455,7 @@ def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None
                 from photometry_app.core.research_cpu import frame_workers
                 if nea_fup:
                     result = nea_pipeline.analyse_nea_followup(
-                        batch, paths, destination, checkpoint=checkpoint,
+                        batch, paths, destination, checkpoint=checkpoint, catalog_source=source,
                         frame_workers=frame_workers if checkpoint else None,
                     )
                 else:
@@ -425,19 +466,20 @@ def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None
                     result = nea_pipeline.analyse_nea(
                         batch, paths, destination, backend="cuda", checkpoint=checkpoint,
                         frame_workers=frame_workers if checkpoint else None,
-                        gpu_pace=gpu_pace, gpu_arch=gpu_info.arch,
+                        gpu_pace=gpu_pace, gpu_arch=gpu_info.arch, catalog_source=source,
                     )
             elif recovery:
                 from photometry_app.core import research_recovery as follow
                 if checkpoint:
                     checkpoint("Checking motion in independent exposure sets",55)
-                result=follow.analyse(batch,paths,destination)
+                result=follow.analyse(batch, paths, destination, catalog_source=source)
             else:
                 # TESS requires no asteroid detection or Photutils extensions.
                 from photometry_app.core import research_ztf as search
                 from photometry_app.core.research_cpu import frame_workers
                 result = search.analyse(batch,destination,paths,benchmark=False,threshold=3.5,limit=3400,
-                                        checkpoint=checkpoint, frame_workers=frame_workers if checkpoint else None)
+                                        checkpoint=checkpoint, frame_workers=frame_workers if checkpoint else None,
+                                        catalog_source=source)
     if checkpoint:
         checkpoint("Saving local evidence", 96)
     store.write_json(evidence,
@@ -451,7 +493,25 @@ def compute(lease, output=OUTPUT, *, checkpoint=None, scratch=None, storage=None
               recovery_report(result,list(hashes.values())) if recovery else
               scientific_report(result, list(hashes.values())) if science
               else validate_report(summary(result),len(paths)))
-    store.write_json(saved, dict(fingerprint=fingerprint, report=report), storage=storage)
+    cache = dict(fingerprint=fingerprint, report=report)
+    if record_replay:
+        from photometry_app.app_metadata import APP_VERSION
+        try:
+            replay = codec.make_replay(resolved_engine, assignment, unit, screening, APP_VERSION)
+            enriched = dict(report, replay=replay)
+            validate_any_report(enriched, expected_n, engine=resolved_engine, science=True,
+                                unit=unit, assignment=assignment)
+            # Bind cleanup to the files that actually produced this report.
+            files = [evidence]
+            if screening is not None:
+                files.append(destination / ("skybot_nea.json.gz" if nea else "skybot.json.gz"))
+            cache["local_hashes"] = {f.name: store.digest(f) for f in files}
+            cache["report"] = report = enriched
+        except (ValueError, KeyError, TypeError, OverflowError, OSError):
+            # Never truncate a dense catalog or lose an otherwise valid submission.
+            # Plain reports cannot authorize cleanup.
+            print("Keeping local evidence because the full replay could not be attached.")
+    store.write_json(saved, cache, storage=storage)
     if incomplete:
         try:
             incomplete.unlink()

@@ -203,6 +203,41 @@ def load_known_sungrazer_catalog(path: str | None = None) -> list[dict[str, Any]
         return []
 
 
+@lru_cache(maxsize=1)
+def load_sungrazer_tracks():
+    """Public NRL native LASCO positions, keyed by designation and camera."""
+    path = DATA_DIR / "solar_sungrazer_tracks.json"
+    if not path.is_file():
+        return {}
+    return json.loads(path.read_bytes())["tracks"]
+
+
+def _match_lasco_track(instrument, track, tracks):
+    """Compare unique exposure starts, never extrapolating across gaps."""
+    eligible = []
+    compared = set()
+    for name, cameras in tracks.items():
+        rows = cameras.get(instrument)
+        if not rows or not track:
+            continue
+        distances = {}
+        for t, x, y in track:
+            if t < rows[0][0]-3 or t > rows[-1][0]+3:
+                continue
+            stamp, col, row = min(rows, key=lambda r: abs(t-r[0]))
+            if abs(t-stamp) <= 3:
+                distances[stamp] = math.hypot(x-col, y-row)
+        if distances:
+            compared.add(name)
+        hits = sum(d <= 3 for d in distances.values())
+        if hits >= max(5, math.ceil(.6*len(track))):
+            eligible.append(dict(status="known_comet", name=name, epochs=hits,
+                                 sep_px=round(float(np.median(list(distances.values()))), 2)))
+    if len(eligible) > 1:
+        return dict(status="possible_known_comet", name="Multiple LASCO tracks"), compared
+    return (eligible[0] if eligible else None), compared
+
+
 def match_known_sungrazer(
     epoch_jd_utc: float,
     ra_deg: float,
@@ -214,11 +249,23 @@ def match_known_sungrazer(
     catalog: Sequence[Mapping[str, Any]] | None = None,
     time_tol_days: float = 0.75,
     ang_tol_arcsec: float = 1800.0,
+    track: Sequence[tuple[float, float, float]] | None = None,
+    tracks: Mapping | None = None,
 ) -> dict[str, Any] | None:
-    """Check whether a candidate coincides in time & position with a known or reported sungrazer."""
+    """Screen against LASCO (Unix UTC start, native x, y), then individual reports.
+
+    Passing no track preserves legacy network replay. An explicit catalog
+    stays isolated unless its accompanying position index is also supplied.
+    """
     entries = load_known_sungrazer_catalog() if catalog is None else catalog
-    if not entries:
-        return None
+    compared = set()
+    if track is not None and instrument in ("soho_c2", "soho_c3"):
+        if tracks is None:
+            tracks = load_sungrazer_tracks() if catalog is None else {}
+        hit, compared = _match_lasco_track(instrument, track, tracks)
+        if hit:
+            return hit
+    date_offset = float("inf")
     best = None
     best_metric = float("inf")
     for entry in entries:
@@ -229,6 +276,14 @@ def match_known_sungrazer(
         # Entries with exact positional tracks use tighter 0.35-day window; date-only entries use 0.75-day.
         has_pos = entry.get("ra_deg") is not None and entry.get("dec_deg") is not None
         has_px = entry.get("x_px") is not None and entry.get("y_px") is not None
+        if track is not None and not (has_pos or has_px):
+            # The discovery table may give an estimated perihelion date.
+            # Do not infer an identity or override a positional contradiction.
+            if (instrument in ("soho_c2", "soho_c3") and dt <= time_tol_days
+                    and entry.get("instrument", "") in ("", instrument)
+                    and entry.get("id", entry.get("name")) not in compared):
+                date_offset = min(date_offset, dt)
+            continue
         limit_dt = 0.35 if (has_pos or has_px) else time_tol_days
         if dt > limit_dt:
             continue
@@ -255,7 +310,7 @@ def match_known_sungrazer(
                     "family": str(entry.get("family") or ""),
                     "sep_px": round(pdist, 1),
                 }
-        elif best is None and dt <= 0.35 and str(entry.get("instrument", "")) in ("", instrument):
+        elif track is None and best is None and dt <= 0.35 and str(entry.get("instrument", "")) in ("", instrument):
             # Date-only confirmed sungrazer hit: flag as possible match only if same day & family
             # (Caller can decide whether to treat date-only match as 'possible' vs 'known'.)
             best = {
@@ -264,6 +319,9 @@ def match_known_sungrazer(
                 "family": str(entry.get("family") or ""),
                 "dt_hours": round(dt * 24.0, 2),
             }
+    if best is None and math.isfinite(date_offset):
+        return dict(status="possible_known_comet", name="Date overlap only",
+                    dt_hours=round(date_offset * 24, 2))
     return best
 
 

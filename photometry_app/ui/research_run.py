@@ -3,16 +3,18 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 from datetime import datetime, timezone
+from functools import partial
 import random
 from time import monotonic
 from uuid import UUID
 
-from PySide6.QtCore import QDir, QLockFile, QObject, QTimer, Signal
+from PySide6.QtCore import QDir, QLockFile, QObject, QThreadPool, QTimer, Signal
 
 from photometry_app.core.research_cpu import available_cpus, claim_capacity
 from photometry_app.core.research_diagnostics import diagnosis
 from photometry_app.core.research_storage import StorageLimits
 from photometry_app.ui.research_language import local_result, log_step, observations, stage_text
+from photometry_app.ui.research_storage import discard_confirmed
 from photometry_app.ui.research_job import (
     BUSY_ARCHIVE, EB_ENGINE, ENGINE, INSUFFICIENT_SOLAR, INVALID_IMAGE, LocalJob, MIXED_SOLAR, NEA_ENGINE,
     SOLAR_ENGINE, SUPPORTED_ENGINES, TESS_ENGINE,
@@ -94,7 +96,9 @@ class WorkerRun(QObject):
         self._pause_start = None
         self._steps = set()
         self._pending_media = None
+        self._submission_cleanup = None
         self._transient_failures = 0
+        self._claim_retries = 0
         self._diagnostics_enabled = False
         self._failure = None
         self._retrying_release = False
@@ -250,8 +254,26 @@ class WorkerRun(QObject):
             return
         self.pending = ""
         if error:
+            err_code = data.get("error", "") if isinstance(data, dict) else ""
+            if (action == "claim" and err_code in ("server_timeout", "service", "limited")
+                    and not self.reason and not self.finish_after_batch
+                    and self._claim_retries < MAX_TRANSIENT_ARCHIVE_RETRIES
+                    and not self._expired()):
+                self._claim_retries += 1
+                delay = 30 * (2 ** (self._claim_retries - 1))
+                short = {
+                    "server_timeout": "Server took too long to assign a batch",
+                    "limited": "Server rate limit reached",
+                    "service": "Server temporarily unavailable",
+                }[err_code]
+                self._log(error)
+                self._log(f"{short} · retrying in {delay}s ({self._claim_retries}/{MAX_TRANSIENT_ARCHIVE_RETRIES})")
+                self.next_claim = monotonic() + delay
+                self.stage = f"{short} · retrying in {delay}s"
+                self.changed.emit()
+                return
             cause = self.reason + "\n" if action == "release" and self.reason else ""
-            self._end(cause + error + " Check the worker and history before retrying.")
+            self._end(cause + error)
             return
         if action == "release":
             if data.get("released") is not True:
@@ -278,6 +300,13 @@ class WorkerRun(QObject):
             if data.get("verdict") not in ("pending", "accepted", "rejected"):
                 self._end("Submission unconfirmed. Check history before retrying.")
                 return
+            # "pending" confirms database receipt. Scientific review happens later.
+            if data["verdict"] in ("pending", "accepted") and self._submission_cleanup:
+                cleanup = self._submission_cleanup
+                if "report_sha256" in data:
+                    cleanup = partial(cleanup, receipt=data["report_sha256"])
+                QThreadPool.globalInstance().start(cleanup)
+            self._submission_cleanup = None
             self._transient_failures = 0
             self.completed += 1
             verdict = {"pending": "awaiting review", "accepted": "report accepted",
@@ -295,6 +324,7 @@ class WorkerRun(QObject):
             else:
                 self._claim()
         elif action == "claim":
+            self._claim_retries = 0
             self._diagnostics_enabled = data.get("diagnostics_version") == 1
             if data.get("available") is False:
                 blocked = data.get("waiting_for", [])
@@ -328,6 +358,8 @@ class WorkerRun(QObject):
                         or bool(solar_protocol and data.get("engine_version") in solar_protocol.SOLAR_ENGINES) != solar):
                     raise ValueError()
                 self.lease = str(UUID(data["id"]))
+                self._manifest = data["manifest"]
+                self._engine = data.get("engine_version")
                 self._unit_id = data.get("unit_id", "")
                 self._archive = data.get("archive", "")
                 self._measure_usage = data.get("resource_version") == 1
@@ -460,6 +492,8 @@ class WorkerRun(QObject):
                 elapsed = round(monotonic() - self.batch_started - self.paused_seconds)
                 if 1 <= elapsed <= 3600:
                     body["resources"] = dict(resources, seconds=elapsed)
+            self._submission_cleanup = partial(discard_confirmed, self.lease, self._engine,
+                                               sent_report=report, manifest=self._manifest)
             self._send("submit", "Submitting results", id=self.lease, body=body)
 
     def _handle_stall(self, stalled_seconds):
@@ -505,6 +539,7 @@ class WorkerRun(QObject):
         cleanup_pending = bool(self.job and getattr(self.job, "cleanup_pending", False))
         bad_images = self._failure["code"] in ("dimensions", "insufficient", "invalid_image", "missing") or (
             message.startswith((MIXED_SOLAR, INSUFFICIENT_SOLAR, INVALID_IMAGE)))
+        batch_error = bool(event.get("error")) and self._failure["code"] in ("analysis", "invalid_report")
         network = self._failure["code"] in ("busy", "timeout", "connection", "range") or (
             self.scheduling_enabled and self._archive and self._failure["http_status"] == 403)
         if self.scheduling_enabled:
@@ -513,7 +548,7 @@ class WorkerRun(QObject):
             if network and self._archive:
                 self._avoid[self._archive] = monotonic() + max(minimum, 120 * 2 ** self._transient_failures)
         if (not self.reason and not self.finish_after_batch and not cleanup_pending
-                and self.lease and (bad_images or network or _is_transient_archive_error(message))
+                and self.lease and (bad_images or batch_error or network or _is_transient_archive_error(message))
                 and self._transient_failures < MAX_TRANSIENT_ARCHIVE_RETRIES):
             self._transient_failures += 1
             if self.job:
@@ -523,8 +558,10 @@ class WorkerRun(QObject):
             if not cleanup_pending and not self._expired():
                 self.pausing = self.held = self.checking_for_work = False
                 self._log(message)
-                reason = "Unusable images" if bad_images else "Archive temporarily unreachable"
-                self._retry_delay = SKIP_RETRY_SECONDS if bad_images else RETRY_ARCHIVE_SECONDS
+                reason = ("Unusable images" if bad_images
+                          else "Batch analysis failed" if batch_error
+                          else "Archive temporarily unreachable")
+                self._retry_delay = SKIP_RETRY_SECONDS if (bad_images or batch_error) else RETRY_ARCHIVE_SECONDS
                 if network and self.scheduling_enabled and self._archive:
                     # The next claim excludes this host. Other archives can still work.
                     self._retry_delay = SKIP_RETRY_SECONDS * 2 ** (self._transient_failures - 1) + random.randint(0, 5)
@@ -564,6 +601,7 @@ class WorkerRun(QObject):
 
     def _end(self, message):
         self.timer.stop()
+        self._submission_cleanup = None
         self._unlock()
         self.active = False
         self.finish_after_batch = False

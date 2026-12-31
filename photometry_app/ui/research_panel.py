@@ -6,6 +6,7 @@ import os
 import random
 import re
 from datetime import datetime
+from functools import partial
 from time import monotonic
 from uuid import UUID
 
@@ -34,7 +35,7 @@ from photometry_app.ui.research_session import ActivityLog, CampaignSummary, Ses
 from photometry_app.ui.research_visuals import SessionBar
 from photometry_app.ui.research_language import observations, report_summary, research_finding, stage_text
 from photometry_app.ui.research_run import POLL_SECONDS, WorkerRun, seconds_left
-from photometry_app.ui.research_storage import cleanup_on_startup
+from photometry_app.ui.research_storage import cleanup_on_startup, reconcile_history
 from photometry_app.ui.research_job import ENGINE, SUPPORTED_ENGINES, WORKER_UNAVAILABLE
 
 
@@ -120,12 +121,13 @@ _MESSAGES = {
     "community_name": "Start with a letter or number. Use letters, numbers, spaces, dots, dashes or underscores.",
     "team_changed": "Membership changed. Refresh the team list.",
     "connect": "Could not connect securely to research.ogetay.com. Check your internet connection and try again.",
-    "timeout": "The connection timed out. Sign in again to check your account before retrying.",
+    "timeout": "The server took too long to respond and the connection timed out. Sign in again and try once more.",
+    "server_timeout": "The server took too long to respond. Wait a moment and try again.",
     "lost": "Disconnected. Sign in again to check whether your last change was saved.",
     "protocol": "The research service returned an unexpected response. Reconnect to continue.",
     "credentials": "Sign-in failed. Check your email and password. Repeated failures temporarily lock sign-in.",
     "expired": "Your session ended. Please sign in again.",
-    "pending": "Your application is awaiting admin approval. Sign in again after approval.",
+    "pending": "Your application is awaiting approval. Try signing in later. You only need to apply once.",
     "fields": "Check your email address and the information you entered.",
     "limited": "Too many requests. Wait a moment and try again.",
     "unavailable": "This campaign has changed. Refresh to see its current status.",
@@ -135,8 +137,28 @@ _MESSAGES = {
     "lease": "The assignment expired or was already returned.",
     "engine": "The worker needs a compatible CAst version.",
     "report": "The server rejected this report.",
-    "service": "The service couldn’t confirm the request. Check your account before retrying.",
+    "service": "The Research Network server ran into a temporary problem. Wait a moment and try again.",
 }
+
+
+def _worker_error_message(action: str, reason: str) -> str:
+    """Return a clear, honest worker error message without blaming the user's account."""
+    if action == "claim":
+        if reason == "server_timeout":
+            return "The server took too long to assign a batch. Wait a moment and try again."
+        if reason == "service":
+            return "The Research Network server couldn’t assign a batch right now. Wait a moment and try again."
+    elif action == "submit":
+        if reason == "server_timeout":
+            return "The server took too long to confirm your report. Check My research before retrying."
+        if reason == "service":
+            return "The Research Network server couldn’t confirm your report. Check My research before retrying."
+    elif action == "release":
+        if reason == "server_timeout":
+            return "The server took too long to confirm returning this batch. Refresh before retrying."
+        if reason == "service":
+            return "The Research Network server couldn’t confirm returning this batch. Refresh before retrying."
+    return _MESSAGES.get(reason, _MESSAGES["service"])
 
 
 class _Banner(QWidget):
@@ -408,7 +430,7 @@ class ResearchNetworkPanel(QDialog):
         self.new_code = _button("Request a new code", lambda: self._set_mode(False, "request"))
         for button in (self.forgot, self.have_code, self.new_code):
             layout.addWidget(button)
-        layout.addWidget(_label("New accounts need administrator approval. Once approved, sign in and "
+        layout.addWidget(_label("New accounts need approval. Once approved, sign in and "
                                 "choose Join & start in Campaigns to contribute."))
         return _scroll(body)
 
@@ -784,7 +806,7 @@ class ResearchNetworkPanel(QDialog):
         self.have_code.setVisible(request)
         self.new_code.setVisible(redeem)
         if register:
-            hint, submit = _ATTRIBUTION + " An administrator reviews all applications.", "Submit application"
+            hint, submit = _ATTRIBUTION + " Some applications need manual review.", "Submit application"
         elif request:
             hint = "Enter the email address on your approved account to receive a one-time reset code."
             submit = "Request reset code"
@@ -1010,7 +1032,7 @@ class ResearchNetworkPanel(QDialog):
             self._disconnected("expired")
             return
         if action in self.run.operations:
-            error = _MESSAGES.get(data.get("error"), _MESSAGES["service"]) if "error" in data else ""
+            error = _worker_error_message(action, data.get("error", "service")) if "error" in data else ""
             if action == "claim" and not error and self._session_timer.remainingTime() < 90 * 60 * 1000:
                 self._session_timer.start(90 * 60 * 1000)
             self.run.receive(action, data, error)
@@ -1030,7 +1052,7 @@ class ResearchNetworkPanel(QDialog):
                 self._message(_MESSAGES["pending"])
             elif action == "logout":
                 self._disconnected(reason)
-            elif action == "catalog" and reason == "service":
+            elif action == "catalog" and reason in ("service", "server_timeout"):
                 self._message("Couldn’t load campaigns and report history. Select Refresh to try again.", error=True)
             else:
                 self._message(_MESSAGES.get(reason, _MESSAGES["service"]), error=True)
@@ -1043,8 +1065,8 @@ class ResearchNetworkPanel(QDialog):
                 self.name.clear()
                 self.email.setText(self.email.text().strip())
                 self.password.setFocus()
-                self._message("Request received. New applications need admin approval before sign-in. "
-                              "Submitting again won’t change an existing application or account.")
+                self._message("Request received. Wait for approval before signing in. "
+                              "Eligible applications can be approved automatically. You only need to apply once.")
             elif action == "request_reset":
                 if data.get("received") is not True:
                     raise ValueError()
@@ -1088,6 +1110,12 @@ class ResearchNetworkPanel(QDialog):
                 if mine and not mine.get("anonymous"):
                     self.display_name.setText(mine["name"])
                 self.community.update(self._snapshot)
+                if self._persist and (not self._loaded or self._requested_pages is not None):
+                    rows = list((data.get("journal") or {}).get("older", []))
+                    if not self._loaded:
+                        rows.extend(data.get("history", []))
+                    if rows:
+                        QThreadPool.globalInstance().start(partial(reconcile_history, rows))
                 if self._requested_pages is not None:
                     returning = len(self._requested_pages) < len(self._journal_pages)
                     self.journal.selection = self._journal_pages[-1][1] if returning else None

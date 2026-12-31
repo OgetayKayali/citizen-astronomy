@@ -1147,6 +1147,9 @@ def analyse_tess_tile(
     det_tight, err_tight, det_wide = tile.tight, tile.error, tile.wide
     diag_tight, star_xy = tile.diagnostics, tile.star_xy
 
+    if not math.isfinite(tile.jitter_rms_px) or not (0.0 <= tile.jitter_rms_px <= 10.0):
+        raise ValueError("Insufficient usable TESS cadences in tile")
+
     if checkpoint:
         checkpoint("Searching for repeating transits, single dips, and inverted controls", 78)
     candidates = []
@@ -1159,7 +1162,9 @@ def analyse_tess_tile(
         if not d["ok"]:
             continue
         stars_measured += 1
-        red_ppms.append(d["red_ppm"])
+        red_ppm = float(d["red_ppm"])
+        if math.isfinite(red_ppm) and 0.0 <= red_ppm <= 1_000_000.0:
+            red_ppms.append(red_ppm)
         if not star.get("own", True):
             continue  # Overlap border star used as comparison only; owned by neighboring tile
         ok = np.isfinite(det_tight[i])
@@ -1312,7 +1317,14 @@ def analyse_tess_followup(
         t_good, ext["flux_wide"], ext["err_wide"], star_xy, star_tmag, star_contam,
     )
     d = diag_tight[t_idx]
-    if not d["ok"]:
+    jitter_rms_px = round(float(math.hypot(np.std(jx[ext["good_idx"]]), np.std(jy[ext["good_idx"]]))), 4)
+    if (
+        not d["ok"]
+        or not math.isfinite(float(d["red_ppm"]))
+        or not (0.0 <= float(d["red_ppm"]) <= 1_000_000.0)
+        or not math.isfinite(jitter_rms_px)
+        or not (0.0 <= jitter_rms_px <= 10.0)
+    ):
         raise ValueError("Follow-up target star could not be measured cleanly")
 
     ok = np.isfinite(det_tight[t_idx])
@@ -1476,7 +1488,7 @@ def analyse_tess_followup(
         stars_catalog=len(stars),
         stars_measured=sum(1 for item in diag_tight if item["ok"]),
         median_red_ppm=float(d["red_ppm"]),
-        jitter_rms_px=round(float(math.hypot(np.std(jx[ext["good_idx"]]), np.std(jy[ext["good_idx"]]))), 4),
+        jitter_rms_px=jitter_rms_px,
         inverted_hits=0,
         followup=fup_meta,
         candidates=cand_list,

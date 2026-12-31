@@ -848,6 +848,7 @@ def analyse_nea(
     frame_workers=None,
     gpu_pace=None,
     gpu_arch: str = "",
+    catalog_source=None,
 ) -> dict:
     """Run full blind NEA multiscale synthetic tracking + controls + vetting."""
     started = time.monotonic()
@@ -890,7 +891,7 @@ def analyse_nea(
     tick("Checking track shape and SkyBoT", 89)
     tracks = _assemble(results)
     null_tracks = _assemble(nulls)
-    skybot = _skybot_cone(batch, meta, output)
+    skybot = (catalog_source or _skybot_cone)(batch, meta, output)
     queries = skybot.get("queries", [])
     coverage = sum(1 for q in queries if q.get("ok"))
     sky_rows = queries[0].get("predictions", []) if coverage else []
@@ -1010,7 +1011,8 @@ def _evaluate_fixed_path(scores: np.ndarray, ids: list[int], *, held: bool) -> d
     return dict(n=len(s), positive=pos, score=score, rank=rank, paths=int(s.shape[1]), passed=bool(passed))
 
 
-def analyse_nea_followup(batch: dict, paths: list[Path], output: Path, *, checkpoint=None, frame_workers=None) -> dict:
+def analyse_nea_followup(batch: dict, paths: list[Path], output: Path, *, checkpoint=None, frame_workers=None,
+                         catalog_source=None) -> dict:
     """Fixed-prediction NEA follow-up check (CPU or GPU) against offset sky controls."""
     started = time.monotonic()
     output.mkdir(parents=True, exist_ok=True)
@@ -1061,7 +1063,7 @@ def analyse_nea_followup(batch: dict, paths: list[Path], output: Path, *, checkp
     train_eval = _evaluate_fixed_path(scores, train_idx, held=False)
     hold_eval = _evaluate_fixed_path(scores, hold_idx, held=True)
     supported = bool(train_eval["passed"] and hold_eval["passed"])
-    skybot = _skybot_cone(batch, meta, output)
+    skybot = (catalog_source or _skybot_cone)(batch, meta, output)
     coverage = sum(1 for q in skybot.get("queries", []) if q.get("ok"))
     t_mid_jd = float(meta["fields"][0]["midjd"]) + meta["span_s"] / 172800.0
     mid_idx = len(paths) // 2

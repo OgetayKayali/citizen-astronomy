@@ -2,11 +2,22 @@
 
 Version history for Citizen Astronomy (CAst), newest first. Installer releases and delta updates are published on the [Releases](https://github.com/OgetayKayali/citizen-astronomy/releases) page.
 
-Current app version: **0.1.2-beta.9**
+Current app version: **0.1.2-beta.10**
 
 This log also tracks finished fixes and features staged for the next published update. Group notes by mode (or App/Display). Prefer one short bullet per change—not intermediate debugging steps.
 
-## Pending for next release (after 0.1.2-beta.9)
+## Pending for next release (after 0.1.2-beta.10)
+
+## 0.1.2-beta.10
+
+### Research Network
+
+- CAst frees disk space across all four campaigns once the server confirms receipt of reproducible results.
+- Eligible Research Network applications can be approved automatically, with up to five new members per hour.
+- Local solar searches can follow faint objects across gaps in usable images and check their motion against published SOHO positions.
+- Campaign cards now display live need meters (such as High need, Priority checks, or Well covered) so members can see at a glance where their computer can help most.
+- Research Network now recovers automatically from single-batch analysis errors and temporary server timeouts when requesting work (up to three tries in a row), and shows clearer error messages that distinguish server problems from account issues.
+- Exoplanet follow-up searches now treat unusable camera-edge noise cleanly and skip to the next batch instead of stopping at report preparation.
 
 ## 0.1.2-beta.9
 

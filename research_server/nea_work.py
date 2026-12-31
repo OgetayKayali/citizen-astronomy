@@ -1,10 +1,14 @@
 """Shared NEA campaign manifest & report codec. Rebuilds archive URLs from validated IDs."""
 from __future__ import annotations
 
-from datetime import datetime
+import base64
+from datetime import datetime, timedelta
+import hashlib
 import json
 import math
 import re
+from uuid import UUID
+import zlib
 
 if __package__:
     from . import oc_work, solar_work, tess_work, ztf_work
@@ -26,6 +30,118 @@ SOLAR_FOLLOWUP = solar_work.SOLAR_FOLLOWUP
 SURVEY_ENGINES = (ztf_work.ENGINE, NEA_ENGINE, *tess_work.TESS_SURVEYS, OC_ENGINE, SOLAR_ENGINE)
 FOLLOWUP_ENGINES = (ztf_work.RECOVERY, NEA_FOLLOWUP, TESS_FOLLOWUP, OC_FOLLOWUP, SOLAR_FOLLOWUP)
 ALL_ENGINES = (*SURVEY_ENGINES, *FOLLOWUP_ENGINES)
+ASTEROID_ENGINES = (ztf_work.ENGINE, ztf_work.RECOVERY, NEA_ENGINE, NEA_FOLLOWUP)
+
+# Changing a reduction default requires a new profile and a matching replay path.
+REPLAY_PROFILES = {
+    ztf_work.ENGINE: dict(profile="ztf-v2-line-filter-1", threshold=3.5, peak_limit=3400, match_arcsec=3,
+                          min_motion_as_h=4, max_motion_as_h=115, shuffle_seed="first_filefracday"),
+    ztf_work.RECOVERY: dict(profile="split-stack-v1", threshold=3.1, peak_limit=250, match_arcsec=3,
+                            min_frames=5, min_motion_px_h=4, max_motion_px_h=100, max_rms=.65),
+    NEA_ENGINE: dict(profile="nea-blind-v1"),
+    NEA_FOLLOWUP: dict(profile="nea-prediction-v1"),
+}
+_COLUMNS = ("name", "ra_deg", "dec_deg", "magnitude", "error_arcsec",
+            "dra_cosdec_arcsec_per_hour", "ddec_arcsec_per_hour")
+_MAX_CATALOG = 8_000_000
+
+
+def report_digest(report):
+    return hashlib.sha256(json.dumps(report, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def make_replay(engine, assignment, unit, catalog, worker_version):
+    """Only serialize scientific inputs. Never copy errors, tickets, URLs or request parameters."""
+    snapshot = None
+    if catalog is not None:
+        field = catalog["field"]
+        queries = [[q["epoch_utc"], q["ok"], [[p[k] for k in _COLUMNS] for p in q["predictions"]]]
+                   for q in catalog["queries"]]
+        snapshot = [field["observatory_code"], field["center_ra_deg"], field["center_dec_deg"],
+                    field["radius_deg"], queries]
+    raw = json.dumps(snapshot, allow_nan=False, separators=(",", ":")).encode()
+    if len(raw) > _MAX_CATALOG:
+        raise ValueError("Catalog exceeds replay limit")
+    return dict(version=1, engine=engine, assignment=str(assignment), manifest=unit, worker_version=worker_version,
+                settings=REPLAY_PROFILES[engine].copy(), skybot=base64.b64encode(zlib.compress(raw)).decode("ascii"),
+                sha256=hashlib.sha256(raw).hexdigest())
+
+
+def replay_catalog(report, unit, engine, assignment):
+    """Restore immutable screening inputs from the original, pre-review report."""
+    try:
+        return _decode_replay(report, unit, engine, assignment)
+    except (TypeError, AttributeError, IndexError, KeyError, RecursionError, OverflowError, zlib.error) as exc:
+        raise ValueError("Malformed asteroid replay") from exc
+
+
+def _decode_replay(report, unit, engine, assignment):
+    replay = report["replay"]
+    if (engine not in ASTEROID_ENGINES or not isinstance(replay, dict)
+            or set(replay) != {"version", "worker_version", "engine", "assignment", "manifest", "settings",
+                               "skybot", "sha256"}
+            or type(replay["version"]) is not int or replay["version"] != 1
+            or not re.fullmatch(r"[0-9][0-9A-Za-z.+-]{0,39}", replay["worker_version"])
+            or replay["assignment"] != str(UUID(str(assignment))) or replay["engine"] != engine
+            or replay["manifest"] != unit or replay["settings"] != REPLAY_PROFILES[engine]
+            or not isinstance(replay["skybot"], str) or len(replay["skybot"]) > 990_000):
+        raise ValueError("Wrong asteroid replay assignment or reduction")
+    nea = engine in (NEA_ENGINE, NEA_FOLLOWUP)
+    batch = expand_nea(unit) if nea else ztf_work.expand(unit)
+    if (engine == NEA_FOLLOWUP) != is_nea_followup(unit) or (engine == ztf_work.RECOVERY) != ("station" in unit):
+        raise ValueError("Wrong asteroid replay manifest")
+    stream = zlib.decompressobj()
+    raw = stream.decompress(base64.b64decode(replay["skybot"], validate=True), _MAX_CATALOG + 1)
+    if (not stream.eof or stream.unused_data or len(raw) > _MAX_CATALOG
+            or hashlib.sha256(raw).hexdigest() != replay["sha256"]):
+        raise ValueError("Invalid catalog size or checksum")
+    snapshot = json.loads(raw)
+    if snapshot is None and engine == ztf_work.RECOVERY and not report["tracks"] and not report["coverage"]:
+        return None  # No tracks, so the recovery did not run a catalog query.
+    if not isinstance(snapshot, list) or len(snapshot) != 5:
+        raise ValueError("Missing catalog")
+    observer, ra, dec, radius, queries = snapshot
+    frames = batch["frames"]
+    epochs = [f["obsjd"] + f["exptime"] / 172800 for f in frames]
+    if nea:
+        epochs = [(epochs[0] + epochs[-1]) / 2]
+    elif (ra, dec, radius) != (batch["ra"], batch["dec"], .70):
+        raise ValueError("Wrong ZTF cone")
+    if observer != batch["observer"] or not isinstance(queries, list) or len(queries) != len(epochs):
+        raise ValueError("Wrong catalog observer or epoch count")
+    field = dict(observatory_code=observer, center_ra_deg=_number(ra, 0, 360),
+                 center_dec_deg=_number(dec, -90, 90), radius_deg=_number(radius, .35, 1.5), padding_arcsec=120.)
+    restored = []
+    for query, expected in zip(queries, epochs):
+        if not isinstance(query, list) or len(query) != 3:
+            raise ValueError("Invalid catalog query")
+        stamp, ok, rows = query
+        epoch = datetime.fromisoformat(stamp)
+        if (epoch.utcoffset() != timedelta(0) or stamp != epoch.isoformat()
+                or abs(epoch.timestamp() - (expected-2440587.5)*86400) > (3 if nea else .002)
+                or type(ok) is not bool or not isinstance(rows, list) or bool(rows) != ok):
+            raise ValueError("Invalid catalog epoch or coverage")
+        predictions, names = [], set()
+        for values in rows:
+            if not isinstance(values, list) or len(values) != len(_COLUMNS):
+                raise ValueError("Invalid SkyBoT row")
+            name, x, y, mag, err, dx, dy = values
+            if not isinstance(name, str) or not 0 < len(name) <= 128 or not name.isprintable() or name in names:
+                raise ValueError("Invalid SkyBoT identity")
+            names.add(name)
+            _number(x, 0, 360)
+            _number(y, -90, 90)
+            for v in (mag, err, dx, dy):
+                if v is not None:
+                    _number(v, -1e10, 1e10)
+            if err is not None and err < 0:
+                raise ValueError("Invalid catalog error")
+            predictions.append(dict(zip(_COLUMNS, values)))
+        restored.append(dict(epoch_utc=stamp, ok=ok, predictions=predictions))
+    if sum(q["ok"] for q in restored) != report["coverage"]:
+        raise ValueError("Catalog coverage differs from original report")
+    data = dict(schema="cast.skybot.v2", field=field, queries=restored)
+    return dict(data, tracks={}, catalog_sha256=report_digest(data))
 
 NOIRLAB = "https://astroarchive.noirlab.edu/api/retrieve/"
 DECAM_BATCH = re.compile(r"decam_([0-9]{5,9})_([0-9]{5,9})_([ns][0-9]{1,2})")
@@ -478,6 +594,16 @@ def compact_any(batch: dict, engine: str | None = None) -> dict:
 
 def validate_any_report(data: dict, frame_count: int, *, engine: str, science: bool = False,
                         unit=None, assignment=None) -> dict:
+    if isinstance(data, dict) and "replay" in data:
+        if (engine not in ASTEROID_ENGINES or (not science and engine in (ztf_work.ENGINE, ztf_work.RECOVERY))
+                or not isinstance(unit, dict)
+                or frame_count != len(unit.get("frames", ())) or len(json.dumps(data, allow_nan=False)) > 990_000):
+            raise ValueError("Unexpected or oversized replay")
+        original = data.copy()
+        original.pop("replay")
+        validate_any_report(original, frame_count, engine=engine, science=True, unit=unit, assignment=assignment)
+        replay_catalog(data, unit, engine, assignment)
+        return data
     if engine in solar_work.SOLAR_ENGINES:
         return solar_work.validate_solar_report(
             data, frame_count, unit=unit, assignment=assignment, followup=(engine == SOLAR_FOLLOWUP)

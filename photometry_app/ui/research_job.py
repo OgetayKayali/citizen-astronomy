@@ -203,6 +203,9 @@ def expand_manifest(manifest, engine=None):
 
 def validate_manifest_report(report, frames, *, engine=None, science=False, recovery=False,
                              unit=None, assignment=None):
+    if isinstance(report, dict) and "replay" in report and nea_protocol is not None:
+        return nea_protocol.validate_any_report(report, frames, engine=engine, science=science,
+                                                unit=unit, assignment=assignment)
     if solar_protocol is not None and engine in solar_protocol.SOLAR_ENGINES:
         return solar_protocol.validate_solar_report(
             report, frames, unit=unit, assignment=assignment,
@@ -303,6 +306,8 @@ class LocalJob(QObject):
         lease_payload = {"id": lease["id"], "manifest": lease["manifest"], "science_version": self._science}
         if self._engine:
             lease_payload["engine_version"] = self._engine
+        if lease.get("asteroid_replay_version") == 1:
+            lease_payload["asteroid_replay_version"] = 1
         data = dict(cores=cores, scratch=self._scratch.path(),
                     child_lock=str(self._scratch.record.with_suffix(".child.lock")),
                     storage=asdict(limits), lease=lease_payload)
@@ -365,7 +370,7 @@ class LocalJob(QObject):
         kind = raw.get("kind")
         if kind not in ("field", "candidate"):
             return None
-        root = (RESULTS / str(self._assignment) / "preview").resolve()
+        root = RESULTS.resolve() / str(self._assignment) / "preview"
 
         def _safe_png(val):
             if not isinstance(val, str) or not val:
@@ -383,8 +388,23 @@ class LocalJob(QObject):
             return None
         frames = [fp for fp in (_safe_png(x) for x in (raw.get("frames") or [])[:24]) if fp]
         labels = [str(x)[:120] for x in (raw.get("frame_labels") or [])[:len(frames)]]
+        # The activity log outlives a submitted batch. Keep compressed images
+        # in its bounded session history so blink playback survives cleanup.
+        images = {}
+        remaining = 2_000_000
+        for path in (main_path, *frames):
+            try:
+                with Path(path).open("rb") as stream:
+                    png = stream.read(remaining + 1)
+            except OSError:
+                continue
+            if len(png) > remaining:
+                break
+            images[path] = png
+            remaining -= len(png)
         return {
             "kind": kind,
+            "images": images,
             "path": main_path,
             "title": str(raw.get("title") or "")[:120],
             "caption": str(raw.get("caption") or "")[:200],

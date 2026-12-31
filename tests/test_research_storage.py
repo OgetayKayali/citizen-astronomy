@@ -1,5 +1,7 @@
 """Only disposable local worker files. No network or real maintenance records."""
 import errno
+import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -121,6 +123,45 @@ os._exit(0)  # No destructors, cleanup handlers or explicit unlock.
         storage.cleanup_on_startup()
         self.assertFalse(dest.exists())
         self.assertFalse(batch.record.exists())
+
+    def test_cleanup_needs_matching_report_and_verified_worker_layout(self):
+        solar = research_job.solar_protocol
+        engine = solar.SOLAR_ENGINE
+        folder = self.evidence.parent
+        unit = dict(id="sol_soho_c2_20250503_1600_w01", instrument="soho_c2",
+                    frames=[[f"250503/{22987900+i}", 2460799.1+i*.01, 25.] for i in range(8)])
+        hashes = [f"{i:064x}" for i in range(8)]
+        result = dict(id=unit["id"], instrument="soho_c2", engine=engine, observatory="SOHO",
+                      candidates=[], hashes=hashes, backend="cpu", grid_hash="a"*16, coarse_factor=2,
+                      coverage=1, n_velocities=1000, quality_shuffled=0, raw_shuffled=0,
+                      epoch_start_jd=2460799.1, epoch_end_jd=2460799.17, center_ra_deg=36.,
+                      center_dec_deg=12., scale_as=12., common_valid_frac=.8, star_subtracted=True)
+        report = solar.build_solar_report(result, folder.name)
+        record = dict(manifest=unit, result=result, engine=engine,
+                      sha256={f"frame_{i}.fits": h for i,h in enumerate(hashes)})
+        self.evidence.write_text(json.dumps(record))
+        cache = dict(report=report, fingerprint=hashlib.sha256(json.dumps(unit, sort_keys=True).encode()).hexdigest())
+        (folder / "submission.json").write_text(json.dumps(cache))
+        row = dict(id=folder.name, engine_version=engine, batch_key=unit["id"], verdict="pending",
+                   tracks=0, unmatched=0, coverage=1)
+        self.assertFalse(storage.discard_confirmed(folder.name, engine))
+        self.assertFalse(storage.discard_confirmed(folder.name, engine, sent_report=dict(report, shuffled=1),
+                                                   manifest=unit))
+        storage.reconcile_history([{}, dict(row, verdict="rejected"), dict(row, tracks=1),
+                                   dict(row, batch_key="other"), dict(row, id="../other")])
+        self.assertTrue(self.evidence.exists())
+        for name in ("personal.txt", INCOMPLETE, "submission.part"):
+            extra = folder / name
+            extra.write_text("keep")
+            storage.reconcile_history([row])
+            self.assertTrue(self.evidence.exists())
+            extra.unlink()
+        self.evidence.write_text(json.dumps(dict(record, sha256={})))
+        storage.reconcile_history([row])
+        self.assertTrue(self.evidence.exists())
+        self.evidence.write_text(json.dumps(record))
+        storage.reconcile_history([row])
+        self.assertFalse(folder.exists())
 
     def test_both_processes_must_release_locks(self):
         job, image = self.batch()

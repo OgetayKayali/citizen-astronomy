@@ -10,7 +10,7 @@ In **My research → Reports**, you can see when a third check is requested, whe
 
 ### Binary Star Survey
 
-Approved members can use a CPU to look for recurring pairs of eclipses in TESS data. The worker submits compact measurements and keeps detailed light curves on your computer. You earn the displayed research credits once for each valid report, even when no candidates are found. An independent review checks whether other measurements agree. A candidate still needs scientific follow-up before it can be called a discovery.
+Approved members can use a CPU to look for recurring pairs of eclipses in TESS data. The worker submits compact measurements. You earn the displayed research credits once for each valid report, even when no candidates are found. An independent review checks whether other measurements agree. A candidate still needs scientific follow-up before it can be called a discovery.
 
 ## Before your first search
 
@@ -22,7 +22,7 @@ To search your own exposures instead, open [Asteroid / Comet Detection](asteroid
 
 1. Select **Research Network** in the top bar or **Sign in** on the Home activity bar. If you already have an approved account, skip to step 4.
 2. Select **Register**. Enter your full name for discovery credit, email and a password of 15–256 characters. Confirm the password. Tick the single-name box if it applies. Only you and administrators see your full name in CAst. Members appear in rankings under a public nickname or an anonymous handle if the nickname is blank.
-3. Choose **Submit application**. Wait for administrator approval. Submitting again does not speed up approval.
+3. Choose **Submit application**. Eligible requests enter the automatic approval queue after five minutes. The network approves up to five members per hour. Some applications need manual review. If yours is pending, try signing in later. You only need to apply once.
 4. On **Sign in**, enter your member email and password. Choose **Sign in**. **Overview** highlights your running campaign, or an open search when the worker is idle. Choose **View campaign** to inspect it before joining. **Across the network** shows progress for the whole campaign.
 
 ### Saved sign-in and password recovery
@@ -63,7 +63,13 @@ When supported, the worker includes rounded estimates of its own memory, GPU poo
 
 ### What if the drive fills up or I close CAst?
 
-If space runs low, the worker stops and tries to return the unfinished batch. Closing CAst during work asks you to confirm the stop. CAst removes the batch's temporary files when it ends. Saved results stay on this PC. By default CAst stops starting new downloads once saved results reach **5 GB**.
+If space runs low, the worker stops and tries to return the unfinished batch. Closing CAst during work asks you to confirm the stop. CAst removes the batch's temporary files when it ends. By default CAst stops starting new downloads once saved results reach **5 GB**.
+
+Once the server confirms receipt, CAst removes local copies of reproducible results across **Asteroid**, **Comet**, **Exoplanet** and **Variable Star**. A report awaiting review has already been received. You can still see it in **My research**. CAst also checks older solar and eclipsing binary results against the history it loads at sign-in and when you browse older journal pages.
+
+On compatible servers, asteroid reports include the archive image identifiers, processing settings and the SkyBoT positions, motions and uncertainties used during the search. This lets researchers repeat the search with the original archive images even if the catalog changes. CAst keeps the local files if the full report is too large, the server lacks this feature or the confirmation does not match.
+
+CAst also keeps unconfirmed or rejected submissions, measurements missing from the report and older results it cannot verify. Use **Worker → Advanced → Refresh usage** to check how much space remains in use.
 
 **Worker → Advanced → Download cache** reserves up to **1 GB** by default on the results drive for public archive data. CAst verifies each copy before reuse and ignores entries older than 24 hours. This can save downloading the same frame again if a later image fails. Set the cache to **Off** to disable reuse. **Clear temporary files** also removes cached downloads and keeps your saved results.
 

@@ -70,7 +70,7 @@ def stack(ref, frames, batch, output):
                 z=[float(v) if np.isfinite(v) else None for v in pixels], supported=supported)
 
 
-def analyse(batch, paths, output):
+def analyse(batch, paths, output, *, catalog_source=None):
     times = epochs(batch)
     ref, residual, template = register(batch, paths)
     split = stack(ref,residual,batch,output)
@@ -82,7 +82,7 @@ def analyse(batch, paths, output):
     tracks = serialize(found,ref,"third")
     coverage = 0
     if tracks:
-        report = catalog(batch,output)
+        report = (catalog_source or catalog)(batch, output)
         coverage = sum(bool(q["ok"]) for q in report["queries"])
         checks = decisions(tracks,report)
         for k,t in tracks.items():

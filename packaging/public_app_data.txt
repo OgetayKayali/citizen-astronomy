@@ -86,3 +86,4 @@ transit_limb_darkening.csv
 stellar_convection.jpg
 stellar_sky.jpg
 solar_known_comets.json
+solar_sungrazer_tracks.json

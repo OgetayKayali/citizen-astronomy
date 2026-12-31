@@ -37,7 +37,7 @@ import batch_compute
 import nea_work
 import tess_work
 from photometry_app.core import tess_pipeline
-from photometry_app.ui import research_job
+from photometry_app.ui import research_job, research_storage
 from photometry_app.ui.research_language import observations
 from photometry_app.ui.research_panel import ResearchNetworkPanel
 from scripts import build_tess_campaign_queue as tess_queue
@@ -374,6 +374,10 @@ class TestTessDifferentialPhotometryPipeline(unittest.TestCase):
                     self.assertAlmostEqual(eb["period_days"], 2.35, delta=.01)
                     self.assertIsNotNone(eb["secondary"])
                     runs.append(dict(id=lease["id"], account_id=member, report=report))
+                    with patch.object(research_storage, "RESULTS", folder):
+                        self.assertTrue(research_storage.discard_confirmed(
+                            lease["id"], lease["engine_version"], sent_report=report, manifest=unit))
+                        self.assertFalse(dest.exists())
                 self.assertEqual(download.call_count, 2)
             if SERVER_TESTS:
                 self.assertEqual(orchestrator.compare_eb(runs, 2)[0], "reproduced")
@@ -541,6 +545,12 @@ sys.exit(panel_job.run(sys.stdin, sys.stdout))
             self.assertEqual(json.loads((saved / "evidence.json").read_bytes())["result"], original)
             self.assertEqual(json.loads((saved / "submission.json").read_bytes())["report"], filtered)
             self.assertEqual(filtered["science"]["candidates"], [pc, rejected])
+            with patch.object(research_storage, "RESULTS", tmp_path / "retry"):
+                self.assertFalse(research_storage.discard_confirmed(
+                    retry["id"], retry["engine_version"], sent_report=filtered, manifest=unit))
+            with patch.object(research_storage, "RESULTS", tmp_path / "out1"):
+                self.assertTrue(research_storage.discard_confirmed(
+                    lease["id"], lease["engine_version"], sent_report=rep1, manifest=unit))
             self.assertEqual((filtered["tracks"], filtered["unmatched"]), (2, 1))
             self.assertEqual(filtered["sample"], rep1["sample"][:1])
             self.assertEqual(filtered["coverage"], rep1["coverage"])
@@ -793,6 +803,79 @@ class TestTessCatalogQueueAndUi(unittest.TestCase):
 
         self.assertIn("TESS Sector 56", observations("tess_s0056_c2_d3_x0252_y0504"))
         self.assertIn("TIC 261105201", observations("tessfup_s0070_tic261105201_" + "a" * 32))
+
+    def test_tess_followup_guards_collateral_border_and_out_of_range_noise(self):
+        stars = [
+            [383622467, 270.68, 55.78, 14.2, 0.95, 5514, 0.0, 1],
+            [383622468, 270.69, 55.79, 15.1, 1.0, 5200, 0.0, 1],
+            [383622469, 270.67, 55.79, 14.8, 1.0, 5500, 0.0, 1],
+        ]
+        # 1. Server-only check: active TESS science silicon guard rejects dark collateral borders.
+        if SERVER_TESTS:
+            self.assertFalse(archive_worker.tess_on_science_silicon(2107.0, 1030.0))
+            self.assertFalse(archive_worker.tess_on_science_silicon(34.0, 1200.0))
+            self.assertFalse(archive_worker.tess_on_science_silicon(1000.0, 2055.0))
+            self.assertTrue(archive_worker.tess_on_science_silicon(52.0, 8.0))
+            self.assertTrue(archive_worker.tess_on_science_silicon(2084.0, 2040.0))
+            job = dict(
+                candidate_id=uuid4(), tic_id=383622467, ra_deg=270.68, dec_deg=55.78,
+                transit_kind="periodic", period_days=1.2, t0_bjd=2459797.4, duration_hours=2.5, depth_ppm=900.0,
+            )
+            m = archive_worker.tess_build_followup(job, dict(sector=26, camera=2, ccd=1), (2084.0, 1030.0), stars)
+            self.assertGreaterEqual(m["x0"], 44)
+            self.assertLessEqual(m["x1"], 2092)
+            self.assertLessEqual(m["y1"], 2048)
+        else:
+            m = dict(
+                id="tessfup_s0026_tic383622467_" + "a" * 32,
+                kind="tess_followup",
+                sector=26, camera=2, ccd=1, part="",
+                x0=2077, x1=2092, y0=1023, y1=1038,
+                target_tic=383622467,
+                prediction=[1.2, 2459797.4, 2.5, 900.0],
+                stars=stars,
+            )
+
+        # 2. Extreme dark-border red_ppm or jitter raises the InsufficientTessData ValueError cleanly.
+        batch = tess_work.expand_tess_followup(m)
+        wcs = WCS(naxis=2)
+        wcs.wcs.crpix = [m["x0"] + 7.5, m["y0"] + 7.5]
+        wcs.wcs.crval = [270.68, 55.78]
+        wcs.wcs.cdelt = [-21.0 / 3600.0, 21.0 / 3600.0]
+        wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+        cube = dict(
+            flux=np.ones((40, 15, 15), dtype=np.float32),
+            err=np.ones((40, 15, 15), dtype=np.float32),
+            time_bjd=2459000.0 + np.linspace(0.0, 20.0, 40),
+            exptime_s=np.full(40, 1800.0),
+            quality=np.zeros(40, dtype=np.uint32),
+            wcs=wcs,
+            tile_sha256="a" * 64,
+            x0=m["x0"], x1=m["x1"], y0=m["y0"], y1=m["y1"],
+        )
+        good_idx = np.arange(40)
+        ext = dict(good_idx=good_idx, flux_tight=np.ones((3, 40)), err_tight=np.ones((3, 40)),
+                   flux_wide=np.ones((3, 40)), err_wide=np.ones((3, 40)))
+        bad_diag = [dict(ok=True, white=0.5, red=1.5, red_ppm=1_500_000.0, n_comp=2)] * 3
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(tess_pipeline, "fetch_tess_tile", return_value=cube), \
+                patch.object(tess_pipeline, "_subtract_2d_background", return_value=(cube["flux"], None)), \
+                patch.object(tess_pipeline, "_track_jitter", return_value=(np.zeros(40), np.zeros(40))), \
+                patch.object(tess_pipeline, "_extract_star_series", return_value=ext), \
+                patch.object(tess_pipeline, "_differential_detrend_tile", return_value=(np.ones((3, 40)), np.ones((3, 40)), bad_diag)):
+            with self.assertRaisesRegex(ValueError, "Follow-up target star could not be measured cleanly"):
+                tess_pipeline.analyse_tess_followup(batch, Path(tmp))
+
+        good_diag = [dict(ok=True, white=0.001, red=0.001, red_ppm=1000.0, n_comp=2)] * 3
+        huge_jitter = np.linspace(-20.0, 20.0, 40)
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(tess_pipeline, "fetch_tess_tile", return_value=cube), \
+                patch.object(tess_pipeline, "_subtract_2d_background", return_value=(cube["flux"], None)), \
+                patch.object(tess_pipeline, "_track_jitter", return_value=(huge_jitter, np.zeros(40))), \
+                patch.object(tess_pipeline, "_extract_star_series", return_value=ext), \
+                patch.object(tess_pipeline, "_differential_detrend_tile", return_value=(np.ones((3, 40)), np.ones((3, 40)), good_diag)):
+            with self.assertRaisesRegex(ValueError, "Follow-up target star could not be measured cleanly"):
+                tess_pipeline.analyse_tess_followup(batch, Path(tmp))
 
 
 if __name__ == "__main__":

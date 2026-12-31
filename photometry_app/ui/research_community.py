@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
 from photometry_app.core.research_cpu import available_cpus
 from photometry_app.ui.research_art import CampaignArt
 from photometry_app.ui.research_progress import campaign_finished, completed_batches, pace_hint, percent
-from photometry_app.ui.research_visuals import BatchMap, BatchProgress, LILAC, TEAL
+from photometry_app.ui.research_visuals import BatchMap, BatchProgress, LILAC, NeedMeter, TEAL
 
 
 def _label(text: str, style: str = "subtle", *, wrap: bool = True) -> QLabel:
@@ -340,7 +340,15 @@ def campaign_card(c, join, start, active_campaign, show_details, *, detail=False
     name.setSpacing(6)
     if not detail:
         name.addStretch()
-    name.addWidget(_label(c["title"], "title" if detail else "campaignTitle"))
+    title_row = QHBoxLayout()
+    title_row.setContentsMargins(0, 0, 0, 0)
+    title_row.setSpacing(8)
+    title_row.addWidget(_label(c["title"], "title" if detail else "campaignTitle"))
+    if c.get("need_level") and c.get("need_label"):
+        title_row.addWidget(NeedMeter(c["need_level"], c["need_label"], c.get("need_reason", "")),
+                            0, Qt.AlignmentFlag.AlignVCenter)
+    title_row.addStretch(1)
+    name.addLayout(title_row)
     status = "Active" if current else "Joined" if c["joined"] and c["state"] == "open" else c["state"].capitalize()
     units = c["units"]
     hardware = _hardware_label(c.get("hardware", ["CPU"]))

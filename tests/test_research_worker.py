@@ -236,6 +236,26 @@ class TestWorker(unittest.TestCase):
         self.assertEqual([a for a, _ in self.calls if a in ("claim", "submit", "release")], ["claim", "submit"])
         self.assertEqual(self.run_state.completed, 0)
 
+    def test_cleanup_is_queued_only_after_confirmed_submission(self):
+        self.lease["engine_version"] = research_job.ENGINE
+        with patch("photometry_app.ui.research_run.discard_confirmed") as discard, \
+                patch("photometry_app.ui.research_run.QThreadPool") as pool:
+            pool.globalInstance.return_value.start.side_effect = lambda action: action()
+            job = self.launch()
+            job.done.emit(REPORT)
+            discard.assert_not_called()
+            self.reply("submit", dict(verdict="pending"))
+            discard.assert_called_once_with(self.lease["id"], research_job.ENGINE,
+                                            sent_report=REPORT, manifest=self.lease["manifest"])
+            self.reply("submit", dict(verdict="accepted"))
+            discard.assert_called_once()
+
+    def test_rejected_submission_keeps_evidence(self):
+        with patch("photometry_app.ui.research_run.QThreadPool") as pool:
+            self.launch().done.emit(REPORT)
+            self.reply("submit", dict(verdict="rejected"))
+            pool.globalInstance.return_value.start.assert_not_called()
+
     def test_resource_sample_requires_negotiation_and_keeps_report_unchanged(self):
         self.lease.update(resource_version=1, estimate={"seconds": 82})
         job = self.launch()
@@ -1349,7 +1369,9 @@ sys.exit(panel_job.run(sys.stdin, sys.stdout))
                 self.assertEqual(list(Path(directory).iterdir()), [child])
 
     def test_panel_through_real_analysis_and_submission(self):
-        self.lease["science_version"] = 1
+        from photometry_app.ui import research_storage
+        from PySide6.QtCore import QThreadPool
+        self.lease.update(science_version=1, engine_version=research_job.ENGINE, asteroid_replay_version=1)
         with tempfile.TemporaryDirectory() as directory:
             downloads = Path(directory) / "CAst images Ω"
             downloads.mkdir()
@@ -1397,7 +1419,11 @@ sys.exit(panel_job.run(sys.stdin, sys.stdout))
                 self.assertTrue((file.parent / self.lease["id"] / "evidence.json").is_file())
                 self.assertEqual(list(downloads.iterdir()), [keep])
                 self.assertEqual(keep.read_text(encoding="utf8"), "keep")
-                self.reply("submit", dict(verdict="pending"))
+                self.assertEqual(report["replay"]["manifest"], self.lease["manifest"])
+                with patch.object(research_storage, "RESULTS", file.parent):
+                    self.reply("submit", dict(verdict="pending", report_sha256=research_job.nea_protocol.report_digest(report)))
+                    self.assertTrue(QThreadPool.globalInstance().waitForDone(5000))
+                    self.assertFalse((file.parent / self.lease["id"]).exists())
                 self.assertEqual(self.run_state.completed, 1)
 
     def test_real_child_pause_then_resume(self):
@@ -1544,3 +1570,73 @@ sys.exit(panel_job.run(sys.stdin, sys.stdout))
         self.reply("release", dict(released=True))
         self.assertTrue(run.active)
         self.assertIn("(2/3)", self.worker.activity.log.toPlainText())
+
+    def test_honest_worker_error_messages_for_server_timeout_and_outage(self):
+        # Claim server timeout retries up to 3 times with backoff, then stops with an honest message (never blaming account).
+        self.worker.start.click()
+        for attempt in range(1, 4):
+            self.reply("claim", {"error": "server_timeout"})
+            self.assertTrue(self.run_state.active)
+            self.assertGreater(self.run_state.next_claim, 0)
+            self.assertIn(f"({attempt}/3)", self.worker.activity.log.toPlainText())
+            self.assertNotIn("account", self.run_state.stage.lower())
+            self.run_state.next_claim = -1
+            self.run_state.tick()
+            self.assertEqual(self.calls[-1][0], "claim")
+        # 4th consecutive timeout stops cleanly with the honest full message and zero doubled phrasing.
+        self.reply("claim", {"error": "server_timeout"})
+        self.assertFalse(self.run_state.active)
+        self.assertIn("server took too long to assign a batch", self.run_state.stage.lower())
+        self.assertNotIn("account", self.run_state.stage.lower())
+        self.assertEqual(self.run_state.stage.lower().count("retrying"), 0)
+
+        # A successful claim resets the claim-retry counter; generic 5xx stops cleanly after 3 retries.
+        self.reply("catalog", self.catalog)
+        self.worker.start.click()
+        self.reply("claim", {"error": "service"})
+        self.assertTrue(self.run_state.active)
+        self.assertEqual(self.run_state._claim_retries, 1)
+        self.run_state.next_claim = -1
+        self.run_state.tick()
+        self.reply("claim", self.lease)
+        self.assertEqual(self.run_state._claim_retries, 0)
+
+        # Submit timeout STILL never auto-retries (unconfirmed write safety) and tells the user to check My research once.
+        job = self.run_state.job
+        job.done.emit(REPORT)
+        self.reply("submit", {"error": "server_timeout"})
+        self.assertFalse(self.run_state.active)
+        self.assertIn("my research", self.run_state.stage.lower())
+        self.assertNotIn("account", self.run_state.stage.lower())
+        self.assertEqual(self.run_state.stage.lower().count("before retrying"), 1)
+
+    def test_single_batch_analysis_error_skips_to_next_batch_and_local_errors_still_stop(self):
+        # A real per-batch report/analysis ValueError puts the batch on cooldown and moves on (up to 3 in a row).
+        job = self.launch()
+        unit1 = str(uuid4())
+        self.run_state._unit_id = unit1
+        self.run_state.scheduling_enabled = True
+        job.failure_event = {"error": "ValueError", "location": "tess_work:34"}
+        job.failed.emit("CAst saved the measurements, but could not prepare a valid TESS report.")
+        self.assertEqual(self.calls[-1][0], "release")
+        self.reply("release", dict(released=True))
+        self.assertTrue(self.run_state.active)
+        self.assertIn(unit1, self.run_state._avoid)
+        self.assertIn("Batch analysis failed · skipping to a new batch in 15s (1/3)", self.worker.activity.log.toPlainText())
+        # Moving to the next batch and submitting resets the consecutive counter.
+        self.run_state.next_claim = -1
+        self.run_state.tick()
+        self.assertEqual(self.calls[-1][0], "claim")
+        self.reply("claim", self.lease)
+        self.run_state.job.done.emit(REPORT)
+        self.reply("submit", dict(verdict="pending"))
+        self.assertEqual(self.run_state._transient_failures, 0)
+
+        # True local machine / installation errors (e.g. out of RAM or missing module) STILL stop immediately.
+        self.reply("claim", self.lease)
+        job2 = self.run_state.job
+        job2.failure_event = {"error": "MemoryError"}
+        job2.failed.emit("Not enough memory to finish this batch.")
+        self.reply("release", dict(released=True))
+        self.assertFalse(self.run_state.active)
+        self.assertIn("Not enough memory", self.worker.status.text())

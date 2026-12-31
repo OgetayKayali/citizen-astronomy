@@ -1,7 +1,7 @@
 {
   "title": "Research Network",
   "intro": "Run a single batch of telescope images on your computer and check the report for research credits.",
-  "dataset": "The beta includes the worker. Register in CAst and wait for administrator approval. The network supplies the images. Screenshots use an example account and campaign.",
+  "dataset": "The beta includes the worker. Register in CAst and wait for approval. The network supplies the images. Screenshots use an example account and campaign.",
   "groups": [
     {
       "title": "Access the beta",
@@ -41,7 +41,7 @@
             "Choose an optional public nickname for rankings. Leave it blank for an anonymous handle.",
             "Enter your email address and a password of 15–256 characters. Confirm it and click **Submit application**."
           ],
-          "check": "CAst returns to Sign in. Wait for an administrator to approve the application before signing in.",
+          "check": "CAst returns to Sign in. Eligible applications can be approved automatically. If yours is pending, try again later.",
           "image": "register.webp",
           "alt": "The Register form with separate full name and nickname fields and a Submit application button.",
           "links": [

@@ -1,5 +1,6 @@
 """Track individual worker scratch directories, including on removable drives."""
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -120,9 +121,22 @@ def _clean_results(assignment, token):
         raise OSError("Cannot verify result ownership")
     # An atomic evidence write is the commit point, even if submission failed.
     saved = any((folder / name).exists() for name in ("evidence.json", "submission.json"))
+    cleared = _remove_artifacts(folder, saved=saved)
+    marker.unlink()
+    if not saved:
+        folder.rmdir()
+    return cleared
+
+
+def _remove_artifacts(folder, *, saved=False, confirmed=None, curves=None):
+    """Validate the whole layout before unlinking any known worker output."""
     files, dirs = [], []
     for entry in folder.iterdir():
-        if entry == marker:
+        if confirmed and entry.name in ("evidence.json", "submission.json"):
+            continue
+        if confirmed is not None and entry.name not in confirmed:
+            raise OSError("Unexpected submitted result file")
+        if entry.name == INCOMPLETE:
             continue
         if re.fullmatch(r"(?:evidence|submission)\.part|skybot(?:_nea)?\.json\.tmp", entry.name):
             files.append(entry)
@@ -134,7 +148,8 @@ def _clean_results(assignment, token):
             _ordinary(entry, directory=True)
             dirs.append(entry)
             for path in entry.iterdir():
-                if not re.fullmatch(r"tic_\d+\.npz", path.name):
+                if (not re.fullmatch(r"tic_\d+\.npz", path.name)
+                        or (curves is not None and path.name not in curves)):
                     raise OSError("Unknown candidate file")
                 files.append(path)
         elif entry.name == "preview":
@@ -159,10 +174,129 @@ def _clean_results(assignment, token):
         path.unlink()
     for path in dirs:
         path.rmdir()
-    marker.unlink()
-    if not saved:
-        folder.rmdir()
     return cleared
+
+
+def _asteroid_artifacts(codec, folder, engine, unit, cache, record, receipt):
+    report = cache["report"]
+    if "replay" not in report or receipt != codec.report_digest(report):
+        raise ValueError("Missing asteroid replay receipt")
+    codec.validate_any_report(report, len(unit["frames"]), engine=engine, science=True,
+                              unit=unit, assignment=folder.name)
+    if list(record["sha256"].values()) != report["science"]["hashes"]:
+        raise ValueError("Archive inputs changed")
+    # Only the worker's original files, including the exact pre-review catalog.
+    if engine == codec.ztf_work.ENGINE:
+        names = {t["id"] + ".png" for t in report["science"]["tracks"]}
+        catalog = "skybot.json.gz"
+    elif engine == codec.ztf_work.RECOVERY:
+        names = {"split-stack.png"}
+        catalog = "skybot.json.gz" if report["tracks"] else None
+    else:
+        names = {f"nea_{i:03d}.{ext}" for i in range(1, min(100, report["tracks"]) + 1) for ext in ("png", "npz")}
+        catalog = "skybot_nea.json.gz"
+    required = {"evidence.json"}
+    if catalog:
+        names.add(catalog)
+        required.add(catalog)
+    if set(cache["local_hashes"]) != required:
+        raise ValueError("Missing local asteroid inputs")
+    for name in required:
+        path = folder / name
+        if _ordinary(path) > 64_000_000 or hashlib.sha256(path.read_bytes()).hexdigest() != cache["local_hashes"][name]:
+            raise ValueError("Local evidence changed")
+    return names
+
+
+def discard_confirmed(assignment, engine, *, sent_report=None, manifest=None, history=None, receipt=None):
+    """Only release evidence bound to a stored scientific report and replayable inputs.
+
+    A local submission.json alone is only a retry cache. The server stores one
+    immutable report per assignment, alongside its engine and archive manifest.
+    """
+    from photometry_app.ui.research_job import solar_protocol as solar, tess_protocol as tess
+    from photometry_app.ui.research_job import nea_protocol as codec
+
+    try:
+        if not isinstance(assignment, str) or str(UUID(assignment)) != assignment or not solar or not tess:
+            return False
+        asteroid = codec is not None and engine in codec.ASTEROID_ENGINES
+        if asteroid and (history is not None or not receipt):
+            return False
+        if not asteroid and engine not in (*solar.SOLAR_ENGINES, tess.EB_ENGINE, tess.TESS_ENGINE, tess.TESS_FOLLOWUP):
+            return False
+        folder = RESULTS / assignment
+        evidence, submission = folder / "evidence.json", folder / "submission.json"
+        _ordinary(RESULTS, directory=True)
+        _ordinary(folder, directory=True)
+        if _ordinary(submission) > 4_000_000 or _ordinary(evidence) > 64_000_000:
+            return False
+        cache = json.loads(submission.read_bytes())
+        report = cache["report"]
+        science = report["science"]
+        if history is not None:
+            # Older history includes summaries, so require a report that also
+            # embeds the server assignment ID and can be rebuilt in full below.
+            if (history["verdict"] not in ("accepted", "pending") or history["id"] != assignment
+                    or history["engine_version"] != engine or science["assignment"] != assignment
+                    or history["batch_key"] != science["id"]
+                    or any(history[k] != report[k] for k in ("tracks", "unmatched", "coverage"))):
+                return False
+        elif manifest is None or report != sent_report:
+            return False
+        record = json.loads(evidence.read_bytes())
+        unit, result = record["manifest"], record["result"]
+        if (record["engine"] != engine or (not asteroid and (result["engine"] != engine or science["engine"] != engine))
+                or result["id"] != unit["id"] or (manifest is not None and unit != manifest)
+                or cache["fingerprint"] != hashlib.sha256(json.dumps(unit, sort_keys=True).encode()).hexdigest()):
+            return False
+        curves = None
+        if asteroid:
+            artifacts = _asteroid_artifacts(codec, folder, engine, unit, cache, record, receipt)
+        elif engine in solar.SOLAR_ENGINES:
+            followup = engine == solar.SOLAR_FOLLOWUP
+            frames = solar.expand_solar(unit)["frames"]
+            if (solar.is_solar_followup(unit) != followup
+                    or not set(result.get("cutouts", {})) <= {c["id"] for c in science["candidates"]}
+                    or record["sha256"] != {f"frame_{i}.fits": h for i, h in enumerate(science["hashes"])}
+                    or solar.build_solar_report(result, assignment, followup=followup) != report):
+                return False
+            solar.validate_solar_report(report, len(frames), unit=unit, assignment=assignment, followup=followup)
+            artifacts = {"preview"}
+        else:
+            tile = tess.expand_tess(unit)
+            if (record["sha256"] != {"tile": science["tile_sha256"]}
+                    or result["tile_sha256"] != science["tile_sha256"]
+                    or any(science[k] != tile[k] for k in ("sector", "camera", "ccd"))):
+                return False
+            if engine == tess.EB_ENGINE:
+                if tess.eb_report(result, unit, assignment) != report:
+                    return False
+            else:
+                followup = engine == tess.TESS_FOLLOWUP
+                tess.validate_tess_report(report, len(tile["stars"]), followup=followup)
+                # Out-of-range measurements and normalized follow-ups may
+                # exist only in the evidence file.
+                if (followup != tess.is_tess_followup(unit) or result.get("followup") != report.get("followup")
+                        or any(result[k] != v for k, v in science.items() if k != "version")):
+                    return False
+            artifacts = {"candidates"}
+            curves = {f"tic_{c['tic_id']}.npz" for c in science["candidates"]}
+        _remove_artifacts(folder, confirmed=artifacts, curves=curves)
+        evidence.unlink()
+        submission.unlink()
+        folder.rmdir()
+        return True
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError, RecursionError):
+        # A locked file or incompatible local format must never fail a submission.
+        return False
+
+
+def reconcile_history(rows):
+    """Retry cleanup only for assignments explicitly returned by the member API."""
+    for row in rows:
+        if isinstance(row, dict) and isinstance(row.get("id"), str):
+            discard_confirmed(row["id"], row.get("engine_version"), history=row)
 
 
 def inspect_batch(record, usage, *, clear, owner=None):

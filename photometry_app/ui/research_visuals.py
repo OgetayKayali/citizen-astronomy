@@ -3,13 +3,83 @@ import math
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath
-from PySide6.QtWidgets import QProgressBar, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QProgressBar, QSizePolicy, QWidget
 
 from photometry_app.ui.research_progress import completed_batches
 
 TEAL = "#7adfd2"
 LILAC = "#acb6ff"
 TRACK = "#30455f"
+AMBER = "#ffd294"
+MUTED = "#adbed1"
+
+
+_NEED_PALETTE = {
+    3: (AMBER, "rgba(255, 210, 148, 120)", "rgba(255, 210, 148, 22)"),
+    2: ("#8cebd5", "rgba(140, 235, 213, 110)", "rgba(140, 235, 213, 18)"),
+    1: (MUTED, "rgba(173, 190, 209, 75)", "rgba(173, 190, 209, 12)"),
+}
+
+
+class _SignalBars(QWidget):
+    """Crisp 3-bar signal strength icon for campaign need levels."""
+
+    def __init__(self, level: int, color: str):
+        super().__init__()
+        self._level = max(1, min(3, int(level)))
+        self._color = QColor(color)
+        self.setFixedSize(13, 11)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        heights = (4.0, 7.5, 11.0)
+        for i, h in enumerate(heights):
+            c = QColor(self._color)
+            if i + 1 > self._level:
+                c.setAlpha(64)
+            p.setBrush(c)
+            p.drawRoundedRect(QRectF(i * 4.5, 11.0 - h, 3.0, h), 1.2, 1.2)
+        p.end()
+
+
+class NeedMeter(QFrame):
+    """Compact pill badge with 3-bar signal meter showing live campaign need."""
+
+    def __init__(self, level: int, label: str, reason: str = "", *, compact: bool = False):
+        super().__init__()
+        tier = max(1, min(3, int(level)))
+        fg, border, bg = _NEED_PALETTE[tier]
+        self.setObjectName("needMeter")
+        self.setProperty("needLevel", tier)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.setStyleSheet(
+            f"QFrame#needMeter {{background: {bg}; border: 1px solid {border}; border-radius: 8px;}}"
+        )
+        row = QHBoxLayout(self)
+        row.setContentsMargins(6 if compact else 8, 2, 7 if compact else 9, 2)
+        row.setSpacing(5)
+        row.addWidget(_SignalBars(tier, fg), 0, Qt.AlignmentFlag.AlignVCenter)
+        text = QLabel()
+        text.setObjectName("needLabel")
+        text.setTextFormat(Qt.TextFormat.PlainText)
+        text.setText(label)
+        weight = 600 if tier >= 2 else 500
+        size = 11 if compact else 12
+        text.setStyleSheet(
+            f"QLabel#needLabel {{color: {fg}; font-size: {size}px; font-weight: {weight};"
+            " background: transparent; border: none; padding: 0;}}"
+        )
+        row.addWidget(text, 0, Qt.AlignmentFlag.AlignVCenter)
+        tip = reason.strip() if isinstance(reason, str) else ""
+        if tip:
+            self.setToolTip(tip)
+            self.setAccessibleName(f"{label}. {tip}")
+        else:
+            self.setToolTip(label)
+            self.setAccessibleName(label)
 
 
 class SessionBar(QWidget):

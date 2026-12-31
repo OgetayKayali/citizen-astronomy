@@ -166,6 +166,9 @@ class LoadControls(QWidget):
         self._scan = None
         self.disk_usage = _label("Checking disk usage…")
         self.disk_usage.setToolTip(f"Saved results are in {RESULTS}")
+        self.space_limits["results"].setToolTip(
+            "After the server confirms receipt, CAst removes reproducible results across all four campaigns. "
+            "This limit applies to results still on this PC.")
         grid.addWidget(self.disk_usage, 7, 0, 1, 3)
         actions = QHBoxLayout()
         self.refresh_disk = _button("Refresh usage", self._scan_storage, "segment")

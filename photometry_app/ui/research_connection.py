@@ -30,6 +30,9 @@ ERRORS = {
     "Name unavailable": "name_taken",
     "Invalid community name": "community_name",
     "Refresh team membership": "team_changed",
+    "Server request timed out": "server_timeout",
+    "Service temporarily unavailable": "service",
+    "Database unavailable": "service",
 }
 
 _ROUTES = {
@@ -127,8 +130,22 @@ class ResearchConnection(QObject):
         if 300 <= status < 400 or reply.bytesAvailable() > self._MAX_REPLY:
             self._fail("protocol")
             return
+        raw = bytes(reply.readAll())
+        if status >= 500:
+            error = "server_timeout" if status == 504 else "service"
+            try:
+                payload = json.loads(raw)
+                if isinstance(payload, dict) and payload.get("detail") in ERRORS:
+                    error = ERRORS[payload["detail"]]
+            except (TypeError, ValueError, RecursionError):
+                pass
+            if action == "me":
+                self._fail(error)
+                return
+            self.response.emit(action, {"error": error})
+            return
         try:
-            payload = json.loads(bytes(reply.readAll()))
+            payload = json.loads(raw)
             if not isinstance(payload, dict):
                 raise ValueError()
             if status >= 400:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 import hashlib
+import json
 import math
 from pathlib import Path
 import sys
@@ -549,8 +550,7 @@ def test_solar_activity_log_previews_security_and_blink_dialog(tmp_path, monkeyp
     pv_dir = results_root / aid / "preview"
     emitted: list[dict] = []
     res = solar_survey.analyse_solar_batch(
-        batch, paths, hashes, backend="cpu", skybot_enabled=False, run_shuffled=False,
-        preview_dir=pv_dir, on_preview=emitted.append,
+        batch, paths, hashes, backend="cpu", preview_dir=pv_dir, on_preview=emitted.append,
     )
     assert res["n_frames"] == 10
     assert [p["kind"] for p in emitted] == ["field", "candidate"]
@@ -575,13 +575,35 @@ def test_solar_activity_log_previews_security_and_blink_dialog(tmp_path, monkeyp
     job = research_job.LocalJob(None)
     job._assignment = aid
     job._batch = batch["id"]
-    assert job._validate_preview(field_pv) is not None
-    assert job._validate_preview(cand_pv) is not None
+    field_pv = job._validate_preview(field_pv)
+    cand_pv = job._validate_preview(cand_pv)
+    assert field_pv is not None and cand_pv is not None
     outside = tmp_path / "outside.png"
     outside.write_bytes(Path(field_pv["path"]).read_bytes())
     assert job._validate_preview(dict(field_pv, path=str(outside))) is None
     assert job._validate_preview(dict(field_pv, kind="evil")) is None
     job.deleteLater()
+
+    # Rebuild the same search after removing all local output. The server
+    # retains the manifest and report, the archive supplies the original FITS.
+    from photometry_app.ui import research_storage
+    monkeypatch.setattr(research_storage, "RESULTS", results_root)
+    unit = solar_work.compact_solar(batch)
+    report = solar_work.build_solar_report(res, aid)
+    science = report["science"]
+    fingerprint = hashlib.sha256(json.dumps(unit, sort_keys=True).encode()).hexdigest()
+    research_images.write_json(pv_dir.parent / "submission.json", dict(report=report, fingerprint=fingerprint))
+    research_images.write_json(pv_dir.parent / "evidence.json", dict(
+        engine=res["engine"], result=res, manifest=unit,
+        sha256={f"frame_{i}.fits": h for i, h in enumerate(hashes)}))
+    assert research_storage.discard_confirmed(aid, res["engine"], sent_report=report, manifest=unit)
+    assert not pv_dir.parent.exists()
+    archive = {frame["url"]: path for frame, path in zip(batch["frames"], paths)}
+    replay = solar_work.expand_solar(unit)
+    inputs = [archive[frame["url"]] for frame in replay["frames"]]
+    assert [hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs] == science["hashes"]
+    rerun = solar_survey.analyse_solar_batch(replay, inputs, science["hashes"], backend=science["backend"])
+    assert solar_work.build_solar_report(rerun, aid) == report
 
     # Inline ActivityLog thumbnails + toggle + single-block timeline preservation
     act = research_session.ActivityLog()

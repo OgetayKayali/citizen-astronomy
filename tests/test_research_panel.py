@@ -302,7 +302,7 @@ class TestResearchPanel(unittest.TestCase):
         self.connection.response.emit("register", {"received":True})
         self.assertTrue(p.login_tab.isChecked())
         self.assertEqual(p.email.text(), "test@example.org")
-        self.assertIn("approval",p.notice.text())
+        self.assertIn("approved automatically",p.notice.text())
         self.login()
         self.assertTrue(p.refresh.isVisible())
         self.assertIn("No campaigns",p.results.findChild(QLabel).text())
@@ -711,7 +711,7 @@ class TestResearchPanel(unittest.TestCase):
         p.password.setText("test member password")
         p.submit.click()
         self.connection.response.emit("login",{"error":"pending"})
-        self.assertIn("awaiting admin approval",p.notice.text())
+        self.assertIn("awaiting approval",p.notice.text())
         self.assertFalse(p.password.text())
         self.assertEqual(self.connection.calls[-1][0], "login")
         self.assertFalse(p.logout.isVisible())
@@ -1058,3 +1058,106 @@ class TestResearchPanel(unittest.TestCase):
         self.assertNotIn(b"Authorization:", traffic)
         conn.shutdown()
         server.close()
+
+    def test_campaign_need_meters_render_only_when_provided_and_refresh_cleanly(self):
+        from photometry_app.ui.research_visuals import NeedMeter
+
+        exo = dict(
+            campaign("Exoplanet", joined=False),
+            permanent=True, members=8, verified=3716, available=83, completed=5807, units=5890,
+            my_reports=0, pending=0, followups=0, verified_followups=0,
+            engine_version="cast-tess-diff-v1", hardware=["CPU"],
+            need_level=3, need_label="High need", need_reason="No active volunteers in the last 48h · 2 priority checks ready",
+        )
+        comet = dict(
+            campaign("Comet", joined=True),
+            permanent=True, members=12, verified=4105, available=1579, completed=8914, units=10493,
+            my_reports=19, pending=0, followups=0, verified_followups=0,
+            engine_version="cast-solar-survey-v1", hardware=["CPU_OR_GPU"],
+            need_level=1, need_label="Well covered", need_reason="7 active volunteers in the last 48h · running smoothly",
+        )
+        plain = dict(
+            campaign("Legacy Survey", joined=False),
+            members=4, verified=10, available=2, completed=10, units=12,
+            my_reports=0, pending=0, followups=0, verified_followups=0,
+            engine_version="cast-ztf-deep-v1", hardware=["CPU"],
+        )
+        self.panel.enable_navigation()
+        self.panel.resize(1240, 760)
+        self.login(exo, comet, plain)
+        self.panel._browse_campaigns("")
+
+        # Campaigns tab rows: titles stay exact PlainText, NeedMeter appears only on campaigns with need_level > 0.
+        cards = self.visible_cards()
+        by_title = {c.findChild(QLabel, "campaignTitle").text(): c for c in cards}
+        self.assertEqual(set(by_title), {"Exoplanet", "Comet", "Legacy Survey"})
+        exo_meter = by_title["Exoplanet"].findChild(NeedMeter, "needMeter")
+        self.assertIsNotNone(exo_meter)
+        self.assertEqual(exo_meter.property("needLevel"), 3)
+        self.assertEqual(exo_meter.findChild(QLabel, "needLabel").text(), "High need")
+        self.assertEqual(exo_meter.findChild(QLabel, "needLabel").textFormat().name, "PlainText")
+        self.assertIn("No active volunteers", exo_meter.toolTip())
+
+        comet_meter = by_title["Comet"].findChild(NeedMeter, "needMeter")
+        self.assertIsNotNone(comet_meter)
+        self.assertEqual(comet_meter.property("needLevel"), 1)
+        self.assertEqual(comet_meter.findChild(QLabel, "needLabel").text(), "Well covered")
+
+        self.assertIsNone(by_title["Legacy Survey"].findChild(NeedMeter, "needMeter"))
+
+        # Overview shelf cards also display NeedMeter and refresh cleanly when need changes.
+        self.panel.tabs.setCurrentIndex(0)
+        self.app.processEvents()
+        overview_meters = [m for m in self.panel.overview.shelf.findChildren(NeedMeter, "needMeter") if m.isVisible()]
+        self.assertEqual({m.findChild(QLabel, "needLabel").text() for m in overview_meters}, {"High need", "Well covered"})
+
+        exo_updated = dict(exo, need_level=2, need_label="Needs help", need_reason="2 active volunteers in the last 48h")
+        self.panel.refresh.click()
+        self.connection.response.emit("catalog", {"campaigns": [exo_updated, comet, plain]})
+        self.app.processEvents()
+        refreshed = [m for m in self.panel.overview.shelf.findChildren(NeedMeter, "needMeter") if m.isVisible()]
+        self.assertEqual({m.findChild(QLabel, "needLabel").text() for m in refreshed}, {"Needs help", "Well covered"})
+
+    def test_server_timeout_and_non_json_5xx_keep_session_and_show_honest_messages(self):
+        from PySide6.QtNetwork import QNetworkReply
+        conn = ResearchConnection()
+        conn._network = Mock()
+        conn._token = b"x" * 43
+        reply = conn._network.sendCustomRequest.return_value
+        reply.bytesAvailable.return_value = 64
+        reply.error.return_value = QNetworkReply.NetworkError.NoError
+        received = QSignalSpy(conn.response)
+        failed = QSignalSpy(conn.disconnected)
+
+        def finish(status, body: bytes):
+            reply.attribute.return_value = status
+            reply.readAll.return_value = body
+            reply.finished.connect.call_args.args[0]()
+
+        cid = str(uuid4())
+        # Structured 504 JSON timeout -> server_timeout without disconnecting session.
+        conn.request("claim", id=cid, body={})
+        finish(504, json.dumps({"detail": "Server request timed out"}).encode())
+        self.assertEqual(received.at(0), ["claim", {"error": "server_timeout"}])
+        self.assertEqual(failed.count(), 0)
+
+        # Plain-text / HTML nginx 504 gateway timeout -> server_timeout, NOT protocol disconnect.
+        conn.request("claim", id=cid, body={})
+        finish(504, b"<html><body>504 Gateway Time-out</body></html>")
+        self.assertEqual(received.at(1), ["claim", {"error": "server_timeout"}])
+        self.assertEqual(failed.count(), 0)
+
+        # Plain-text 500 or HTML 503 -> service, NOT protocol disconnect.
+        conn.request("catalog")
+        finish(503, b"Service Temporarily Unavailable")
+        self.assertEqual(received.at(2), ["catalog", {"error": "service"}])
+        self.assertEqual(failed.count(), 0)
+        conn.shutdown()
+
+        # Catalog server_timeout preserves session and shows Refresh guidance, never blaming the account.
+        self.login(campaign("Exoplanet", joined=True))
+        self.panel.refresh.click()
+        self.connection.response.emit("catalog", {"error": "server_timeout"})
+        self.assertIn("Refresh", self.panel.notice.text())
+        self.assertNotIn("account", self.panel.notice.text().lower())
+        self.assertFalse(self.connection.closed)
